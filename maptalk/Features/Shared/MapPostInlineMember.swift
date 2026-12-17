@@ -11,11 +11,11 @@ struct MapPostInlineMember: Identifiable {
     let record: UserMapRecord
 
     /// Project only this authorized member, never look up an entire place's history.
-    var pickerEntry: ProfileATrialEntry? {
+    var pickerEntry: ProfileEntry? {
         guard case let .poi(place) = record.kind, let visit = place.checkIns.first(where: { $0.id == id }) else { return nil }
         return .init(id: id.uuidString, kind: .visit, title: title, subtitle: visit.comment ?? place.poi.category.displayName,
                      date: record.timestamp, coordinate: record.coordinate, placeID: place.id.uuidString,
-                     thumbnailURL: ProfileATrialSource.poster(visit.media), isPrivate: ownerOnly,
+                     thumbnailURL: ProfileArchiveSource.poster(visit.media), isPrivate: ownerOnly,
                      checkIn: visit, poi: place)
     }
 

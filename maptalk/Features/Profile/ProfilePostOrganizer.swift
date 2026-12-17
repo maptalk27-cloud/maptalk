@@ -3,7 +3,7 @@ import SwiftUI
 
 /// The owner map keeps layout only, never a second copy of the Post or its audience.
 struct ProfilePostLayout: Codable {
-    private var placements: [UUID: MapEditablePostPreviewStore.OwnerProfileSnapshot.Placement] = [:]
+    private var placements: [UUID: MapPostStore.OwnerProfileSnapshot.Placement] = [:]
     private(set) var names: [UUID: String] = [:]
 
     #if DEBUG && targetEnvironment(simulator)
@@ -60,7 +60,7 @@ struct ProfilePostLayout: Codable {
         for place in snapshot.places where place.count > 1 { names[place.id] = place.notebookCollectionTitle }
     }
 
-    func applying(to entries: [ProfileATrialEntry]) -> [ProfileATrialEntry] {
+    func applying(to entries: [ProfileEntry]) -> [ProfileEntry] {
         guard !placements.isEmpty else { return entries }
         return entries.map { entry in
             guard var post = entry.post, let placement = placements[post.id] else { return entry }

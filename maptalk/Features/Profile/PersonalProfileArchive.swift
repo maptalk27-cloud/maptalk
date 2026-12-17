@@ -6,27 +6,7 @@ enum ProfileArchiveLayout {
     nonisolated static let viewport = "profile.owner.archive.viewport"
     nonisolated static let period = "profile.owner.archive.period"
     static let placeThumbnailSide: CGFloat = 60
-    static func placeTitleSpacing(for kind: ProfileATrialKind, simple: Bool) -> CGFloat {
-        simple || kind == .visit ? 16 : 14
-    }
-
-    // The month follows the left-hand Post. A month boundary can fall between
-    // two neighbours without forcing an empty right-hand tile.
-    static func postMonthRanges(_ entries: [ProfileATrialEntry], calendar: Calendar) -> [Range<Int>] {
-        guard !entries.isEmpty else { return [] }
-        var ranges: [Range<Int>] = []
-        var start = 0
-        var month = calendar.dateInterval(of: .month, for: entries[0].date)
-        for left in stride(from: 2, to: entries.count, by: 2) {
-            let date = entries[left].date
-            if let month, date >= month.start && date < month.end { continue }
-            ranges.append(start..<left)
-            start = left
-            month = calendar.dateInterval(of: .month, for: date)
-        }
-        ranges.append(start..<entries.count)
-        return ranges
-    }
+    static let placeTitleSpacing: CGFloat = 16
 }
 
 extension EnvironmentValues {
@@ -36,39 +16,36 @@ extension EnvironmentValues {
 /// The archive fits into the ordinary profile's history slot. The profile owns
 /// scrolling and the map owns navigation; this view never loads a second map.
 struct PersonalProfileArchive: View {
-    @ObservedObject var source: ProfileATrialSource
+    @ObservedObject var source: ProfileArchiveSource
     let isGuest: Bool
-    let usesSimpleProfile: Bool
-    @Binding var section: ProfileATrialKind
-    @Binding var filter: ProfileATrialFilterState
+    @Binding var section: ProfileKind
+    @Binding var filter: ProfileFilterState
     let scroll: ScrollViewProxy
     @Binding var returningPostID: String?
     @State private var highlightedPostID: String?
     @State private var visiblePostIDs: Set<String> = []
-    let onOpen: (ProfileATrialEntry, [ProfileATrialEntry]) -> Void
+    let onOpen: (ProfileEntry, [ProfileEntry]) -> Void
     @Environment(\.calendar) private var calendar
     @Environment(\.profilePinnedArchiveHeight) private var pinnedHeaderHeight
     @State private var today = Calendar.current.startOfDay(for: .now)
-    @State private var visitToDelete: ProfileATrialEntry?
-    @State private var demoVisitToEdit: ProfileATrialEntry?
+    @State private var visitToDelete: ProfileEntry?
+    @State private var demoVisitToEdit: ProfileEntry?
     @State private var removingIDs: Set<String> = []
     @State private var removalIssue: String?
 
     var body: some View {
         // Never build a guest row (including its thumbnail or its outgoing
         // queue) from a similarly named private entry.
-        let kind: ProfileATrialKind = isGuest ? .post : section
+        let kind: ProfileKind = isGuest ? .post : section
         let allowed = isGuest ? source.guestEntries : (kind == .post ? source.ownerPostGrid : source.entries)
-        let state = isGuest ? ProfileATrialFilterState() : filter
+        let state = isGuest ? ProfileFilterState() : filter
         let visible = state.filtered(entries: allowed, section: kind)
         LazyVStack(alignment: .leading, spacing: 0) {
             if visible.isEmpty, kind != .saved || source.savedIssue == nil {
                 empty(kind, filtered: state.hasConstraints)
             }
-            if usesSimpleProfile, kind == .post {
+            if kind == .post {
                 profilePosts(visible)
-            } else if kind == .post {
-                ownerPosts(visible)
             } else {
                 ownerTimeline(visible, kind: kind)
             }
@@ -123,14 +100,14 @@ struct PersonalProfileArchive: View {
         }
     }
 
-    private func ownerTimeline(_ entries: [ProfileATrialEntry], kind: ProfileATrialKind) -> some View {
+    private func ownerTimeline(_ entries: [ProfileEntry], kind: ProfileKind) -> some View {
         let firstDay = calendar.date(byAdding: .day, value: -6, to: today) ?? today
         let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? today
         var interval: DateInterval?
         var cachedComponent: Calendar.Component?
         let grouped = Dictionary(grouping: entries) { entry -> Period in
             guard entry.date != .distantPast else { return .undated }
-            let date = ProfileATrialFilterState.calendarDay(entry)
+            let date = ProfileFilterState.calendarDay(entry)
             let component: Calendar.Component = date >= firstDay && date < tomorrow ? .day : .month
             if cachedComponent != component || interval.map({ date >= $0.start && date < $0.end }) != true {
                 interval = calendar.dateInterval(of: component, for: date)
@@ -156,7 +133,7 @@ struct PersonalProfileArchive: View {
         }
     }
 
-    private func profilePosts(_ entries: [ProfileATrialEntry]) -> some View {
+    private func profilePosts(_ entries: [ProfileEntry]) -> some View {
         let column = GridItem(.flexible(minimum: 0), spacing: 10, alignment: .topLeading)
         return LazyVGrid(columns: [column, column], spacing: 18) {
             ForEach(entries) { entry in
@@ -196,22 +173,7 @@ struct PersonalProfileArchive: View {
         }
     }
 
-    private func ownerPosts(_ entries: [ProfileATrialEntry]) -> some View {
-        ForEach(ProfileArchiveLayout.postMonthRanges(entries, calendar: calendar), id: \.lowerBound) { range in
-            let date = entries[range.lowerBound].date
-            let period: Period = date == .distantPast ? .undated : .month(calendar.dateInterval(of: .month, for: date)?.start ?? date)
-            periodBlock(period, kind: .post, dailyMonths: []) {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12, alignment: .topLeading),
-                                    GridItem(.flexible(), alignment: .topLeading)], spacing: 20) {
-                    ForEach(entries[range]) { entry in
-                        ownerPostCell(entry) { onOpen(entry, entries) }
-                    }
-                }
-            }
-        }
-    }
-
-    private func periodTitle(_ period: Period, kind: ProfileATrialKind, dailyMonths: Set<Date>) -> Text {
+    private func periodTitle(_ period: Period, kind: ProfileKind, dailyMonths: Set<Date>) -> Text {
         switch period {
         case .undated:
             let fallback: LocalizedStringKey = kind == .post ? "Posts" : (kind == .saved ? "Saved places" : "Check-ins")
@@ -227,7 +189,7 @@ struct PersonalProfileArchive: View {
         }
     }
 
-    private func periodBlock<Content: View>(_ period: Period, kind: ProfileATrialKind, dailyMonths: Set<Date>,
+    private func periodBlock<Content: View>(_ period: Period, kind: ProfileKind, dailyMonths: Set<Date>,
                                              @ViewBuilder content: () -> Content) -> some View {
         let pinOffset = pinnedHeaderHeight
         let heading = periodTitle(period, kind: kind, dailyMonths: dailyMonths)
@@ -255,59 +217,13 @@ struct PersonalProfileArchive: View {
         .coordinateSpace(name: ProfileArchiveLayout.period)
     }
 
-    private func ownerPostCell(_ entry: ProfileATrialEntry, open: @escaping () -> Void) -> some View {
-        let published = entry.isPublishedPost
-        let hasDate = entry.date != .distantPast
-        let dateFormat: Date.FormatStyle = calendar.isDate(entry.date, equalTo: today, toGranularity: .year)
-            ? .dateTime.month(.abbreviated).day() : .dateTime.month(.abbreviated).day().year()
-        return Button(action: open) {
-            VStack(alignment: .leading, spacing: 7) {
-                ProfileBPostCover(entry: entry)
-                Text(verbatim: entry.title)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if hasDate || published {
-                    HStack(spacing: 6) {
-                        if hasDate { Text(entry.date, format: dateFormat) }
-                        if published {
-                            Text("Published")
-                                .padding(.horizontal, 5)
-                                .overlay { Capsule().strokeBorder(.secondary.opacity(0.4), lineWidth: 0.5) }
-                        }
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(Text(verbatim: entry.title))
-        .accessibilityValue(hasDate
-            ? (published ? Text("Published, \(entry.date, format: .dateTime.month().day().year())")
-                             : Text(entry.date, format: .dateTime.month().day().year()))
-            : (published ? Text("Published") : Text(verbatim: "")))
-        .accessibilityIdentifier("profile-b.row." + entry.id)
-        .modifier(OwnerMemoryActions(entry: entry, enabled: true))
-    }
-
-    private struct CountRequest: Hashable {
-        let places: [String]
-        let revision: Int
-    }
-
-    private func placeGroup(_ group: Int, entries: [ProfileATrialEntry], queue: [ProfileATrialEntry],
-                            kind: ProfileATrialKind, showsDate: Bool) -> some View {
+    private func placeGroup(_ group: Int, entries: [ProfileEntry], queue: [ProfileEntry],
+                            kind: ProfileKind, showsDate: Bool) -> some View {
         let start = group * 8
         let batch = entries[start..<min(start + 8, entries.count)]
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(batch) { entry in
-                ProfilePlaceActionRow(entry: entry, visitCount: usesSimpleProfile ? nil : source.visitCount(for: entry),
-                    showsDate: showsDate, simpleRow: usesSimpleProfile,
+                ProfilePlaceActionRow(entry: entry, showsDate: showsDate,
                     endsPeriod: entry.id == entries.last?.id,
                     open: { onOpen(entry, queue) },
                     edit: { demoVisitToEdit = entry },
@@ -318,13 +234,9 @@ struct PersonalProfileArchive: View {
                     .disabled(removingIDs.contains(entry.id))
             }
         }
-        .task(id: CountRequest(places: batch.compactMap(\.placeID), revision: source.visitCountRevision)) {
-            guard !usesSimpleProfile else { return }
-            await source.loadVisitCounts(for: Array(batch))
-        }
     }
 
-    private func remove(_ entry: ProfileATrialEntry) {
+    private func remove(_ entry: ProfileEntry) {
         guard !isGuest, removingIDs.insert(entry.id).inserted else { return }
         Task { @MainActor in
             defer { removingIDs.remove(entry.id) }
@@ -334,7 +246,7 @@ struct PersonalProfileArchive: View {
         }
     }
 
-    private func empty(_ kind: ProfileATrialKind, filtered: Bool) -> some View {
+    private func empty(_ kind: ProfileKind, filtered: Bool) -> some View {
         let title: String
         if filtered { title = "No matching memories" }
         else {
@@ -346,14 +258,14 @@ struct PersonalProfileArchive: View {
         }
         return VStack(alignment: .leading, spacing: 8) {
             Text(title).foregroundStyle(.secondary)
-            if filtered { Button(usesSimpleProfile ? "Clear filters" : "Clear search and filters") { filter = .init() } }
+            if filtered { Button("Clear filters") { filter = .init() } }
         }.font(.subheadline).padding(.vertical, 14)
     }
 }
 
 /// Never attach owner controls to a friend preview or a saved-place row.
 private struct OwnerMemoryActions: ViewModifier {
-    let entry: ProfileATrialEntry
+    let entry: ProfileEntry
     let enabled: Bool
 
     @ViewBuilder func body(content: Content) -> some View {
@@ -366,10 +278,8 @@ private struct OwnerMemoryActions: ViewModifier {
 }
 
 private struct ProfilePlaceActionRow: View {
-    let entry: ProfileATrialEntry
-    let visitCount: Int?
+    let entry: ProfileEntry
     let showsDate: Bool
-    let simpleRow: Bool
     let endsPeriod: Bool
     let open: () -> Void
     let edit: () -> Void
@@ -385,11 +295,7 @@ private struct ProfilePlaceActionRow: View {
 
     var body: some View {
         let row = Button(action: open) {
-            ProfileBPlaceRow(entry: entry, visitCount: visitCount, showsDate: showsDate,
-                simpleRow: simpleRow,
-                showsPrivateLock: !simpleRow && !entry.isGuestProjection && entry.kind == .visit &&
-                    (entry.checkIn?.isPrivate(to: environment.currentUser.id) == true ||
-                     (entry.recordedRoad?.ownerID == environment.currentUser.id && entry.isPrivate && !entry.isPendingRoad)))
+            ProfileBPlaceRow(entry: entry, showsDate: showsDate)
         }
         .buttonStyle(ArchiveRecordButtonStyle())
         .accessibilityIdentifier("profile-b.row." + entry.id)
@@ -397,7 +303,7 @@ private struct ProfilePlaceActionRow: View {
             if !endsPeriod {
                 Color(.separator)
                     .frame(height: 1 / displayScale)
-                    .padding(.leading, ProfileArchiveLayout.placeThumbnailSide + ProfileArchiveLayout.placeTitleSpacing(for: entry.kind, simple: simpleRow))
+                    .padding(.leading, ProfileArchiveLayout.placeThumbnailSide + ProfileArchiveLayout.placeTitleSpacing)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
@@ -424,66 +330,24 @@ private struct ProfilePlaceActionRow: View {
 }
 
 struct ProfileBPlaceRow: View {
-    let entry: ProfileATrialEntry
-    let visitCount: Int?
+    let entry: ProfileEntry
     let showsDate: Bool
-    let simpleRow: Bool
-    let showsPrivateLock: Bool
     private let side = ProfileArchiveLayout.placeThumbnailSide
-    @ScaledMetric(relativeTo: .body) private var feelingSize: CGFloat = 17
-    @ScaledMetric(relativeTo: .footnote) private var tallySize: CGFloat = 14
     @Environment(\.calendar) private var calendar
     private var category: POICategory { entry.poi?.poi.category ?? entry.savedCategory ?? .other }
 
     var body: some View {
-        let hasDate = showsDate && entry.date != .distantPast
-        let isVisit = entry.kind == .visit
-        let detail = entry.subtitle
-        let leadingGap = ProfileArchiveLayout.placeTitleSpacing(for: entry.kind, simple: simpleRow)
+        let leadingGap = ProfileArchiveLayout.placeTitleSpacing
         HStack(spacing: 0) {
             thumbnail.padding(.trailing, leadingGap)
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: entry.title)
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary).lineLimit(2)
-                if simpleRow || isVisit {
-                    if !simpleRow, let note = entry.checkIn?.comment?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
-                        Text(verbatim: note).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                    placeMetadata
-                } else if hasDate || !detail.isEmpty || showsPrivateLock {
-                    HStack(spacing: 5) {
-                        if showsPrivateLock { POIPrivateVisitLock() }
-                        if hasDate {
-                            Text(ProfileATrialFilterState.calendarDay(entry), format: .dateTime.month(.abbreviated).day()).fixedSize()
-                        }
-                        if hasDate && !detail.isEmpty { Text("·").accessibilityHidden(true) }
-                        if !detail.isEmpty { Text(verbatim: detail).lineLimit(1) }
-                    }.font(.footnote).foregroundStyle(.secondary)
-                }
+                placeMetadata
             }.frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 8) {
-                if !isVisit, let visitCount, visitCount > 1 {
-                    POIVisitCountMark(number: String(visitCount), iconSize: tallySize - 2,
-                                      numberSize: tallySize, iconColor: .secondary, numberColor: .secondary)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(visitCount) visits to this place")
-                }
-                if !simpleRow, let visit = entry.checkIn, visit.endorsement != nil || visit.customEmoji != nil {
-                    ZStack {
-                        if let feeling = visit.endorsement {
-                            POIFeedbackIcon(endorsement: feeling, set: .emoji, size: feelingSize)
-                        } else if let emoji = visit.customEmoji {
-                            POICustomFeelingIcon(emoji: emoji, size: feelingSize)
-                        }
-                    }
-                    .frame(width: feelingSize + 5)
-                }
-            }
-            .fixedSize()
-            .padding(.leading, simpleRow ? 0 : (isVisit ? 8 : leadingGap))
         }
-        .padding(.vertical, simpleRow || isVisit ? 9 : 8)
+        .padding(.vertical, 9)
         .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
         .multilineTextAlignment(.leading)
         .contentShape(Rectangle())
@@ -493,21 +357,14 @@ struct ProfileBPlaceRow: View {
     /// Use the original instant for the clock, never the synthetic noon used to group place-local days.
     @ViewBuilder private var placeMetadata: some View {
         let known = entry.date != .distantPast
-        let day = ProfileATrialFilterState.calendarDay(entry)
+        let day = ProfileFilterState.calendarDay(entry)
         let showTime = known && calendar.isDate(entry.date, inSameDayAs: day)
-        if (known && showsDate) || showTime || showsPrivateLock || entry.isPendingRoad || (visitCount ?? 0) > 1 {
+        if (known && showsDate) || showTime || entry.isPendingRoad {
             HStack(spacing: 8) {
                 if known && showsDate {
                     Text(day, format: .dateTime.month(.abbreviated).day())
                 }
                 if showTime { Text(entry.date, style: .time) }
-                if let visitCount, visitCount > 1 {
-                    POIVisitCountMark(number: String(visitCount), iconSize: tallySize - 2, numberSize: tallySize - 1,
-                                      iconColor: .secondary, numberColor: .secondary)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(visitCount) visits to this place")
-                }
-                if showsPrivateLock { POIPrivateVisitLock() }
                 if entry.isPendingRoad { Text("Not synced") }
             }
             .font(.caption).foregroundStyle(.secondary)
@@ -523,12 +380,7 @@ struct ProfileBPlaceRow: View {
                             .frame(width: side, height: side)
                             .clipped()
                             .overlay(alignment: .bottomTrailing) {
-                                if !simpleRow && entry.kind == .saved {
-                                    UserMapMarker(category: category)
-                                        .scaleEffect(0.84)
-                                        .frame(width: 24, height: 24)
-                                        .padding(2)
-                                } else if entry.recordedRoad != nil {
+                                if entry.recordedRoad != nil {
                                     Image(systemName: "play.fill")
                                         .font(.system(size: 10, weight: .bold))
                                         .foregroundStyle(.white).shadow(radius: 2)
@@ -540,7 +392,7 @@ struct ProfileBPlaceRow: View {
             } else { standaloneMarker }
         }
         .frame(width: side, height: side)
-        .clipShape(RoundedRectangle(cornerRadius: simpleRow || entry.kind == .visit ? 10 : 8, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .accessibilityHidden(true)
     }
 
@@ -552,7 +404,7 @@ struct ProfileBPlaceRow: View {
                     Image(systemName: "point.topleft.down.to.point.bottomright.curvepath.fill")
                         .font(.system(size: 24, weight: .medium)).foregroundStyle(.teal)
                 }
-        } else if simpleRow || entry.kind == .visit {
+        } else {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(category.accentColor.opacity(0.09))
@@ -564,14 +416,14 @@ struct ProfileBPlaceRow: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
             }
-        } else { UserMapMarker(category: category).scaleEffect(1.24) }
+        }
     }
 }
 
 /// A Post has the same cover in both profiles. Only the owner can see
 /// private tiles; the presence of a lock is not used for access control.
 private struct ProfilePostTile: View {
-    let entry: ProfileATrialEntry
+    let entry: ProfileEntry
     let showsLock: Bool
     let highlighted: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -657,7 +509,7 @@ private enum ProfileBCoverSource: Hashable {
 }
 
 private struct ProfileBPostCover: View {
-    let entry: ProfileATrialEntry
+    let entry: ProfileEntry
 
     var body: some View {
         let media = (entry.post?.attachments ?? []).filter { if case .emoji = $0.kind { return false }; return true }

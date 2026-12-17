@@ -3,20 +3,6 @@ import XCTest
 /// Drive the same profile transitions as a person; no launch flags or test-only navigation.
 @MainActor
 extension XCUIApplication {
-    // Component tests for the retained archive (highlights, selection, legacy
-    // card gestures). This is not a route offered by the three-tab product.
-    func launchArchiveComponentHarness() {
-        launchArguments.append("--archive-component-harness")
-        launch()
-    }
-
-    func enterArchiveComponentHarness(file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(launchArguments.contains("--archive-component-harness"), file: file, line: line)
-        let tab = tabBars.buttons["Me"]
-        XCTAssertTrue(tab.waitForExistence(timeout: 10), file: file, line: line)
-        tab.tap()
-    }
-
     func openPersonalProfile(file: StaticString = #filePath, line: UInt = #line) {
         let me = tabBars.buttons["Me"]
         XCTAssertTrue(me.waitForExistence(timeout: 12), file: file, line: line)
@@ -26,7 +12,7 @@ extension XCUIApplication {
 
     func openPersonalPosts(file: StaticString = #filePath, line: UInt = #line) {
         openPersonalProfile(file: file, line: line)
-        let posts = buttons["profile-b.tab.post"]
+        let posts = buttons["profile-c.tab.post"]
         XCTAssertTrue(posts.waitForExistence(timeout: 5), file: file, line: line)
         posts.tap()
     }
@@ -37,15 +23,12 @@ extension XCUIApplication {
         XCTAssertTrue(buttons["profile-a.return-list"].waitForExistence(timeout: 6), file: file, line: line)
     }
 
-    /// The organizer opens in drag mode. Done returns to the profile map, not to a legacy list.
     func openPersonalMapOrganizer(file: StaticString = #filePath, line: UInt = #line) {
-        let tools = buttons["profile-a.map-tools"]
-        XCTAssertTrue(tools.waitForExistence(timeout: 5), file: file, line: line)
-        tools.tap()
-        let organize = buttons["profile-b.organize"]
-        XCTAssertTrue(organize.waitForExistence(timeout: 5), file: file, line: line)
-        organize.tap()
-        XCTAssertTrue(buttons["mymap.organizer.done"].waitForExistence(timeout: 6), file: file, line: line)
+        let edit = buttons["profile-c.map.edit"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 5), file: file, line: line)
+        edit.tap()
+        XCTAssertTrue(buttons["profile-c.map.filter"].waitForNonExistence(timeout: 4), file: file, line: line)
+        XCTAssertEqual(edit.label, "Done", file: file, line: line)
     }
 
     func revealPersonalPost(_ id: String, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {

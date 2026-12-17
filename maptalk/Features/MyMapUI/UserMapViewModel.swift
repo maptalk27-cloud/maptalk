@@ -121,7 +121,7 @@ final class UserMapViewModel: ObservableObject {
         }
     }
 
-    private let environment: AppEnvironment
+    let environment: AppEnvironment
     private let context: Context
     private let dataScope: DataScope
     private var archiveCancellables = Set<AnyCancellable>()
@@ -618,5 +618,77 @@ private extension Array where Element == String {
         let hash = id.uuidString.hashValue
         let index = abs(hash) % count
         return self[index]
+    }
+}
+
+extension UserMapViewModel {
+    struct ProfileStats {
+        let poi: Int
+        let reels: Int
+    }
+
+    struct ProfileDraft {
+        var handle: String
+        var baseCity: String
+        var bio: String
+        var mood: String
+    }
+
+    var user: User { identity.user }
+    var isCurrentUser: Bool { identity.isCurrentUser }
+
+    func makeDraft() -> ProfileDraft {
+        ProfileDraft(
+            handle: user.handle,
+            baseCity: persona.baseCity,
+            bio: persona.bio,
+            mood: persona.mood
+        )
+    }
+
+    func saveProfile(_ draft: ProfileDraft) {
+        guard environment.backend == nil else {
+            issue = "Profile editing isn't connected yet. Your account hasn't been changed."
+            return
+        }
+        let cleanHandle = draft.handle
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
+        let nextHandle = cleanHandle.isEmpty ? user.handle : cleanHandle
+        var edited = user
+        edited.handle = nextHandle
+        identity = Identity(user: edited, isCurrentUser: isCurrentUser)
+        persona = UserMapViewModel.Persona(
+            baseCity: draft.baseCity.trimmingCharacters(in: .whitespacesAndNewlines),
+            bio: draft.bio.trimmingCharacters(in: .whitespacesAndNewlines),
+            mood: draft.mood.trimmingCharacters(in: .whitespacesAndNewlines),
+            interests: persona.interests
+        )
+    }
+
+    func saveConnectedProfile(handle: String, avatarData: Data?) async throws {
+        guard isCurrentUser, let backend = environment.backend else { return }
+        try await backend.updateProfile(handle: handle, avatarData: avatarData)
+        if let warning = backend.issue, warning.hasPrefix("Your profile was saved.") {
+            issue = warning
+        }
+        // The shared store publishes the accepted identity to the profile, MyMap and tab.
+        // Do not optimistically update it before the server accepts the change.
+    }
+
+    var hasConnectedAccount: Bool { environment.backend != nil }
+
+    var messageRecipient: User? {
+        guard case let .friend(profile) = context, profile.id == user.id,
+              let backend = environment.backend else { return nil }
+        // Never treat the owner's Friend view, or an unverified display
+        // identity from a preview, as a real message recipient.
+        return backend.messageRecipient(for: profile.id)
+    }
+}
+
+extension UserMapViewModel.Context {
+    static func profileContext(for user: User) -> UserMapViewModel.Context {
+        user.id == PreviewData.currentUser.id ? .me : .friend(user)
     }
 }

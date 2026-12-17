@@ -75,15 +75,14 @@ final class PlaceDirectionsUITests: XCTestCase {
 
     @MainActor
     func testReelHasNoDirectionsAndPreservesVideoPreviewAndBubble() throws {
-        let app = launchDemo(archiveComponent: true)
+        let app = launchDemo()
         defer { app.terminate() }
-        app.enterArchiveComponentHarness()
-        if app.buttons["Show list"].exists { app.buttons["Show list"].tap() }
+        app.openPersonalPosts()
         let id = "00000000-0000-0000-0000-000000009118"
-        let record = app.buttons["mymap.list-record.\(id)"]
+        let record = app.revealPersonalPost("\(id)")
         XCTAssertTrue(record.waitForExistence(timeout: 5))
         record.tap()
-        let pager = app.collectionViews["mymap.compact-capsule"].firstMatch
+        let pager = app.descendants(matching: .any)["maptalk.editable-post.pager"].firstMatch
         XCTAssertTrue(pager.waitForExistence(timeout: 5))
         assertNoReelDirections(app)
         evidence(app, "Reel compact video without directions")
@@ -110,11 +109,11 @@ final class PlaceDirectionsUITests: XCTestCase {
             format: "identifier BEGINSWITH %@", "experience.real.directions.")).firstMatch.exists)
     }
 
-    @MainActor private func launchDemo(archiveComponent: Bool = false) -> XCUIApplication {
+    @MainActor private func launchDemo() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
                                "-mapflick.directions.provider", "appleMaps"]
-        if archiveComponent { app.launchArchiveComponentHarness() } else { app.launch() }
+        app.launch()
         return app
     }
 

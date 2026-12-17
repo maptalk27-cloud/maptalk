@@ -3,13 +3,13 @@ import Foundation
 
 /// One read-only projection of the *permitted* archive. Callers decide whose
 /// entries are visible; a list section is never a map-layer or visibility rule.
-struct ProfileATrialMapIndex {
+struct ProfileMapIndex {
     struct Pin: Identifiable {
         let id: String
         let coordinate: CLLocationCoordinate2D
-        let representative: ProfileATrialEntry
-        let members: [ProfileATrialEntry]
-        let memories: [ProfileATrialEntry]
+        let representative: ProfileEntry
+        let members: [ProfileEntry]
+        let memories: [ProfileEntry]
         let isSaved: Bool
         let showsPrivateCheckInBadge: Bool
         let latestOwnerSharedVisit: Date?
@@ -17,7 +17,7 @@ struct ProfileATrialMapIndex {
             latestOwnerSharedVisit.map { StoryReadKeys.isFresh($0, asOf: now) } ?? false
         }
         var memoryCount: Int { memories.count }
-        var kind: ProfileATrialKind { representative.kind }
+        var kind: ProfileKind { representative.kind }
 
         /// A map pin answers "what did I record here?" from its already-filtered
         /// archive rows. The POI on a row can still carry public place summaries;
@@ -65,11 +65,11 @@ struct ProfileATrialMapIndex {
 
     let pins: [Pin]
     let roads: [RecordedRoad]
-    let roadEntries: [UUID: ProfileATrialEntry]
+    let roadEntries: [UUID: ProfileEntry]
     private let pinIndexByEntry: [String:Int]
     /// List order and filters belong to the grid. Content and placement belong to the live map.
-    func ownerPostTimeline(_ rows: [ProfileATrialEntry], owner: UUID) -> [ProfileATrialEntry] {
-        var current: [String: ProfileATrialEntry] = [:]
+    func ownerPostTimeline(_ rows: [ProfileEntry], owner: UUID) -> [ProfileEntry] {
+        var current: [String: ProfileEntry] = [:]
         for pin in pins where pin.kind == .post {
             for row in pin.memories where !row.isGuestProjection && row.post?.userId == owner {
                 current[row.id] = row
@@ -94,10 +94,10 @@ struct ProfileATrialMapIndex {
         return low < pins.endIndex && pins[low].id == id ? pins[low] : nil
     }
 
-    init(entries: [ProfileATrialEntry], privateOnlyOwnerPlaceIDs: Set<UUID> = [], roadOwnerID: UUID? = nil) {
+    init(entries: [ProfileEntry], privateOnlyOwnerPlaceIDs: Set<UUID> = [], roadOwnerID: UUID? = nil) {
         // A route is a line, not a landmark at its midpoint. Only the owner's
         // map opts into routes; a guest never inherits these archive rows.
-        var lines: [RecordedRoad] = [], rows: [UUID: ProfileATrialEntry] = [:]
+        var lines: [RecordedRoad] = [], rows: [UUID: ProfileEntry] = [:]
         if let roadOwnerID {
             for entry in entries where entry.kind == .visit && !entry.isGuestProjection {
                 guard let road = entry.recordedRoad, road.ownerID == roadOwnerID,
@@ -114,7 +114,7 @@ struct ProfileATrialMapIndex {
                   CLLocationCoordinate2DIsValid(c) else { return false }
             return seen.insert(entry.id).inserted
         }
-        var buckets: [String:[ProfileATrialEntry]] = [:]
+        var buckets: [String:[ProfileEntry]] = [:]
         var aliases: [String:String] = [:]
         for e in located where e.kind == .visit {
             if let original = e.poi?.poi.id, let canonical = Self.id(e.placeID) {
@@ -123,7 +123,7 @@ struct ProfileATrialMapIndex {
         }
         // Process known landmarks before anonymous visits and then bookmarks.
         // A newly added bookmark therefore never moves or renames a known pin.
-        func rank(_ e: ProfileATrialEntry) -> Int {
+        func rank(_ e: ProfileEntry) -> Int {
             e.kind == .visit ? (Self.id(e.placeID) != nil ? 0 : 1) : (e.kind == .saved ? 2 : 3)
         }
         var candidates: [NameBand:[(key:String, coordinate:CLLocationCoordinate2D)]] = [:]

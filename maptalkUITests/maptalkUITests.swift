@@ -23,24 +23,6 @@ final class maptalkUITests: XCTestCase {
     }
 
     @MainActor
-    private func openMyMapList(_ app: XCUIApplication) {
-        app.enterArchiveComponentHarness()
-    }
-
-    @MainActor
-    private func openMyMapRootMap(_ app: XCUIApplication) {
-        openMyMapList(app)
-
-        let showMap = app.buttons["Show map"]
-        XCTAssertTrue(showMap.waitForExistence(timeout: 5))
-        showMap.tap()
-
-        XCTAssertTrue(
-            app.descendants(matching: .any)["mymap.map-canvas"].waitForExistence(timeout: 5)
-        )
-    }
-
-    @MainActor
     func testExample() throws {
         // UI tests must launch the application that they test.
         let app = XCUIApplication()
@@ -279,35 +261,6 @@ final class maptalkUITests: XCTestCase {
     }
 
     @MainActor
-    func testMyMapPinStaysOnMapAndOpensCapsule() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data"]
-        app.launchArchiveComponentHarness()
-
-        app.enterArchiveComponentHarness()
-
-        let showMap = app.buttons["Show map"]
-        XCTAssertTrue(showMap.waitForExistence(timeout: 5))
-        showMap.tap()
-
-        let mapPin = app.buttons.matching(
-            NSPredicate(format: "identifier BEGINSWITH %@", "mymap.map-marker.")
-        ).firstMatch
-        XCTAssertTrue(mapPin.waitForExistence(timeout: 8))
-        XCTAssertFalse(app.buttons["Done"].exists, "Entering Map must not itself enter collection edit mode")
-        mapPin.tap()
-
-        let screenshot = XCTAttachment(screenshot: app.screenshot())
-        screenshot.name = "MyMap pin opens a capsule in place"
-        screenshot.lifetime = .keepAlways
-        add(screenshot)
-
-        let capsule = app.descendants(matching: .any)["mymap.compact-capsule"]
-        XCTAssertTrue(capsule.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.textFields["Search memories"].exists)
-    }
-
-    @MainActor
     func testMyMapRootMapHasNoCollectionBrowseShelf() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
@@ -318,397 +271,6 @@ final class maptalkUITests: XCTestCase {
         XCTAssertFalse(app.buttons["mymap.map-journey-handle"].exists)
         XCTAssertFalse(app.descendants(matching: .any)["mymap.map-journey-shelf"].exists)
         XCTAssertFalse(app.buttons["Done"].exists)
-    }
-
-    @MainActor
-    func testMyMapHighlightsOpenMapAndOrganizeThroughMyMap() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data"]
-        app.launchArchiveComponentHarness()
-
-        openMyMapList(app)
-
-        let collections = app.buttons["mymap.collections-entry"]
-        XCTAssertTrue(collections.waitForExistence(timeout: 5))
-        collections.tap()
-
-        let collectionsSheet = app.descendants(matching: .any)["mymap.collections-screen"]
-        XCTAssertTrue(collectionsSheet.waitForExistence(timeout: 5))
-
-        let afterDark = app.buttons[
-            "mymap.collection-folder.00000000-0000-0000-0000-000000008101"
-        ]
-        XCTAssertTrue(afterDark.waitForExistence(timeout: 3))
-        afterDark.tap()
-
-        let highlightMap = app.descendants(matching: .any)[
-            "mymap.map-folder-scope.00000000-0000-0000-0000-000000008101"
-        ].firstMatch
-        XCTAssertTrue(highlightMap.waitForExistence(timeout: 5))
-        XCTAssertEqual(app.descendants(matching: .any)["mymap.map-canvas"].firstMatch.value as? String,
-                       "Highlight: After dark")
-        XCTAssertTrue(app.collectionViews["mymap.compact-capsule"].firstMatch.waitForExistence(timeout: 5))
-        let contents = app.buttons["mymap.highlight-contents"]
-        XCTAssertTrue(contents.waitForExistence(timeout: 3))
-        contents.tap()
-
-        let collectionList = app.descendants(matching: .any)[
-            "mymap.collection-list.00000000-0000-0000-0000-000000008101"
-        ]
-        XCTAssertTrue(collectionList.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.navigationBars["After dark"].exists)
-        XCTAssertTrue(app.buttons["mymap.highlight-close"].exists)
-        XCTAssertFalse(app.buttons["Done"].exists)
-
-        let addMemories = app.buttons["Add memories"]
-        XCTAssertTrue(addMemories.waitForExistence(timeout: 3))
-        addMemories.tap()
-
-        XCTAssertTrue(app.navigationBars["Add to After dark"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.textFields["Search memories"].exists)
-        XCTAssertTrue(app.buttons["Filter records"].exists)
-
-        let addSelected = app.buttons["mymap.add-selected-memories"]
-        XCTAssertTrue(addSelected.waitForExistence(timeout: 3))
-        XCTAssertFalse(addSelected.isEnabled)
-
-        let alreadyAdded = app.buttons[
-            "mymap.list-record.00000000-0000-0000-0000-000000009118"
-        ]
-        XCTAssertTrue(alreadyAdded.waitForExistence(timeout: 3))
-        XCTAssertFalse(alreadyAdded.isEnabled)
-        XCTAssertEqual(alreadyAdded.value as? String, "Already in highlight")
-
-        app.buttons["mymap.cancel-selection"].tap()
-        XCTAssertTrue(collectionList.waitForExistence(timeout: 5))
-
-        addMemories.tap()
-        let newMemory = app.buttons[
-            "mymap.list-record.00000000-0000-0000-0000-000000009122"
-        ]
-        XCTAssertTrue(newMemory.waitForExistence(timeout: 3))
-        newMemory.tap()
-        XCTAssertEqual(addSelected.value as? String, "1 selected")
-        addSelected.tap()
-        XCTAssertTrue(collectionList.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["4 memories"].exists)
-        XCTAssertTrue(app.buttons[
-            "mymap.collection-memory.00000000-0000-0000-0000-000000009122"
-        ].exists)
-        XCTAssertFalse(app.descendants(matching: .any)["mymap.collection-picker"].exists)
-        app.buttons["mymap.highlight-close"].tap()
-        XCTAssertTrue(highlightMap.waitForExistence(timeout: 5))
-        let back = app.buttons["mymap.map-folder-exit"]
-        XCTAssertTrue(back.waitForExistence(timeout: 3))
-        back.tap()
-        XCTAssertTrue(collectionsSheet.waitForExistence(timeout: 3))
-    }
-
-    @MainActor
-    func testMyMapCollectionsCreateNamedFolder() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data"]
-        app.launchArchiveComponentHarness()
-
-        openMyMapList(app)
-
-        let collections = app.buttons["mymap.collections-entry"]
-        XCTAssertTrue(collections.waitForExistence(timeout: 5))
-        collections.tap()
-
-        let collectionsSheet = app.descendants(matching: .any)["mymap.collections-screen"]
-        XCTAssertTrue(collectionsSheet.waitForExistence(timeout: 5))
-
-        app.buttons["mymap.collections-add"].tap()
-        let newCollection = app.alerts["New highlight"]
-        XCTAssertTrue(newCollection.waitForExistence(timeout: 5))
-
-        newCollection.buttons["Cancel"].tap()
-        XCTAssertTrue(collectionsSheet.waitForExistence(timeout: 5))
-
-        app.buttons["mymap.collections-add"].tap()
-        XCTAssertTrue(newCollection.waitForExistence(timeout: 5))
-
-        let nameField = newCollection.textFields["Highlight name"]
-        XCTAssertTrue(nameField.waitForExistence(timeout: 3))
-        nameField.tap()
-        nameField.typeText("Weekend plans")
-        newCollection.buttons["Create"].tap()
-
-        let map = app.descendants(matching: .any)["mymap.map-canvas"].firstMatch
-        XCTAssertTrue(map.waitForExistence(timeout: 5))
-        XCTAssertEqual(map.value as? String, "Highlight: Weekend plans")
-        XCTAssertTrue(app.staticTexts["No memories yet"].exists)
-        XCTAssertTrue(app.buttons["mymap.highlight-add-memories"].exists)
-    }
-
-    @MainActor
-    func testMyMapListLeadingSwipeDoesNotOfferCollectionAction() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data"]
-        app.launchArchiveComponentHarness()
-
-        openMyMapList(app)
-        let select = app.buttons["mymap.select-memories"]
-        XCTAssertTrue(select.waitForExistence(timeout: 5))
-
-        let record = app.buttons[
-            "mymap.list-record.00000000-0000-0000-0000-000000009118"
-        ]
-        XCTAssertTrue(record.waitForExistence(timeout: 5))
-        record.swipeRight()
-
-        XCTAssertFalse(app.buttons["Add to highlight"].exists)
-        XCTAssertFalse(app.descendants(matching: .any)["mymap.collection-picker"].exists)
-        XCTAssertTrue(select.exists)
-        XCTAssertTrue(app.textFields["Search memories"].exists)
-        XCTAssertFalse(app.buttons["Return to list"].exists)
-        XCTAssertFalse(app.descendants(matching: .any)["mymap.compact-capsule"].exists)
-    }
-
-    @MainActor
-    func testMyMapMultipleSelectionCanToggleAndCancelWithoutOpeningMap() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data"]
-        app.launchArchiveComponentHarness()
-        openMyMapList(app)
-
-        let select = app.buttons["mymap.select-memories"]
-        XCTAssertTrue(select.waitForExistence(timeout: 5))
-        let collections = app.buttons["mymap.collections-entry"]
-        XCTAssertTrue(collections.exists)
-        let title = app.navigationBars["Your map"].staticTexts["Your map"]
-        XCTAssertTrue(title.exists)
-        XCTAssertLessThan(select.frame.maxX, title.frame.minX)
-        XCTAssertEqual(collections.label, "See all highlights")
-        XCTAssertGreaterThan(collections.frame.minY, app.textFields["Search memories"].frame.maxY)
-        select.tap()
-
-        let addSelected = app.buttons["mymap.add-selected-memories"]
-        XCTAssertTrue(addSelected.waitForExistence(timeout: 3))
-        XCTAssertFalse(addSelected.isEnabled)
-        XCTAssertEqual(addSelected.value as? String, "0 selected")
-        XCTAssertFalse(app.buttons["Show map"].exists)
-        XCTAssertFalse(collections.exists, "Browsing highlights must not interrupt memory selection")
-
-        let record = app.buttons[
-            "mymap.list-record.00000000-0000-0000-0000-000000009118"
-        ]
-        XCTAssertEqual(record.value as? String, "Not selected")
-        record.tap()
-        XCTAssertEqual(record.value as? String, "Selected")
-        XCTAssertEqual(addSelected.value as? String, "1 selected")
-        XCTAssertTrue(addSelected.isEnabled)
-        XCTAssertTrue(app.navigationBars["Select memories"].exists)
-        XCTAssertTrue(app.buttons["mymap.cancel-selection"].exists)
-        XCTAssertFalse(app.buttons["Return to list"].exists)
-        XCTAssertFalse(app.descendants(matching: .any)["mymap.compact-capsule"].exists)
-
-        // Organizing taps and swipes must not become browsing or deletion.
-        record.swipeLeft()
-        XCTAssertFalse(app.buttons["Remove from your map"].exists)
-        XCTAssertFalse(app.buttons["Delete from your profile and feed"].exists)
-        XCTAssertEqual(addSelected.value as? String, "1 selected")
-        XCTAssertEqual(record.value as? String, "Selected")
-        record.swipeRight()
-        XCTAssertEqual(addSelected.value as? String, "1 selected")
-        XCTAssertEqual(record.value as? String, "Selected")
-        XCTAssertFalse(app.buttons["Return to list"].exists)
-        XCTAssertFalse(app.descendants(matching: .any)["mymap.compact-capsule"].exists)
-        record.tap()
-        XCTAssertEqual(record.value as? String, "Not selected")
-        XCTAssertFalse(addSelected.isEnabled)
-
-        record.tap()
-        app.buttons["mymap.cancel-selection"].tap()
-        XCTAssertTrue(select.waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["Show map"].exists)
-        XCTAssertFalse(addSelected.exists)
-        XCTAssertFalse(app.descendants(matching: .any)["mymap.collections-screen"].exists)
-
-        let browsingScreenshot = XCTAttachment(screenshot: app.screenshot())
-        browsingScreenshot.name = "MyMap list after cancelling selection"
-        browsingScreenshot.lifetime = .keepAlways
-        add(browsingScreenshot)
-
-        select.tap()
-        XCTAssertEqual(addSelected.value as? String, "0 selected")
-        XCTAssertEqual(record.value as? String, "Not selected")
-        app.buttons["mymap.cancel-selection"].tap()
-    }
-
-    @MainActor
-    func testMyMapMultipleSelectionSurvivesSearchAndPickerCancellation() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data"]
-        app.launchArchiveComponentHarness()
-        openMyMapList(app)
-        app.buttons["mymap.select-memories"].tap()
-
-        let kyoto = app.buttons[
-            "mymap.list-record.00000000-0000-0000-0000-000000009118"
-        ]
-        kyoto.tap()
-
-        let search = app.textFields["Search memories"]
-        search.tap()
-        search.typeText("Nairobi")
-        let nairobi = app.buttons[
-            "mymap.list-record.00000000-0000-0000-0000-000000009122"
-        ]
-        XCTAssertTrue(nairobi.waitForExistence(timeout: 3))
-        nairobi.tap()
-
-        let addSelected = app.buttons["mymap.add-selected-memories"]
-        XCTAssertEqual(addSelected.value as? String, "2 selected")
-        addSelected.tap()
-        let picker = app.descendants(matching: .any)["mymap.collection-picker"]
-        XCTAssertTrue(picker.waitForExistence(timeout: 3))
-        app.navigationBars["Add to highlight"].buttons["Cancel"].tap()
-
-        XCTAssertTrue(addSelected.waitForExistence(timeout: 3))
-        XCTAssertEqual(addSelected.value as? String, "2 selected")
-        XCTAssertEqual(nairobi.value as? String, "Selected")
-        XCTAssertEqual(search.value as? String, "Nairobi")
-
-        search.tap()
-        search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "Nairobi".count))
-        XCTAssertTrue(kyoto.waitForExistence(timeout: 3))
-        XCTAssertEqual(kyoto.value as? String, "Selected")
-        XCTAssertEqual(nairobi.value as? String, "Selected")
-        XCTAssertTrue(app.navigationBars["Select memories"].exists)
-        XCTAssertTrue(app.buttons["mymap.cancel-selection"].exists)
-        XCTAssertFalse(app.buttons["Return to list"].exists)
-        XCTAssertFalse(app.descendants(matching: .any)["mymap.compact-capsule"].exists)
-        app.buttons["mymap.cancel-selection"].tap()
-    }
-
-    @MainActor
-    func testMyMapMultipleSelectionCreatesFolderWithOnlySelectedMemories() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data"]
-        app.launchArchiveComponentHarness()
-        openMyMapList(app)
-        app.buttons["mymap.select-memories"].tap()
-
-        let selectedIDs = [
-            "00000000-0000-0000-0000-000000009118",
-            "00000000-0000-0000-0000-000000009120"
-        ]
-        for id in selectedIDs {
-            app.buttons["mymap.list-record.\(id)"].tap()
-        }
-
-        let selectionScreenshot = XCTAttachment(screenshot: app.screenshot())
-        selectionScreenshot.name = "MyMap list with two selected memories"
-        selectionScreenshot.lifetime = .keepAlways
-        add(selectionScreenshot)
-
-        app.buttons["mymap.add-selected-memories"].tap()
-
-        let picker = app.descendants(matching: .any)["mymap.collection-picker"]
-        XCTAssertTrue(picker.waitForExistence(timeout: 3))
-        let newFolder = app.buttons["mymap.picker-new-collection"]
-        newFolder.tap()
-        let naming = app.alerts["New highlight"]
-        XCTAssertTrue(naming.waitForExistence(timeout: 3))
-        naming.buttons["Cancel"].tap()
-        XCTAssertTrue(picker.waitForExistence(timeout: 3))
-
-        newFolder.tap()
-        let name = naming.textFields["Highlight name"]
-        XCTAssertTrue(name.waitForExistence(timeout: 3))
-        name.tap()
-        name.typeText("Selected weekend")
-        naming.buttons["Create"].tap()
-
-        XCTAssertTrue(app.buttons["mymap.select-memories"].waitForExistence(timeout: 5))
-        XCTAssertFalse(picker.exists)
-        XCTAssertFalse(app.buttons["mymap.add-selected-memories"].exists)
-        app.buttons["mymap.collections-entry"].tap()
-        let folder = app.buttons.matching(NSPredicate(
-            format: "identifier BEGINSWITH %@ AND label == %@",
-            "mymap.collection-folder.", "Open Selected weekend"
-        )).firstMatch
-        XCTAssertTrue(folder.waitForExistence(timeout: 3))
-        XCTAssertEqual(folder.value as? String, "2 memories, Only you")
-        folder.tap()
-        let contents = app.buttons["mymap.highlight-contents"]
-        XCTAssertTrue(contents.waitForExistence(timeout: 5))
-        contents.tap()
-        XCTAssertTrue(app.navigationBars["Selected weekend"].waitForExistence(timeout: 3))
-
-        let memberRows = app.buttons.matching(NSPredicate(
-            format: "identifier BEGINSWITH %@", "mymap.collection-memory."
-        ))
-        XCTAssertEqual(memberRows.count, 2)
-        for id in selectedIDs {
-            XCTAssertTrue(app.buttons["mymap.collection-memory.\(id)"].exists)
-        }
-        XCTAssertFalse(app.buttons[
-            "mymap.collection-memory.00000000-0000-0000-0000-000000009122"
-        ].exists)
-    }
-
-    @MainActor
-    func testMyMapMultipleSelectionAddsToExistingFolderWithoutDuplicates() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data"]
-        app.launchArchiveComponentHarness()
-        openMyMapList(app)
-        app.buttons["mymap.select-memories"].tap()
-
-        // Kyoto is already in After dark; Nairobi is not. Both can be selected
-        // before a destination is chosen, but only Nairobi should be appended.
-        app.buttons["mymap.list-record.00000000-0000-0000-0000-000000009118"].tap()
-        app.buttons["mymap.add-selected-memories"].tap()
-        let destination = app.buttons[
-            "mymap.collection-destination.00000000-0000-0000-0000-000000008101"
-        ]
-        XCTAssertTrue(destination.waitForExistence(timeout: 3))
-        XCTAssertFalse(destination.isEnabled, "A destination containing all selected memories is a no-op")
-        app.navigationBars["Add to highlight"].buttons["Cancel"].tap()
-
-        let newMemory = app.buttons[
-            "mymap.list-record.00000000-0000-0000-0000-000000009122"
-        ]
-        XCTAssertTrue(newMemory.waitForExistence(timeout: 3))
-        newMemory.tap()
-        app.buttons["mymap.add-selected-memories"].tap()
-        XCTAssertTrue(destination.waitForExistence(timeout: 3))
-        XCTAssertTrue(destination.isEnabled)
-        destination.tap()
-
-        XCTAssertTrue(app.buttons["mymap.select-memories"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["mymap.add-selected-memories"].exists)
-        app.buttons["mymap.collections-entry"].tap()
-        let folder = app.buttons[
-            "mymap.collection-folder.00000000-0000-0000-0000-000000008101"
-        ]
-        XCTAssertTrue(folder.waitForExistence(timeout: 3))
-        XCTAssertEqual(folder.value as? String, "4 memories, Only you")
-        folder.tap()
-        let contents = app.buttons["mymap.highlight-contents"]
-        XCTAssertTrue(contents.waitForExistence(timeout: 5))
-        contents.tap()
-        XCTAssertTrue(app.navigationBars["After dark"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.staticTexts["4 memories"].exists)
-        XCTAssertEqual(app.buttons.matching(identifier:
-            "mymap.collection-memory.00000000-0000-0000-0000-000000009118"
-        ).count, 1)
-        XCTAssertTrue(app.buttons[
-            "mymap.collection-memory.00000000-0000-0000-0000-000000009122"
-        ].exists)
-
-        app.buttons["Add memories"].tap()
-        let added = app.buttons[
-            "mymap.list-record.00000000-0000-0000-0000-000000009122"
-        ]
-        XCTAssertTrue(added.waitForExistence(timeout: 3))
-        XCTAssertFalse(added.isEnabled)
-        XCTAssertEqual(added.value as? String, "Already in highlight")
-        app.buttons["mymap.cancel-selection"].tap()
-        XCTAssertTrue(app.navigationBars["After dark"].waitForExistence(timeout: 3))
     }
 
     @MainActor
@@ -724,15 +286,14 @@ final class maptalkUITests: XCTestCase {
             app.descendants(matching: .any)["profile-a.unified-map"].firstMatch.waitForExistence(timeout: 5)
         )
         XCTAssertTrue(app.buttons["Sheet Grabber"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["profile-a.map-tools"].exists)
-        XCTAssertFalse(app.buttons["profile-a.return-list"].exists)
+        XCTAssertTrue(app.buttons["profile-c.map.edit"].exists)
 
-        let returnToList = app.buttons["profile-a.focused-map.back"]
+        let returnToList = app.buttons["profile-a.return-list"]
         XCTAssertTrue(returnToList.waitForExistence(timeout: 3))
         returnToList.tap()
 
         XCTAssertTrue(record.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["profile-b.tab.post"].isSelected)
+        XCTAssertTrue(app.buttons["profile-c.tab.post"].isSelected)
     }
 
     @MainActor
@@ -745,7 +306,7 @@ final class maptalkUITests: XCTestCase {
         olderRecord.tap()
         XCTAssertTrue(app.buttons["Sheet Grabber"].waitForExistence(timeout: 5))
 
-        let returnToList = app.buttons["profile-a.focused-map.back"]
+        let returnToList = app.buttons["profile-a.return-list"]
         XCTAssertTrue(returnToList.waitForExistence(timeout: 3))
         returnToList.tap()
         let restored = expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: olderRecord)
@@ -761,11 +322,11 @@ final class maptalkUITests: XCTestCase {
         defer { continueAfterFailure = false }
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        app.launchArchiveComponentHarness()
+        app.launch()
         defer { app.terminate() }
 
-        openMyMapList(app)
-        let record = app.buttons["mymap.list-record.00000000-0000-0000-0000-000000009118"]
+        app.openPersonalPosts()
+        let record = app.revealPersonalPost("00000000-0000-0000-0000-000000009118")
         guard record.waitForExistence(timeout: 5) else {
             XCTFail("The existing bundled portrait-video memory must be available")
             return
@@ -775,7 +336,7 @@ final class maptalkUITests: XCTestCase {
         // The parent's identifier can propagate to its background images.
         // Select the pager explicitly, then find shared chrome globally by ID;
         // compact content may be exposed as Buttons instead of StaticTexts.
-        let pager = app.collectionViews["mymap.compact-capsule"].firstMatch
+        let pager = app.descendants(matching: .any)["maptalk.editable-post.pager"].firstMatch
         guard pager.waitForExistence(timeout: 5) else {
             XCTFail("Selecting the memory must open its ordinary compact card")
             return
@@ -887,74 +448,6 @@ final class maptalkUITests: XCTestCase {
         hierarchy.name = "\(name) — accessibility hierarchy"
         hierarchy.lifetime = .keepAlways
         add(hierarchy)
-    }
-
-    @MainActor
-    func testMyMapListTrailingSwipeConfirmsBeforeRemovingMemory() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data"]
-        app.launchArchiveComponentHarness()
-
-        openMyMapList(app)
-
-        let record = app.buttons[
-            "mymap.list-record.00000000-0000-0000-0000-000000009118"
-        ]
-        XCTAssertTrue(record.waitForExistence(timeout: 5))
-        record.swipeLeft()
-
-        let remove = app.buttons["Remove from your map"]
-        XCTAssertTrue(remove.waitForExistence(timeout: 3))
-        remove.tap()
-
-        let confirmation = app.buttons["Remove"]
-        XCTAssertTrue(confirmation.waitForExistence(timeout: 3))
-        confirmation.tap()
-
-        let rowIsGone = expectation(
-            for: NSPredicate(format: "exists == false"),
-            evaluatedWith: record
-        )
-        wait(for: [rowIsGone], timeout: 3)
-    }
-
-    @MainActor
-    func testMyMapRootLongPressDoesNotEnterOrganizer() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data"]
-        app.launchArchiveComponentHarness()
-
-        openMyMapRootMap(app)
-
-        let source = app.buttons["mymap.map-marker.00000000-0000-0000-0000-000000000112"]
-        XCTAssertTrue(source.waitForExistence(timeout: 5))
-        source.press(forDuration: 0.75)
-
-        XCTAssertFalse(app.buttons["Done"].exists)
-        XCTAssertFalse(app.descendants(matching: .any)["mymap.map-journey-shelf"].exists)
-    }
-
-    @MainActor
-    func testMyMapOverlappingMarkersCycleThroughTheirMemories() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data"]
-        app.launchArchiveComponentHarness()
-
-        openMyMapRootMap(app)
-
-        let stack = app.buttons[
-            "mymap.map-marker-stack.00000000-0000-0000-0000-000000000117:00000000-0000-0000-0000-000000007005"
-        ]
-        XCTAssertTrue(stack.waitForExistence(timeout: 5))
-
-        stack.tap()
-        XCTAssertTrue(app.buttons["Thames Fog Ferry"].waitForExistence(timeout: 3))
-
-        stack.tap()
-        XCTAssertTrue(
-            app.buttons["River Thames ferry deck turned tea bar. Fog lasers!"]
-                .waitForExistence(timeout: 3)
-        )
     }
 
     @MainActor

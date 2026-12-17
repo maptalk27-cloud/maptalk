@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct MySettingsView: View {
+    @ObservedObject var profile: UserMapViewModel
+    @State private var editingProfile = false
     @Environment(\.appEnv) private var environment
     @Environment(\.backendDeleteAccount) private var deleteAccount
     @State private var confirmsDeletion = false
@@ -19,6 +21,11 @@ struct MySettingsView: View {
     var body: some View {
         List {
             Section {
+                Button { editingProfile = true } label: {
+                    Label("Edit Profile", systemImage: "person.crop.circle")
+                }
+                .accessibilityIdentifier("profile.edit")
+
                 Picker(selection: $directionsProvider) {
                     ForEach(MapDirectionsProvider.allCases) { provider in
                         Text(provider.title).tag(provider)
@@ -133,6 +140,18 @@ struct MySettingsView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Settings")
+        .sheet(isPresented: $editingProfile) {
+            if profile.hasConnectedAccount {
+                ConnectedEditProfileSheet(user: profile.user) { handle, avatar in
+                    try await profile.saveConnectedProfile(handle: handle, avatarData: avatar)
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            } else {
+                EditProfileSheet(draft: profile.makeDraft(), onSave: profile.saveProfile)
+                    .presentationDetents([.medium])
+            }
+        }
         .sheet(isPresented: $showsInlineMemorySample) {
             MapInlineMemoryTrial()
                 .presentationDetents([.medium, .large])

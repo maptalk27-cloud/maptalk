@@ -25,11 +25,11 @@ final class AppEnvironment {
     @ObservationIgnored lazy var recordedRoads = RecordedRoadStore(ownerID: currentUser.id, backend: backend)
     // Home pins and the owner's profile are two entrances to the same notebook.
     // Only the card observes in-progress typing; the environment stays stable.
-    @ObservationIgnored lazy var mapPostNotebook: MapEditablePostPreviewStore = {
+    @ObservationIgnored lazy var mapPostNotebook: MapPostStore = {
 #if DEBUG && targetEnvironment(simulator)
         if MapNotebookMergePreview.requested { return MapNotebookMergePreview.store() }
 #endif
-        return MapEditablePostPreviewStore()
+        return MapPostStore()
     }()
 
     var currentUser: User { backend?.user ?? PreviewData.currentUser }

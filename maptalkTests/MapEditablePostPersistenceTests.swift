@@ -20,7 +20,7 @@ struct MapEditablePostPersistenceTests {
         item.inlineBubbles = bubbles
         store.update(item)
         store.close()
-        let reopened = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reopened = MapPostStore(defaults: fixture.defaults)
         reopened.configure(accountID: accountID)
         let saved = try #require(reopened.records.first { $0.id == item.id })
         #expect(saved.caption.isEmpty)
@@ -42,7 +42,7 @@ struct MapEditablePostPersistenceTests {
             return copy
         }
         #expect(try encoded(fixture.store.records) == encoded(expected))
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(try encoded(reloaded.records) == encoded(expected))
     }
@@ -77,7 +77,7 @@ struct MapEditablePostPersistenceTests {
         #expect(moved.latitude == point.latitude && moved.locationID != original.locationID)
         #expect(history.previousPosts[0].visibility == .friendsOnly)
         #expect(history.previousPosts[1].visibility == .publicAll)
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(try encoded(reloaded.records) == encoded(fixture.store.records))
     }
@@ -96,7 +96,7 @@ struct MapEditablePostPersistenceTests {
             #expect(try encoded(fixture.store.records) == encoded([original]))
         }
         fixture.store.commitPendingEdits()
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(try encoded(reloaded.records) == encoded([original]))
     }
@@ -118,7 +118,7 @@ struct MapEditablePostPersistenceTests {
         store.close()
         #expect(store.mapObservation.snapshot.places.first?.cover.id == photoPost.id)
         #expect(store.mapObservation.snapshot.places.first?.cover.photos.count == 9)
-        let reopened = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reopened = MapPostStore(defaults: fixture.defaults)
         reopened.configure(accountID: accountID)
         #expect(reopened.mapObservation.snapshot.places.first?.cover.id == photoPost.id)
         #expect(reopened.records.map(\.createdAt) == original.map(\.createdAt))
@@ -128,7 +128,7 @@ struct MapEditablePostPersistenceTests {
         // fallback and survives another close/relaunch without changing dates.
         reopened.select(textPost.id)
         reopened.close()
-        let textReopened = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let textReopened = MapPostStore(defaults: fixture.defaults)
         textReopened.configure(accountID: accountID)
         #expect(textReopened.mapObservation.snapshot.places.first?.cover.id == textPost.id)
         #expect(textReopened.records.map(\.createdAt) == original.map(\.createdAt))
@@ -146,7 +146,7 @@ struct MapEditablePostPersistenceTests {
         store.update(draft)
 
         // No close, delay, run-loop tick, or Save action occurs before reload.
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         let saved = try #require(reloaded.records.first(where: { $0.id == draft.id }))
         #expect(saved.photos == draft.photos)
@@ -181,7 +181,7 @@ struct MapEditablePostPersistenceTests {
         store.update(emptyDraft)
         store.close()
 
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(Set(reloaded.records.map(\.id)) == [mediaDraft.id, textDraft.id])
         #expect(reloaded.records.first(where: { $0.id == mediaDraft.id })?.photos == mediaDraft.photos)
@@ -245,7 +245,7 @@ struct MapEditablePostPersistenceTests {
         #expect(Set(store.records.map(\.id)) == [legacyEmpty.id, old.id])
         #expect(store.mapObservation.snapshot.places.first?.cover.id == old.id)
         #expect(store.mapObservation.snapshot.places.first?.cover.photos.count == 9)
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(Set(reloaded.records.map(\.id)) == [legacyEmpty.id, old.id])
         #expect(reloaded.mapObservation.snapshot.places.first?.cover.id == old.id)
@@ -264,7 +264,7 @@ struct MapEditablePostPersistenceTests {
         var mediaDraft = try #require(store.selectedRecord)
         mediaDraft.photos = [.init(url: URL(string: "https://example.com/new-photo.jpg")!)]
         store.update(mediaDraft)
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(reloaded.records.first(where: { $0.id == mediaDraft.id })?.photos == mediaDraft.photos)
         #expect(reloaded.mapObservation.snapshot.places.first?.cover.id == mediaDraft.id)
@@ -277,7 +277,7 @@ struct MapEditablePostPersistenceTests {
         store.update(textDraft)
         #expect(store.selectNeighbor(in: store.recordsAtSelectedPlace, offset: 1))
         #expect(store.selectedID == mediaDraft.id)
-        let textReloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let textReloaded = MapPostStore(defaults: fixture.defaults)
         textReloaded.configure(accountID: accountID)
         #expect(textReloaded.records.first(where: { $0.id == textDraft.id })?.caption == textDraft.caption)
         #expect(textReloaded.records.count == 3)
@@ -315,7 +315,7 @@ struct MapEditablePostPersistenceTests {
         store.select(draftID)
         #expect(store.recordsAtSelectedPlace.map(\.id) == pageIDs)
 
-        let whileOpen = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let whileOpen = MapPostStore(defaults: fixture.defaults)
         whileOpen.configure(accountID: accountID)
         #expect(!whileOpen.records.contains(where: { $0.id == draftID }))
         store.close()
@@ -373,7 +373,7 @@ struct MapEditablePostPersistenceTests {
         #expect(store.records.count == 3)
         store.close()
         #expect(Set(store.records.map(\.id)) == [old.id, legacyEmpty.id])
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(Set(reloaded.records.map(\.id)) == [old.id, legacyEmpty.id])
     }
@@ -406,7 +406,7 @@ struct MapEditablePostPersistenceTests {
         store.openLatestRecordAtPlace(containing: draftID)
         #expect(store.selectedID == newest.id)
 
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         reloaded.openLatestRecordAtPlace(containing: older.id)
         #expect(reloaded.selectedID == newest.id)
@@ -477,7 +477,7 @@ struct MapEditablePostPersistenceTests {
         #expect(try encoded(store.records.filter { $0.id == draftID }) == encoded([oldDraft]))
         #expect(store.mapObservation.snapshot.places.count == 2)
         #expect(store.mapObservation.snapshot.recordIDs == [moved.id, sibling.id])
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(try encoded(reloaded.records) == encoded([expected, sibling]))
     }
@@ -504,7 +504,7 @@ struct MapEditablePostPersistenceTests {
         #expect(draft.locationID == original.locationID)
         #expect(draft.latitude == destination.latitude && draft.longitude == destination.longitude)
         #expect(store.ensureLeadingDraftAtSelectedPlace() == draftID)
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(try encoded(reloaded.records) == encoded([expected]))
     }
@@ -533,7 +533,7 @@ struct MapEditablePostPersistenceTests {
         #expect(store.selectedID == source.id)
         #expect(store.recordsAtSelectedPlace.map(\.id) == [target.id, source.id])
         #expect(store.records.first(where: { $0.id == draftID })?.locationID == sibling.locationID)
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(try encoded(reloaded.records) == encoded([expected, sibling, target]))
     }
@@ -560,7 +560,7 @@ struct MapEditablePostPersistenceTests {
         #expect(store.records.first(where: { $0.id == newDraftID })?.locationID == target.locationID)
         #expect(store.mapObservation.snapshot.places.count == 1)
         #expect(store.mapObservation.snapshot.places.first?.count == 2)
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(reloaded.records.first(where: { $0.id == source.id })?.placeName == "")
         #expect(try encoded(reloaded.records.filter { $0.id == target.id }) == encoded([target]))
@@ -621,7 +621,7 @@ struct MapEditablePostPersistenceTests {
         #expect(try encoded(store.records.filter { $0.id == moved.id }) == encoded([moved]))
         #expect(store.selectedID == unrelated.id)
         #expect(store.mapObservation.snapshot.recordIDs == Set(sources.map(\.id) + [unrelated.id]))
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(reloaded.records.count == 6)
         #expect(try encoded(reloaded.records.filter { $0.id == moved.id }) == encoded([moved]))
@@ -660,7 +660,7 @@ struct MapEditablePostPersistenceTests {
         #expect(store.mapObservation.snapshot.places.count == 2)
         #expect(store.mapObservation.snapshot.places.first(where: { $0.id == locationID })?.count == 2)
         #expect(store.mapObservation.snapshot.places.first(where: { $0.id == locationID })?.isSelected == true)
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(try encoded(reloaded.records) == encoded(expected.filter { $0.id != draftID }))
     }
@@ -713,7 +713,7 @@ struct MapEditablePostPersistenceTests {
         #expect(store.mapObservation.snapshot.places.count == 1)
         #expect(store.mapObservation.snapshot.places.first?.count == 4)
         #expect(store.mapObservation.snapshot.recordIDs == Set(originals.map(\.id)))
-        let reloaded = MapEditablePostPreviewStore(defaults: fixture.defaults)
+        let reloaded = MapPostStore(defaults: fixture.defaults)
         reloaded.configure(accountID: accountID)
         #expect(try encoded(reloaded.records) == encoded(expected))
     }
@@ -757,7 +757,7 @@ struct MapEditablePostPersistenceTests {
     }
 
     private func makeStore(records: [MapEditablePostRecord] = []) throws ->
-        (store: MapEditablePostPreviewStore, defaults: UserDefaults, cleanup: () -> Void) {
+        (store: MapPostStore, defaults: UserDefaults, cleanup: () -> Void) {
         struct LegacyState: Encodable {
             let records: [MapEditablePostRecord]
             let didSeedDemo = false
@@ -768,7 +768,7 @@ struct MapEditablePostPersistenceTests {
             defaults.set(try JSONEncoder().encode(LegacyState(records: records)),
                          forKey: "maptalk.mock.inline-post-editor.v1.\(accountID.uuidString)")
         }
-        let store = MapEditablePostPreviewStore(defaults: defaults)
+        let store = MapPostStore(defaults: defaults)
         store.configure(accountID: accountID)
         return (store, defaults, { defaults.removePersistentDomain(forName: suite) })
     }

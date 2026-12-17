@@ -91,7 +91,7 @@ private struct ProfileTimelineSlider: View {
 private struct ProfileTimeline {
     struct Group: Hashable {
         let city: String
-        let kind: ProfileATrialKind
+        let kind: ProfileKind
     }
     let boundaries: [Date]
     let counts: [Int]
@@ -100,10 +100,10 @@ private struct ProfileTimeline {
     let undated: [Group: Int]
     var all: Range<Int> { counts.indices }
 
-    init(entries: [ProfileATrialEntry], calendar: Calendar = .current) {
+    init(entries: [ProfileEntry], calendar: Calendar = .current) {
         let samples = entries.map { entry in
-            (Group(city: ProfileATrialFilterState.city(entry), kind: entry.kind),
-             entry.date == .distantPast ? nil : ProfileATrialFilterState.calendarDay(entry))
+            (Group(city: ProfileFilterState.city(entry), kind: entry.kind),
+             entry.date == .distantPast ? nil : ProfileFilterState.calendarDay(entry))
         }
         let dates = samples.compactMap { $0.1 }
         let first = dates.min() ?? .now
@@ -126,10 +126,10 @@ private struct ProfileTimeline {
         cities = Set(samples.map { $0.0.city }).sorted()
     }
 
-    func selection(for filters: UserMapHomeView.FilterState) -> Range<Int> {
-        guard filters.datePreset == .custom, !counts.isEmpty else { return all }
-        let lower = boundaries.lastIndex { $0 <= filters.customStartDate } ?? 0
-        let upper = boundaries.firstIndex { $0 > filters.customEndDate } ?? counts.count
+    func selection(for filters: ProfileFilterState) -> Range<Int> {
+        guard let dates = filters.dates, !counts.isEmpty else { return all }
+        let lower = boundaries.lastIndex { $0 <= dates.lowerBound } ?? 0
+        let upper = boundaries.firstIndex { $0 >= dates.upperBound } ?? counts.count
         return min(lower, counts.count - 1)..<max(min(lower + 1, counts.count), upper)
     }
 
@@ -144,22 +144,22 @@ private struct ProfileTimeline {
 
 struct ProfileRangeFilterSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @Binding private var filters: UserMapHomeView.FilterState
+    @Binding private var filters: ProfileFilterState
     @State private var selectedCities: Set<String>
-    @State private var selectedLayers: Set<ProfileATrialKind>
-    private let layers: Binding<Set<ProfileATrialKind>>?
+    @State private var selectedLayers: Set<ProfileKind>
+    private let layers: Binding<Set<ProfileKind>>?
     @State private var selection: Range<Int>?
     private let timeline: ProfileTimeline
 
-    init(entries: [ProfileATrialEntry], filters: Binding<UserMapHomeView.FilterState>,
-         layers: Binding<Set<ProfileATrialKind>>? = nil) {
+    init(entries: [ProfileEntry], filters: Binding<ProfileFilterState>,
+         layers: Binding<Set<ProfileKind>>? = nil) {
         let data = ProfileTimeline(entries: entries)
         timeline = data
         _filters = filters
         self.layers = layers
-        _selectedLayers = State(initialValue: layers?.wrappedValue ?? Set(ProfileATrialKind.allCases))
+        _selectedLayers = State(initialValue: layers?.wrappedValue ?? Set(ProfileKind.allCases))
         _selectedCities = State(initialValue: filters.wrappedValue.cities)
-        _selection = State(initialValue: filters.wrappedValue.datePreset == .custom
+        _selection = State(initialValue: filters.wrappedValue.dates != nil
             ? data.selection(for: filters.wrappedValue) : nil)
     }
 
@@ -172,7 +172,7 @@ struct ProfileRangeFilterSheet: View {
         selectedLayers.contains(group.kind) && (selectedCities.isEmpty || selectedCities.contains(group.city))
     }
 
-    private var allLayers: Bool { selectedLayers.count == ProfileATrialKind.allCases.count }
+    private var allLayers: Bool { selectedLayers.count == ProfileKind.allCases.count }
 
     private var histogram: [Int] {
         guard !selectedCities.isEmpty || !allLayers else { return timeline.counts }
@@ -193,7 +193,7 @@ struct ProfileRangeFilterSheet: View {
                 Text(layers != nil ? "Type" : (bins.isEmpty ? "Where" : "When")).font(.headline)
                 Spacer()
                 Button("Reset") {
-                    selectedLayers = Set(ProfileATrialKind.allCases)
+                    selectedLayers = Set(ProfileKind.allCases)
                     selectedCities = []; selection = nil
                 }
                     .font(.subheadline)
@@ -234,12 +234,10 @@ struct ProfileRangeFilterSheet: View {
                 }
             }
             Button {
-                var result = UserMapHomeView.FilterState()
+                var result = ProfileFilterState()
                 result.cities = selectedCities
                 if range != timeline.all {
-                    result.datePreset = .custom
-                    result.customStartDate = timeline.boundaries[range.lowerBound]
-                    result.customEndDate = timeline.endDate(range)
+                    result.dates = timeline.boundaries[range.lowerBound]..<timeline.boundaries[range.upperBound]
                 }
                 filters = result
                 layers?.wrappedValue = selectedLayers
@@ -258,7 +256,7 @@ struct ProfileRangeFilterSheet: View {
         .padding(.bottom, 12)
     }
 
-    private func typeButton(_ kind: ProfileATrialKind, _ title: LocalizedStringKey) -> some View {
+    private func typeButton(_ kind: ProfileKind, _ title: LocalizedStringKey) -> some View {
         let selected = selectedLayers.contains(kind)
         return Button {
             if selected { selectedLayers.remove(kind) } else { selectedLayers.insert(kind) }

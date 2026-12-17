@@ -3,15 +3,15 @@ import CoreLocation
 import Foundation
 import Observation
 
-enum ProfileATrialKind: String, CaseIterable, Hashable {
+enum ProfileKind: String, CaseIterable, Hashable {
     case post, visit, saved
 }
 
 /// A read-only projection. A bookmark never creates a visit; two visits to the
 /// same place stay distinct in the list and share a placeID for the map.
-struct ProfileATrialEntry: Identifiable {
+struct ProfileEntry: Identifiable {
     let id: String
-    let kind: ProfileATrialKind
+    let kind: ProfileKind
     let title: String
     let subtitle: String
     var date: Date
@@ -63,38 +63,49 @@ struct ProfileATrialEntry: Identifiable {
 }
 
 @MainActor
-final class ProfileATrialSource: ObservableObject {
-    @Published private(set) var entries: [ProfileATrialEntry] = []
-    private(set) var ownerPostGrid: [ProfileATrialEntry] = []
-    @Published private(set) var guestEntries: [ProfileATrialEntry] = []
-    @Published private(set) var featuredGuestCities: [String] = []
-    @Published private(set) var user: User
+final class ProfileArchiveSource: ObservableObject {
+    @Published private(set) var entries: [ProfileEntry] = []
+    private(set) var ownerPostGrid: [ProfileEntry] = []
+    @Published private(set) var guestEntries: [ProfileEntry] = []
+    var user: User { profile.user }
     @Published private(set) var savedIssue: String?
     @Published private(set) var hasMoreSaved = false
-    @Published private(set) var visitCountRevision = 0
-    private var ownerVisitCounts: [UUID: Int] = [:]
-    private var requestedCountPlaceIDs = Set<UUID>()
     private let environment: AppEnvironment
     private var subscriptions = Set<AnyCancellable>()
-    private var archiveEntries: [ProfileATrialEntry] = []
-    private var archiveVisits: [ProfileATrialEntry] = []
-    private var ownerRoadRows: [ProfileATrialEntry] = []
+    private var archiveEntries: [ProfileEntry] = []
+    private var archiveVisits: [ProfileEntry] = []
+    private var ownerRoadRows: [ProfileEntry] = []
     private var notebookRecords: [MapEditablePostRecord] = []
-    private var notebookPlacements: [UUID: MapEditablePostPreviewStore.OwnerProfileSnapshot.Placement] = [:]
+    private var notebookPlacements: [UUID: MapPostStore.OwnerProfileSnapshot.Placement] = [:]
     private var removedNotebookIDs: Set<UUID> = []
-    private var savedEntries: [ProfileATrialEntry] = []
+    private var savedEntries: [ProfileEntry] = []
     private var sharedVisitIDs = Set<UUID>()
     private var sharedPostIDs = Set<UUID>()
-    private(set) var publishedPostCount = 0
     private var savedRead: Task<Bool,Never>?
     private var lastBookmarkRefresh: Date?
-    var hasExactSavedCount: Bool {
-        environment.backend == nil || (lastBookmarkRefresh != nil && !hasMoreSaved && savedIssue == nil)
+    let profile: UserMapViewModel
+    let visiting: Bool
+
+    convenience init(environment: AppEnvironment) {
+        self.init(profile: .init(environment: environment, context: .me), visiting: false)
     }
 
-    init(environment: AppEnvironment) {
+    init(profile: UserMapViewModel, visiting: Bool) {
+        self.profile = profile
+        self.visiting = visiting || !profile.isCurrentUser
+        let environment = profile.environment
         self.environment = environment
-        user = environment.currentUser
+        // Each profile snapshot publishes one pair. Never combine new visits with old Posts.
+        if self.visiting || environment.backend != nil {
+            profile.$footprints.zip(profile.$reels).sink { [weak self] places, posts in
+                self?.updateGuest(pois: places.map { footprint in
+                    var place = footprint.ratedPOI
+                    place.checkIns = footprint.visits
+                    return place
+                }, posts: posts)
+            }.store(in: &subscriptions)
+        }
+        guard !self.visiting else { return }
         let archive = environment.myMapArchive
         if let backend = environment.backend {
             backend.roadRecords.sink { [weak self, weak backend] records in
@@ -109,19 +120,6 @@ final class ProfileATrialSource: ObservableObject {
                         poster: backend.cachedRoadPoster(for: record))
                 })
             }.store(in: &subscriptions)
-            backend.$poiVisitDayCounts.sink { [weak self] counts in
-                self?.applyLiveVisitCounts(counts)
-            }.store(in: &subscriptions)
-            backend.$poiVisitCountRevision.removeDuplicates().sink { [weak self] revision in
-                guard let self, visitCountRevision != revision else { return }
-                visitCountRevision = revision
-            }.store(in: &subscriptions)
-            backend.$user.sink { [weak self] in self?.user = $0 }.store(in: &subscriptions)
-            // This is the same durable, moderation-filtered projection used by the public
-            // profile; the recent feed is not the access rule for an older shared pin.
-            backend.ownPublicSnapshots.sink { [weak self] snapshot in
-                self?.updateGuest(pois: snapshot.pois, posts: snapshot.reels)
-            }.store(in: &subscriptions)
             archive.privateSnapshots.sink { [weak self] snap in
                 self?.updateArchive(snap)
             }.store(in: &subscriptions)
@@ -130,7 +128,7 @@ final class ProfileATrialSource: ObservableObject {
                 savedEntries = values.map { value in
                     let place = value.place
                     let category = POICategory(rawValue: place.category)
-                    return ProfileATrialEntry(id: "saved:" + place.id.uuidString, kind: .saved, title: place.name,
+                    return ProfileEntry(id: "saved:" + place.id.uuidString, kind: .saved, title: place.name,
                         subtitle: category?.displayName ?? place.category, date: value.savedAt,
                         coordinate: CLLocationCoordinate2D(latitude: place.coordinate.latitude, longitude: place.coordinate.longitude),
                         placeID: place.id.uuidString, thumbnailURL: nil, isPrivate: true, savedCategory: category)
@@ -161,7 +159,7 @@ final class ProfileATrialSource: ObservableObject {
                     $0.isFavoritedByCurrentUser && !self.environment.myMapArchive.demoUnsavedPlaceIDs.contains($0.poi.id) && seen.insert($0.poi.id).inserted
                 }.map { place in
                     // The demo's bookmarks have no saved-at timestamp. Do not invent a visit date.
-                    ProfileATrialEntry(id: "saved:" + place.poi.id.uuidString, kind: .saved, title: place.poi.name,
+                    ProfileEntry(id: "saved:" + place.poi.id.uuidString, kind: .saved, title: place.poi.name,
                         subtitle: place.poi.category.displayName, date: .distantPast, coordinate: place.poi.coordinate,
                         placeID: place.poi.id.uuidString, thumbnailURL: Self.poster(place.media), isPrivate: true,
                         savedCategory: place.poi.category)
@@ -184,7 +182,7 @@ final class ProfileATrialSource: ObservableObject {
     }
 
     static func roadRow(_ road: RecordedRoad, owner: UUID, date: Date, isPrivate: Bool,
-                        pending: Bool = false, poster: URL? = nil) -> ProfileATrialEntry? {
+                        pending: Bool = false, poster: URL? = nil) -> ProfileEntry? {
         guard road.ownerID == owner, road.coordinates.count >= 2 else { return nil }
         let name = road.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = name.isEmpty || name == "Recorded stretch" ? "On the road" : name
@@ -194,7 +192,7 @@ final class ProfileATrialSource: ObservableObject {
             thumbnailURL: poster, isPrivate: isPrivate, recordedRoad: road, isPendingRoad: pending)
     }
 
-    private func replaceRoadRows(_ rows: [ProfileATrialEntry]) {
+    private func replaceRoadRows(_ rows: [ProfileEntry]) {
         let rows = Self.timeline(rows)
         // A public-feed refresh also emits all owned roads. An unrelated friend's
         // activity must not re-sort our personal archive or reload its thumbnails.
@@ -218,48 +216,9 @@ final class ProfileATrialSource: ObservableObject {
     }
 #endif
 
-    private func ownerCountPlaceID(_ entry: ProfileATrialEntry) -> UUID? {
-        guard !entry.isGuestProjection,
-              entry.kind == .saved || (entry.kind == .visit && entry.checkIn?.userId == environment.myMapArchive.currentUserID),
-              let placeID = entry.placeID.flatMap(UUID.init(uuidString:)) else { return nil }
-        return environment.backend?.canonicalPlaceID(for: placeID) ?? placeID
-    }
-
-    func visitCount(for entry: ProfileATrialEntry) -> Int? {
-        guard environment.backend?.isActive != false, let placeID = ownerCountPlaceID(entry) else { return nil }
-        return ownerVisitCounts[placeID]
-    }
-
-    func loadVisitCounts(for entries: [ProfileATrialEntry]) async {
-        guard let backend = environment.backend, backend.isActive, !Task.isCancelled else { return }
-        let placeIDs = Set(entries.compactMap(ownerCountPlaceID))
-        guard !placeIDs.isEmpty else { return }
-        let oldSize = requestedCountPlaceIDs.count
-        requestedCountPlaceIDs.formUnion(placeIDs)
-        if requestedCountPlaceIDs.count != oldSize { applyLiveVisitCounts(backend.poiVisitDayCounts) }
-        let owner = environment.myMapArchive.currentUserID
-        // Another visible group may contain this place too. Let the bounded,
-        // deduplicated read finish even when the first group scrolls away.
-        await Task { @MainActor in
-            await backend.ensurePOIVisitDayCounts(placeIDs.map { .init(placeId: $0, ownerId: owner) })
-        }.value
-    }
-
-    private func applyLiveVisitCounts(_ counts: [BackendPOIVisitCountKey: Int]) {
-        guard !requestedCountPlaceIDs.isEmpty else { return }
-        let owner = environment.myMapArchive.currentUserID
-        var relevant = [UUID: Int]()
-        for placeID in requestedCountPlaceIDs {
-            if let n = counts[.init(placeId: placeID, ownerId: owner)], n > 0 { relevant[placeID] = n }
-        }
-        guard relevant != ownerVisitCounts else { return }
-        objectWillChange.send()
-        ownerVisitCounts = relevant
-    }
-
     /// Act on the current owner's canonical row, not the cell's cached place or
     /// filtered index. Visits are memories; bookmarks are place relationships.
-    func removePlaceRow(_ entry: ProfileATrialEntry) async throws {
+    func removePlaceRow(_ entry: ProfileEntry) async throws {
         guard entry.kind != .post else { throw BackendClientError.message("This action is only for check-ins and saved places.") }
         guard let row = entries.first(where: { $0.id == entry.id && $0.kind == entry.kind }) else { return }
         let archive = environment.myMapArchive
@@ -349,7 +308,7 @@ final class ProfileATrialSource: ObservableObject {
         return nil
     }
 
-    private func postEntry(_ reel: RealPost, isPrivate: Bool, titleOverride: String? = nil) -> ProfileATrialEntry {
+    private func postEntry(_ reel: RealPost, isPrivate: Bool, titleOverride: String? = nil) -> ProfileEntry {
         let title = titleOverride ?? RealPost.titleLine(in: reel.message) ?? reel.locationName ?? "Post"
         // A Post's custom location identity is never a directory POI or proof of a visit.
         return .init(id: "post:" + reel.id.uuidString, kind: .post, title: title, subtitle: reel.locationName ?? "",
@@ -357,11 +316,11 @@ final class ProfileATrialSource: ObservableObject {
             thumbnailURL: Self.poster(reel), isPrivate: isPrivate, post: reel)
     }
 
-    private func visitEntries(in places: [RatedPOI], forGuest: Bool) -> [ProfileATrialEntry] {
-        let owner = environment.myMapArchive.currentUserID
+    private func visitEntries(in places: [RatedPOI], forGuest: Bool) -> [ProfileEntry] {
+        let owner = user.id
         return places.flatMap { place in
             let id = environment.backend?.canonicalPlaceID(for: place.id) ?? place.id
-            return place.checkIns.filter { $0.userId == owner }.map { archived in
+            return place.checkIns.filter { $0.userId == owner && (!forGuest || $0.ownerOnly != true) }.map { archived in
                 var visit = archived
                 if forGuest {
                     visit.ownerOnly = false
@@ -380,7 +339,7 @@ final class ProfileATrialSource: ObservableObject {
                     slice.tags = visit.tag.map { [.init(tag: $0, count: 1)] } ?? []
                     slice.refreshEndorsementSummary()
                 }
-                return ProfileATrialEntry(id: "visit:" + visit.id.uuidString, kind: .visit, title: place.poi.name,
+                return ProfileEntry(id: "visit:" + visit.id.uuidString, kind: .visit, title: place.poi.name,
                     subtitle: meta.isEmpty ? place.poi.category.displayName : meta, date: visit.activityDate,
                     coordinate: place.poi.coordinate, placeID: id.uuidString, thumbnailURL: Self.poster(visit.media),
                     isPrivate: !forGuest && !sharedVisitIDs.contains(visit.id), checkIn: visit, poi: slice, isGuestProjection: forGuest)
@@ -388,7 +347,7 @@ final class ProfileATrialSource: ObservableObject {
         }
     }
 
-    private static func timeline(_ values: [ProfileATrialEntry]) -> [ProfileATrialEntry] {
+    private static func timeline(_ values: [ProfileEntry]) -> [ProfileEntry] {
         var seen = Set<String>()
         return values.filter { seen.insert($0.id).inserted }.sorted {
             $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date
@@ -396,7 +355,7 @@ final class ProfileATrialSource: ObservableObject {
     }
 
     private func updateGuest(pois: [RatedPOI], posts: [RealPost], excludingVisits removed: Set<UUID> = []) {
-        let owner = environment.myMapArchive.currentUserID
+        let owner = user.id
         let allowedPosts = posts.filter {
             $0.userId == owner && !removedNotebookIDs.contains($0.id)
                 && ($0.visibility == .publicAll || $0.visibility == .friendsOnly)
@@ -409,15 +368,7 @@ final class ProfileATrialSource: ObservableObject {
         // Guest detail, thumbnail and caption all come from the shared record itself,
         // not from a private record that happens to have the same id.
         guestEntries = Self.timeline(allowedPosts.map { postEntry($0, isPrivate: false) } + visits)
-
-        // Mock profile owner's deliberately featured cities. There is no corresponding
-        // consent/locality field on real accounts; leave them empty rather than infer it.
-        if environment.backend == nil, owner == PreviewData.chengsiPublishedProfile.user.id {
-            let visited = Set(visits.compactMap { visit in
-                visit.poi.flatMap { PreviewData.locationLabel(for: $0.id) }.flatMap(UserMapCity.city(from:))
-            })
-            featuredGuestCities = ["Bangkok", "Los Angeles"].filter(visited.contains)
-        }
+        guard !visiting else { return }
 
         let visitIDs = Set(visits.compactMap { $0.checkIn?.id }), postIDs = Set(allowedPosts.map(\.id))
         if sharedVisitIDs != visitIDs || sharedPostIDs != postIDs {
@@ -427,17 +378,6 @@ final class ProfileATrialSource: ObservableObject {
     }
 
     private func updateArchive(_ snap: MyMapArchiveStore.Snapshot) {
-        let me = environment.myMapArchive.currentUserID
-        if environment.backend == nil {
-            // The demo owns the full local archive, unlike a loaded feed or a filtered row slice.
-            var days: [UUID: Set<String>] = [:]
-            for place in snap.pois {
-                for visit in place.checkIns where visit.userId == me {
-                    days[place.id, default: []].insert(POIVisitDay.key(for: visit, coordinate: place.poi.coordinate))
-                }
-            }
-            ownerVisitCounts = days.mapValues(\.count)
-        }
         archiveVisits = visitEntries(in: snap.pois, forGuest: false)
         publishOwnerArchive(snap.reels)
     }
@@ -452,7 +392,7 @@ final class ProfileATrialSource: ObservableObject {
             $0.audience == .privateOnly && !forbidden.contains($0.id) && !removedNotebookIDs.contains($0.id)
         }
         let local = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
-        var posts = reels.compactMap { original -> ProfileATrialEntry? in
+        var posts = reels.compactMap { original -> ProfileEntry? in
             guard original.userId == owner, !tombstones.contains(original.id), !removedNotebookIDs.contains(original.id) else { return nil }
             if environment.backend == nil, environment.myMapArchive.demoEditedPostIDs.contains(original.id) {
                 return postEntry(original, isPrivate: original.visibility == .privateOnly)
@@ -491,11 +431,10 @@ final class ProfileATrialSource: ObservableObject {
             row.date = entry.post?.createdAt ?? entry.date
             return row
         })
-        publishedPostCount = ownerPostGrid.lazy.filter(\.isPublishedPost).count
         publish()
     }
 
-    private func notebookEntry(_ record: MapEditablePostRecord, original: RealPost?, owner: UUID) -> ProfileATrialEntry {
+    private func notebookEntry(_ record: MapEditablePostRecord, original: RealPost?, owner: UUID) -> ProfileEntry {
         let edited = record.mapPost(ownerID: owner)
         var post = original ?? edited
         post.center = edited.center

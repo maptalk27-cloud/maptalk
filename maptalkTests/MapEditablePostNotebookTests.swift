@@ -9,7 +9,7 @@ import Testing
 
 @MainActor
 struct MapEditablePostNotebookTests {
-    private func selectBlankPage(_ store: MapEditablePostPreviewStore) -> UUID? {
+    private func selectBlankPage(_ store: MapPostStore) -> UUID? {
         guard let id = store.ensureLeadingNotebookDraft() else { return nil }
         store.select(id)
         return store.selectedID
@@ -103,7 +103,7 @@ struct MapEditablePostNotebookTests {
     @Test
     func folderGridLabelsEachPostByItsOwnTitleWithAndWithoutMedia() {
         var note = legacyRecord(UUID(), time: 1, caption: "Body, not the explicit title")
-        let media = MapEditablePostPreviewStore.samplePhotos[0]
+        let media = MapPostStore.samplePhotos[0]
         for hasMedia in [false, true] {
             note.photos = hasMedia ? [media] : []
             note.title = "  Post title\n"
@@ -130,7 +130,11 @@ struct MapEditablePostNotebookTests {
         let rows = [published, latest, selected]
         environment.myMapArchive.replaceServerRecords(pois: [], reels: rows)
 
-        #expect(fixture.store.openProfilePost(selected, environment: environment))
+        let history = MapTalkPostLocationLibrary(ownPosts: rows.filter { $0.visibility == .privateOnly },
+                                                visitedPlaces: [], currentUserID: owner)
+        let choice = try #require(history.choices.first)
+        #expect(fixture.store.importHistory(choice) != nil)
+        fixture.store.select(selected.id)
         var edited = try #require(fixture.store.selectedRecord)
         #expect(edited.id == selected.id && edited.locationID == location)
         #expect(Set(fixture.store.recordsAtSelectedPlace.map(\.id)) == [selected.id, latest.id])
@@ -138,13 +142,14 @@ struct MapEditablePostNotebookTests {
         fixture.store.update(edited)
         fixture.store.close()
         let reopened = fixture.reopen()
-        #expect(reopened.openProfilePost(selected, environment: environment))
+        reopened.select(selected.id)
         #expect(reopened.selectedRecord?.caption == edited.caption)
-        published.visibility = .privateOnly
-        #expect(!reopened.openProfilePost(published, environment: environment))
+        reopened.select(published.id)
         #expect(reopened.selectedID == selected.id)
         #expect(reopened.deleteNotebookEntry(selected.id))
-        #expect(!reopened.openProfilePost(selected, environment: environment))
+        _ = reopened.importHistory(choice)
+        reopened.select(selected.id)
+        #expect(reopened.selectedID != selected.id)
         #expect(!reopened.records.contains { $0.id == selected.id })
     }
 
@@ -357,7 +362,7 @@ struct MapEditablePostNotebookTests {
         let group = UUID()
         var older = legacyRecord(group, time: 1, caption: "Older")
         var first = legacyRecord(group, time: 2, caption: "First tile")
-        let photos = Array(MapEditablePostPreviewStore.samplePhotos.prefix(3))
+        let photos = Array(MapPostStore.samplePhotos.prefix(3))
         older.photos = [photos[2]]
         first.photos = Array(photos.prefix(2))
         _ = try #require(store.importHistory(.init(id: "cover", selection:
@@ -555,7 +560,7 @@ struct MapEditablePostNotebookTests {
         let backend = BackendStore(user: .init(id: account, handle: "isolated", avatarURL: nil),
             api: .init(baseURL: URL(string: "https://notebook-tests.invalid")!),
             storageDirectory: directory.appendingPathComponent("backend"), automaticallySync: false, observesConnectivity: false)
-        let store = MapEditablePostPreviewStore(privateStorageContainer: directory, observesConnectivity: false)
+        let store = MapPostStore(privateStorageContainer: directory, observesConnectivity: false)
         #expect(!store.supportsNotebookEditing)
         store.configure(backend: backend)
         #expect(!store.supportsNotebookEditing)
@@ -584,18 +589,18 @@ struct MapEditablePostNotebookTests {
 private struct NotebookFixture {
     let suite = "MapEditablePostNotebookTests.\(UUID().uuidString)"
     let defaults: UserDefaults
-    let store: MapEditablePostPreviewStore
+    let store: MapPostStore
     let account: UUID
 
     init(_ account: UUID) {
         self.account = account
         defaults = UserDefaults(suiteName: suite)!
-        store = MapEditablePostPreviewStore(defaults: defaults)
+        store = MapPostStore(defaults: defaults)
         store.configure(accountID: account)
     }
 
-    func reopen() -> MapEditablePostPreviewStore {
-        let new = MapEditablePostPreviewStore(defaults: defaults)
+    func reopen() -> MapPostStore {
+        let new = MapPostStore(defaults: defaults)
         new.configure(accountID: account)
         return new
     }

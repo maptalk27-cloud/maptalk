@@ -16,13 +16,13 @@ enum MapNotebookMergePreview {
         override func data(forKey defaultName: String) -> Data? { nil }
         override func set(_ value: Any?, forKey defaultName: String) {}
     }
-    static func store() -> MapEditablePostPreviewStore {
+    static func store() -> MapPostStore {
         .init(defaults: DemoDefaults(), privateStorageContainer: FileManager.default.temporaryDirectory,
               observesConnectivity: false,
               previewsPublication: classicLayout || ProcessInfo.processInfo.arguments.contains("--preview-post-publication"))
     }
 
-    static func seed(_ store: MapEditablePostPreviewStore, near visit: CLLocationCoordinate2D) -> MKCoordinateRegion? {
+    static func seed(_ store: MapPostStore, near visit: CLLocationCoordinate2D) -> MKCoordinateRegion? {
         if classicLayout { return seedClassicLayout(store) }
         let anchor = MKMapPoint(visit), unit = MKMapPointsPerMeterAtLatitude(visit.latitude)
         func point(_ east: Double) -> CLLocationCoordinate2D {
@@ -34,7 +34,7 @@ enum MapNotebookMergePreview {
             guard var row = store.selectedRecord else { return nil }
             row.title = title
             row.caption = text
-            row.photos = [MapEditablePostPreviewStore.samplePhotos[photo]]
+            row.photos = [MapPostStore.samplePhotos[photo]]
             if title == "Coffee stop", let portraits = editHitPhotos() { row.photos = portraits }
             store.update(row)
             return row
@@ -57,7 +57,7 @@ enum MapNotebookMergePreview {
         return MKCoordinateRegion(center: point(0), latitudinalMeters: 1_650, longitudinalMeters: 1_650)
     }
 
-    private static func seedClassicLayout(_ store: MapEditablePostPreviewStore) -> MKCoordinateRegion? {
+    private static func seedClassicLayout(_ store: MapPostStore) -> MKCoordinateRegion? {
         // Copy Resources includes these existing DesignLabs stock images only in simulator Debug.
         guard let beach = Bundle.main.url(forResource: "beach", withExtension: "jpg"),
               let lake = Bundle.main.url(forResource: "lake", withExtension: "jpg") else { return nil }

@@ -223,7 +223,7 @@ struct BubbleMemberSelectionButton: View {
 struct MapInlineAuthorPicker: View {
     @Environment(\.postToolColorScheme) private var appAppearance
     @Environment(\.colorScheme) private var fallbackAppearance
-    private let entries: [ProfileATrialEntry]
+    private let entries: [ProfileEntry]
     private let known: Set<UUID>
     private let existingTitles: [UUID: String]
     let budget: Int
@@ -237,7 +237,52 @@ struct MapInlineAuthorPicker: View {
     @Environment(\.calendar) private var calendar
     @State private var selection: [UUID]
     @State private var expandedID: UUID?
-    @State private var filter = ProfileATrialFilterState()
+    @State private var filter = ProfileFilterState()
+    @State private var searchText = ""
+    @FocusState private var isSearchFocused: Bool
+    @State private var showingFilters = false
+
+    private var searchBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 9) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                TextField("Search memories", text: $searchText)
+                    .font(.subheadline)
+                    .focused($isSearchFocused)
+                    .submitLabel(.search)
+                    .accessibilityIdentifier("inline-bubble.search")
+
+                if searchText.isEmpty == false {
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            Button {
+                isSearchFocused = false
+                showingFilters = true
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(filter.hasConstraints ? Color.white : Color.primary)
+                    .frame(width: 38, height: 38)
+                    .background(filter.hasConstraints ? Color.black : Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Filter records")
+            .accessibilityIdentifier("inline-bubble.filters")
+        }
+    }
+
 
     init(items: [MapPostInlineMember], initial: [UUID], budget: Int,
          title: String? = nil, requiresSelection: Bool = false,
@@ -258,16 +303,31 @@ struct MapInlineAuthorPicker: View {
     }
 
     var body: some View {
-        let groups = Dictionary(grouping: filter.filtered(entries: entries, section: nil)) {
-            calendar.startOfDay(for: ProfileATrialFilterState.calendarDay($0))
+        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtering = filter.hasConstraints || !needle.isEmpty
+        let scoped = filter.filtered(entries: entries, section: nil)
+        let matches = needle.isEmpty ? scoped : scoped.filter {
+            $0.title.localizedCaseInsensitiveContains(needle)
+                || $0.subtitle.localizedCaseInsensitiveContains(needle)
+                || ProfileFilterState.city($0).localizedCaseInsensitiveContains(needle)
+        }
+        let groups = Dictionary(grouping: matches) {
+            calendar.startOfDay(for: ProfileFilterState.calendarDay($0))
         }
         let unavailable = selection.filter { !known.contains($0) }
         let days = groups.keys.sorted(by: >)
         return NavigationStack {
             VStack(spacing: 0) {
-                ProfileATrialFilterBar(state: $filter, entries: entries, section: nil, identifier: "inline-bubble")
+                searchBar
+                    .padding(.horizontal, 16)
+                    .onSubmit(of: .search) { isSearchFocused = false }
+                    .sheet(isPresented: $showingFilters) {
+                        ProfileRangeFilterSheet(entries: entries, filters: $filter)
+                            .presentationDetents([.height(410), .large])
+                            .presentationDragIndicator(.visible)
+                    }
                 List {
-                    if !filter.hasConstraints && !unavailable.isEmpty {
+                    if !filtering && !unavailable.isEmpty {
                         Section("Previously selected") {
                             ForEach(unavailable, id: \.self) { id in
                                 HStack {
@@ -296,9 +356,9 @@ struct MapInlineAuthorPicker: View {
                 .listStyle(.plain)
                 .scrollDismissesKeyboard(.immediately)
                 .overlay {
-                    if groups.isEmpty && (filter.hasConstraints || unavailable.isEmpty) {
-                        ContentUnavailableView(filter.hasConstraints ? "No matching memories" : "No memories to add",
-                                               systemImage: filter.hasConstraints ? "magnifyingglass" : "photo.on.rectangle")
+                    if groups.isEmpty && (filtering || unavailable.isEmpty) {
+                        ContentUnavailableView(filtering ? "No matching memories" : "No memories to add",
+                                               systemImage: filtering ? "magnifyingglass" : "photo.on.rectangle")
                         .allowsHitTesting(false)
                     }
                 }
@@ -338,7 +398,7 @@ struct MapInlineAuthorPicker: View {
         return b.ownedMemories[id]
     }
 
-    private func row(_ entry: ProfileATrialEntry, id: UUID) -> some View {
+    private func row(_ entry: ProfileEntry, id: UUID) -> some View {
         let media = entry.checkIn?.media.first
         let hasMedia = media != nil || backendRow(id)?.media.isEmpty == false
         return VStack(alignment: .leading, spacing: 6) {

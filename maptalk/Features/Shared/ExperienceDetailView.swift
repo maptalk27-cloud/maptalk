@@ -680,12 +680,7 @@ struct ExperienceDetailView: View {
             .environment(\.allowsPersonalPOIPinning, false)
         }
         .fullScreenCover(item: $selectedProfileContext) { context in
-            NavigationStack {
-                UserProfileView(
-                    viewModel: .init(environment: environment, context: context),
-                    showsCloseButton: true
-                )
-            }
+            PersonalProfileView(viewModel: .init(environment: environment, context: context), presented: true)
             .environment(\.friendStoryExpectedMedia, [])
             .environment(\.friendStoryOnMediaReady, nil)
             .environment(\.friendStoryPlaybackEnabled, true)

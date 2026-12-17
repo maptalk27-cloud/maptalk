@@ -299,7 +299,7 @@ final class MapEditablePostMapObservation: ObservableObject {
 /// Shared editing mechanics with separate mock and account-scoped real stores.
 /// Real edits are private and use their own durable revision-aware sync queue.
 @MainActor
-final class MapEditablePostPreviewStore: ObservableObject {
+final class MapPostStore: ObservableObject {
     @Published private(set) var records: [MapEditablePostRecord] = []
     @Published var selectedID: UUID? {
         didSet {
@@ -700,8 +700,8 @@ final class MapEditablePostPreviewStore: ObservableObject {
     /// A disposable workspace for organizing existing Posts. Never configure a
     /// backend or read/write the home notebook's persistence namespace.
     static func layoutSession(owner: UUID, records: [MapEditablePostRecord],
-                              names: [UUID: String]) -> MapEditablePostPreviewStore {
-        let store = MapEditablePostPreviewStore(observesConnectivity: false)
+                              names: [UUID: String]) -> MapPostStore {
+        let store = MapPostStore(observesConnectivity: false)
         store.layoutOnly = true
         store.accountID = owner
         store.records = records
@@ -886,61 +886,6 @@ final class MapEditablePostPreviewStore: ObservableObject {
             else { return .init() }
             return snapshot
         }.removeDuplicates().eraseToAnyPublisher()
-    }
-
-    /// A list picks an entry, not a location's newest record or remembered
-    /// cover. Never turn a public Post, Bubble or a queued publication into a
-    /// writable private notebook copy just because it appears in Me.
-    @discardableResult
-    func openProfilePost(_ post: RealPost, environment: AppEnvironment) -> Bool {
-        let owner = environment.currentUser.id
-        guard post.userId == owner,
-              environment.myMapArchive.currentUserID == owner else { return false }
-        if let connected = environment.backend {
-            guard connected.isActive, connected.user.id == owner else { return false }
-            configure(backend: connected)
-            guard !productionLoadFailed, productionNamespace == connected.privateMapEditorNamespace,
-                  !connected.organizerMapUnavailableIDs.contains(post.id) else { return false }
-            if post.visibility != .privateOnly || post.capsuleId != nil {
-                guard let source = connected.ownedMemories[post.id],
-                      source.id == post.id, source.ownerId == owner, source.owner.id == owner,
-                      source.kind == "reel", source.cluster?.id == post.capsuleId,
-                      source.editRevision != nil || connected.supportsPostPublication == true,
-                      source.visibility == MapEditablePostAudience(post.visibility).rawValue,
-                      source.visibility == "public" || source.visibility == "friends" || source.cluster != nil,
-                      let row = records.first(where: { $0.id == post.id }), row.isPlacementOnly || canShareOriginalBubble(row),
-                      row.audience == MapEditablePostAudience(post.visibility)
-                else { return false }
-                select(row.id)
-                return selectedID == row.id
-            }
-            guard !connected.privateMapEditorUnavailableIDs.contains(post.id) else { return false }
-            // Only an actual editor row is writable: a server-authorized
-            // record or an already-durable, locally authored private entry.
-            // Never create one from a list projection in a live account.
-        } else {
-            guard post.visibility == .privateOnly, post.capsuleId == nil else { return false }
-            configure(accountID: owner)
-            guard !isDeletedNotebookEntry(post.id) else { return false }
-            let archive = environment.myMapArchive.privateSnapshots.value.reels
-            if let source = archive.first(where: { $0.id == post.id }) {
-                guard source.userId == owner, source.visibility == .privateOnly, source.capsuleId == nil
-                else { return false }
-                // Filtering the profile to one search result must not create a
-                // different legacy place ID or hide another private sibling.
-                let authorized = archive.filter {
-                    $0.userId == owner && $0.visibility == .privateOnly && $0.capsuleId == nil
-                }
-                let choices = MapTalkPostLocationLibrary(ownPosts: authorized, visitedPlaces: [],
-                                                         currentUserID: owner).choices
-                guard let choice = choices.first(where: { $0.previousPosts.contains { $0.id == post.id } }),
-                      importHistory(choice) != nil else { return false }
-            }
-        }
-        guard let record = records.first(where: { $0.id == post.id }), !record.isPlacementOnly,
-              !isTransientDraft(post.id) else { return false }
-        select(post.id)
-        return selectedID == post.id
     }
 
     /// Read the original from this owner's archive; local organization changes only
@@ -1584,7 +1529,7 @@ final class MapEditablePostPreviewStore: ObservableObject {
     func importMedia(_ items: [PhotosPickerItem], recordID: UUID, replacingID: UUID? = nil,
                      revision: Binding<MapEditablePostRecord?>? = nil, retainingIn directory: URL? = nil,
                      load: @escaping @MainActor (PhotosPickerItem, URL?) async throws -> MapEditablePostPhoto = MapEditablePostMediaImport.load) {
-        func target(in store: MapEditablePostPreviewStore) -> MapEditablePostRecord? {
+        func target(in store: MapPostStore) -> MapEditablePostRecord? {
             if let revision {
                 guard store.layoutOnly, revision.wrappedValue?.id == recordID else { return nil }
                 return revision.wrappedValue
@@ -1914,7 +1859,7 @@ final class MapEditablePostPreviewStore: ObservableObject {
 
 // MARK: - Real-account private editor
 
-extension MapEditablePostPreviewStore {
+extension MapPostStore {
     func configure(backend: BackendStore) {
         guard !previewsPublication else { return }
         let namespace = backend.privateMapEditorNamespace

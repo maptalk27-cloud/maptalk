@@ -107,18 +107,14 @@ final class MapPostInlineAuthorUITests: XCTestCase {
             "--map-recommendation-preview", "--preview-notebook-merge", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
         defer { app.terminate() }
-        let posts = app.buttons["profile-b.tab.post"]
+        let posts = app.buttons["profile-c.tab.post"]
         XCTAssertTrue(posts.waitForExistence(timeout: 10))
         posts.tap()
-        let search = app.textFields["profile-a.search"]
-        search.tap()
-        search.typeText("MyMap\n")
-        let row = app.buttons["profile-b.row.post:00000000-0000-0000-0000-000000043505"]
-        XCTAssertTrue(row.waitForExistence(timeout: 6))
-        row.tap()
-        let edit = app.buttons["maptalk.editable-post.edit-toggle"].firstMatch
-        XCTAssertTrue(edit.waitForExistence(timeout: 6))
-        edit.tap()
+        app.revealPersonalPost("00000000-0000-0000-0000-000000043505").tap()
+        let options = app.buttons["Post options"].firstMatch
+        XCTAssertTrue(options.waitForExistence(timeout: 6))
+        options.tap()
+        app.buttons.matching(NSPredicate(format: "label == 'Edit' AND identifier != 'profile-c.map.edit'")).firstMatch.tap()
         let insert = app.buttons["maptalk.editable-post.add-bubble"].firstMatch
         XCTAssertTrue(insert.waitForExistence(timeout: 5) && insert.isHittable)
         insert.tap()
@@ -128,7 +124,7 @@ final class MapPostInlineAuthorUITests: XCTestCase {
         member.tap()
         app.buttons["inline-bubble.confirm"].tap()
         XCTAssertTrue(app.buttons["maptalk.editable-post.read-bubble"].firstMatch.waitForExistence(timeout: 5))
-        let done = app.buttons["maptalk.editable-post.done-editing"].firstMatch
+        let done = app.buttons["Save changes"].firstMatch
         XCTAssertTrue(done.waitForExistence(timeout: 5))
         done.tap()
         let read = app.buttons["maptalk.editable-post.read-bubble"].firstMatch
@@ -141,7 +137,7 @@ final class MapPostInlineAuthorUITests: XCTestCase {
         XCTAssertTrue(selectedMemory.waitForExistence(timeout: 6), "Private preview must replay the selected memory on the map.")
         back.tap()
         XCTAssertTrue(read.waitForExistence(timeout: 5) && read.isHittable)
-        XCTAssertTrue(edit.exists, "Back should restore the same private Post in read mode.")
+        XCTAssertTrue(options.exists, "Back should restore the same private Post in read mode.")
     }
 }
 #endif

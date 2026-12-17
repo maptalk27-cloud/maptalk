@@ -9,15 +9,15 @@ final class ExperienceSheetGestureUITests: XCTestCase {
 
     @MainActor
     func testVideoMiddlePullCollapsesMapCardAndHorizontalPagingStillWorks() throws {
-        let app = launchDemo(archiveComponent: true)
+        let app = launchDemo()
         defer { app.terminate() }
-        app.enterArchiveComponentHarness()
+        app.openPersonalPosts()
 
-        let record = app.buttons["mymap.list-record.00000000-0000-0000-0000-000000009118"]
+        let record = app.revealPersonalPost("00000000-0000-0000-0000-000000009118")
         XCTAssertTrue(record.waitForExistence(timeout: 5))
         record.tap()
 
-        let pager = app.collectionViews["mymap.compact-capsule"].firstMatch
+        let pager = app.descendants(matching: .any)["maptalk.editable-post.pager"].firstMatch
         XCTAssertTrue(pager.waitForExistence(timeout: 5))
         waitForDetent("Half screen", in: app)
         pager.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.45)).tap()
@@ -54,16 +54,16 @@ final class ExperienceSheetGestureUITests: XCTestCase {
 
     @MainActor
     func testPhotoMiddlePullCollapsesMapCard() throws {
-        let app = launchDemo(archiveComponent: true)
+        let app = launchDemo()
         defer { app.terminate() }
-        app.enterArchiveComponentHarness()
-        let record = app.buttons["mymap.list-record.00000000-0000-0000-0000-000000009122"]
+        app.openPersonalPosts()
+        let record = app.revealPersonalPost("00000000-0000-0000-0000-000000009122")
         XCTAssertTrue(record.waitForExistence(timeout: 5))
         for _ in 0..<3 where !record.isHittable { app.swipeUp() }
         XCTAssertTrue(record.isHittable)
         record.tap()
 
-        let pager = app.collectionViews["mymap.compact-capsule"].firstMatch
+        let pager = app.descendants(matching: .any)["maptalk.editable-post.pager"].firstMatch
         XCTAssertTrue(pager.waitForExistence(timeout: 5))
         waitForDetent("Half screen", in: app)
         pager.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.7)).tap()
@@ -157,10 +157,10 @@ final class ExperienceSheetGestureUITests: XCTestCase {
     }
 
     @MainActor
-    private func launchDemo(archiveComponent: Bool = false) -> XCUIApplication {
+    private func launchDemo() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        if archiveComponent { app.launchArchiveComponentHarness() } else { app.launch() }
+        app.launch()
         return app
     }
 

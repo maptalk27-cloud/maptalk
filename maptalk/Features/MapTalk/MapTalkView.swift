@@ -70,7 +70,7 @@ struct MapTalkView: View {
     @State private var mapPostPinName = ""
     @StateObject private var mapPostPinCoverage = MapPostPinCoverageCache()
     // The editor observes its live text; the map only observes marker/selection changes.
-    private var editablePostPreview: MapEditablePostPreviewStore { environment.mapPostNotebook }
+    private var editablePostPreview: MapPostStore { environment.mapPostNotebook }
     @State private var editablePostMapSnapshot = MapEditablePostMapSnapshot.empty
     @State private var didOpenEditablePostPreview = false
     @State private var positionedEditablePostLocationID: UUID?

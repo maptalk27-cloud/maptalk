@@ -4,18 +4,13 @@ import MapKit
 /// The signed-in person's profile and map share one archive. Friend preview
 /// only receives the already shared projection, never the private archive.
 struct PersonalProfileView: View {
-    enum Presentation {
-        case archive
-        case simpleOwner(onPreviewFriend: (() -> Void)? = nil)
-        case friendPreview(onBack: () -> Void)
-    }
-
-    let environment: AppEnvironment
-    private let presentation: Presentation
-    @StateObject private var source: ProfileATrialSource
-    @State private var guest = false
-    @State private var section: ProfileATrialKind = .visit
-    @State private var filters: [ProfileATrialKind: ProfileATrialFilterState] = [:]
+    @Environment(\.dismiss) private var dismiss
+    private var environment: AppEnvironment { source.profile.environment }
+    private var guest: Bool { source.visiting || previewing }
+    @State private var previewing = false
+    @StateObject private var source: ProfileArchiveSource
+    @State private var section: ProfileKind = .post
+    @State private var filters: [ProfileKind: ProfileFilterState] = [:]
     @State private var isMap = false
     @State private var postLayout = ProfilePostLayout()
     @State private var loadedLayoutFile: URL?
@@ -24,26 +19,17 @@ struct PersonalProfileView: View {
     @State private var fromRow = false
     private enum MapFocus { case none, overOverview, hidingTabs }
     @State private var mapFocus = MapFocus.none
-    private var hasCard: Bool { mapFocus != .none }
-    @State private var request: ProfileATrialFocusRequest?
+    @State private var request: ProfileFocusRequest?
     @State private var returningPostID: String?
-    @State private var mapFilters = ProfileATrialFilterState()
-    @State private var layers = Set(ProfileATrialKind.allCases)
+    @State private var mapFilters = ProfileFilterState()
+    @State private var layers = Set(ProfileKind.allCases)
 
-    init(environment: AppEnvironment, presentation: Presentation = .archive) {
-        self.environment = environment
-        self.presentation = presentation
-        _source = StateObject(wrappedValue: ProfileATrialSource(environment: environment))
-        if case .simpleOwner = presentation { _section = State(initialValue: .post) }
-        if case .friendPreview = presentation { _guest = State(initialValue: true) }
+    init(viewModel: @autoclosure @escaping () -> UserMapViewModel, presented: Bool = false) {
+        _source = StateObject(wrappedValue: ProfileArchiveSource(profile: viewModel(), visiting: presented))
         #if DEBUG && targetEnvironment(simulator)
-        if case .simpleOwner = presentation, MyMapLayoutComparisonPreview.isRequested,
-           ProcessInfo.processInfo.arguments.contains("--compare-map") {
-            _isMap = State(initialValue: true)
-        }
-        if case .archive = presentation, ProcessInfo.processInfo.arguments.contains("--profile-b-friend") {
-            _guest = State(initialValue: true)
-        }
+        let args = ProcessInfo.processInfo.arguments
+        _previewing = State(initialValue: args.contains("--profile-b-friend") || args.contains("--compare-friend"))
+        _isMap = State(initialValue: !presented && args.contains("--compare-map"))
         if ProcessInfo.processInfo.arguments.contains("--profile-map-camera-fixture") {
             // Start with two real demo POIs on screen, as if this overview had
             // previously been panned here. Tapping and moving use native MapKit.
@@ -62,13 +48,6 @@ struct PersonalProfileView: View {
                     .allowsHitTesting(!isMap).accessibilityHidden(isMap)
                 if isMap { map.zIndex(1) }
             }
-            .overlay(alignment: .bottom) {
-                if !usesSimpleProfile && !isMap {
-                    ArchiveMapListToggle(isMap: false, action: openOverview)
-                        .accessibilityIdentifier("profile-b.open-map")
-                        .padding(.bottom, 18)
-                }
-            }
             .toolbar(.hidden, for: .navigationBar)
             .toolbar(guest || (isMap && (fromRow || mapFocus == .hidingTabs)) ? .hidden : .automatic, for: .tabBar)
         }
@@ -85,13 +64,13 @@ struct PersonalProfileView: View {
             Button("OK", role: .cancel) {}
         } message: { Text("Changes to the layout couldn't be saved on this device.") }
         .task(id: bookmarkDemand) {
-            guard bookmarkDemand != .none else { return }
-            await source.prepareBookmarks(all: bookmarkDemand == .all)
+            guard bookmarkDemand else { return }
+            await source.prepareBookmarks(all: true)
         }
     }
 
     private var layoutFile: URL? {
-        guard case .simpleOwner = presentation else { return nil }
+        guard !source.visiting else { return nil }
         var namespace = environment.backend?.privateMapEditorNamespace ?? "demo-\(environment.currentUser.id)"
         #if DEBUG && targetEnvironment(simulator)
         if MyMapLayoutComparisonPreview.isRequested { namespace = "comparison-" + namespace }
@@ -105,25 +84,12 @@ struct PersonalProfileView: View {
         do { try postLayout.save(to: file) } catch { layoutError = true }
     }
 
-    private enum BookmarkDemand: Equatable { case none, first, all }
-    private var usesSimpleProfile: Bool {
-        if case .archive = presentation { return guest }
-        return true
+    private var bookmarkDemand: Bool {
+        !guest && (isMap ? !fromRow && layers.contains(.saved) : section == .saved)
     }
 
     private func toggleAudience() {
-        switch presentation {
-        case let .friendPreview(onBack): onBack()
-        case let .simpleOwner(onPreviewFriend?): onPreviewFriend()
-        default: guest.toggle()
-        }
-    }
-
-    private var bookmarkDemand: BookmarkDemand {
-        guard !guest else { return .none }
-        if isMap { return !fromRow && layers.contains(.saved) ? .all : .none }
-        guard section == .saved else { return .none }
-        return usesSimpleProfile ? .all : .first
+        if source.visiting { dismiss() } else { previewing.toggle() }
     }
 
     private func openOverview() {
@@ -134,37 +100,28 @@ struct PersonalProfileView: View {
     }
 
     private var profile: some View {
-        // The original tab counts published posts. The simple profile counts
-        // only the records available to the current viewer.
-        var counts: [ProfileATrialKind: Int] = [.post: source.publishedPostCount]
-        if usesSimpleProfile {
-            // The POI stat is a place count, not a total of check-in rows.
-            let visible = guest ? source.guestEntries : source.entries
-            counts[.visit] = Set(visible.lazy.filter { $0.kind == .visit }.compactMap(\.placeID)).count
-            counts[.post] = visible.lazy.filter { $0.kind == .post }.count
-        } else {
-            counts[.visit] = 0
-            counts[.saved] = 0
-            for entry in source.entries where entry.kind != .post { counts[entry.kind, default: 0] += 1 }
-            if !source.hasExactSavedCount { counts[.saved] = nil }
-        }
+        let visible = guest ? source.guestEntries : source.entries
+        let counts: [ProfileKind: Int] = [
+            .visit: Set(visible.lazy.filter { $0.kind == .visit }.compactMap(\.placeID)).count,
+            .post: visible.lazy.filter { $0.kind == .post }.count
+        ]
         let key = guest ? .post : section
-        let archiveFilter: Binding<ProfileATrialFilterState> = guest ? .constant(.init())
+        let archiveFilter: Binding<ProfileFilterState> = guest ? .constant(.init())
             : Binding(get: { filters[key] ?? .init() }, set: { filters[key] = $0 })
-        return UserProfileView(viewModel: .init(environment: environment, context: .me),
-            personalArchive: .init(isGuest: guest, usesSimpleProfile: usesSimpleProfile, section: $section, counts: counts,
+        return UserProfileView(viewModel: source.profile,
+            personalArchive: .init(isGuest: guest, section: $section, counts: counts,
                 toggleAudience: toggleAudience,
                 openMap: openOverview,
-                filterBar: guest ? nil : ProfileATrialFilterBar(
+                filterBar: guest ? nil : ProfileFilterBar(
                     state: archiveFilter, entries: key == .post ? source.ownerPostGrid : source.entries,
-                    section: key, horizontalInset: 0, filterOnly: usesSimpleProfile),
+                    section: key),
                 archive: { scroll in
-                    PersonalProfileArchive(source: source, isGuest: guest, usesSimpleProfile: usesSimpleProfile,
+                    PersonalProfileArchive(source: source, isGuest: guest,
                                            section: $section, filter: archiveFilter, scroll: scroll,
                                            returningPostID: $returningPostID) { entry, queue in
                         returningPostID = nil
                         request = .init(entry: entry, queue: queue)
-                        let opensMap = usesSimpleProfile && entry.kind == .post
+                        let opensMap = entry.kind == .post
                         fromRow = !opensMap
                         mapFocus = opensMap ? .overOverview : .hidingTabs
                         isMap = true
@@ -176,7 +133,7 @@ struct PersonalProfileView: View {
     private var map: some View {
         let allowed = guest ? source.guestEntries : source.entries
         let scope = (guest || fromRow) ? allowed : allowed.filter { layers.contains($0.kind) }
-        let profileMap = usesSimpleProfile && !fromRow
+        let profileMap = !fromRow
         let editable = profileMap && !guest
         var filtered = (guest || fromRow) ? allowed : mapFilters.filtered(entries: scope, section: nil)
         // A row can be outside the map's filters. Keep the grid reachable during
@@ -187,11 +144,11 @@ struct PersonalProfileView: View {
         }
         let visible = editable ? postLayout.applying(to: filtered) : filtered
         let tools: ((Binding<Bool>, Binding<Bool>) -> ProfileOwnerMapTools)? = editable ? { editing, showingFilters in
-            ProfileOwnerMapTools(filters: $mapFilters.facets, layers: $layers, editing: editing,
+            ProfileOwnerMapTools(filters: $mapFilters, layers: $layers, editing: editing,
                                  entries: allowed, showingFilters: showingFilters)
         } : nil
-        return ProfileATrialUnifiedMap(entries: visible, environment: environment, isGuestPreview: guest,
-            usesTopBackButton: usesSimpleProfile, postOwnerID: profileMap ? source.user.id : nil,
+        return ProfileMapView(entries: visible, environment: environment, isGuestPreview: guest,
+            postOwnerID: profileMap ? source.user.id : nil,
             ownerTools: tools, acceptLayout: saveLayout,
             folderNames: editable ? postLayout.names : [:], request: $request,
             initialViewport: guest || fromRow ? nil : ownerViewport,
@@ -209,14 +166,8 @@ struct PersonalProfileView: View {
                 else { mapFocus = .hidingTabs }
             })
         .overlay(alignment: .top) {
-            if !usesSimpleProfile || guest {
-                ProfileATrialMapTools(user: source.user, canFilter: !guest && !fromRow && !hasCard,
-                    filters: $mapFilters, layers: $layers, entries: scope) {
-                    if case .archive = presentation, !guest {
-                        ArchiveMapOrganizerButton(environment: environment)
-                    }
-                }
-                .padding(.horizontal,14).padding(.top,4)
+            if guest {
+                ProfileMapIdentityBadge(user: source.user).frame(minHeight: 44).allowsHitTesting(false)
             }
         }
     }

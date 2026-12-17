@@ -16,7 +16,7 @@ struct BackendBatchDeletionTests {
 
         let environment = AppEnvironment.connected(to: store)
         let myMap = UserMapViewModel(environment: environment, dataScope: .privateArchive)
-        let profile = UserProfileViewModel(environment: environment, context: .me)
+        let profile = UserMapViewModel(environment: environment, context: .me)
         var archiveRefreshes = 0
         var profileRefreshes = 0
         let archiveSubscription = myMap.$summary.dropFirst().sink { _ in archiveRefreshes += 1 }

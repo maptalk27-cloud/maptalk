@@ -52,12 +52,12 @@ struct BackendCaptionEditingTests {
         try await store.refresh()
         let environment = AppEnvironment.connected(to: store)
         let myMap = UserMapViewModel(environment: environment, dataScope: .privateArchive)
-        let profile = UserProfileViewModel(environment: environment, context: .me)
-        #expect(profile.postActivities.first?.title == "Original caption")
+        let profile = UserMapViewModel(environment: environment, context: .me)
+        #expect(profile.reels.first?.message == "Original caption")
         var archiveRefreshes = 0
         var profileRefreshes = 0
         let archiveSubscription = myMap.$summary.dropFirst().sink { _ in archiveRefreshes += 1 }
-        let profileSubscription = profile.$postActivities.dropFirst().sink { _ in profileRefreshes += 1 }
+        let profileSubscription = profile.$reels.dropFirst().sink { _ in profileRefreshes += 1 }
         defer { archiveSubscription.cancel(); profileSubscription.cancel() }
         let original = try #require(store.ownedMemories[fixture.record.id])
         let rowActions = BackendPostActionState(store: store, reference: .reel(original.id))
@@ -75,7 +75,7 @@ struct BackendCaptionEditingTests {
         #expect(store.feedRecords.value.first?.caption == "New caption")
         #expect(store.ownPublicReels.first?.message == "New caption")
         #expect(myMap.reels.first?.message == "New caption")
-        #expect(profile.postActivities.first?.title == "New caption")
+        #expect(profile.reels.first?.message == "New caption")
         #expect(archiveRefreshes == 1)
         #expect(profileRefreshes == 1, "A same-ID caption edit must update cached activities exactly once")
         #expect(store.pendingMemoryMutations.isEmpty)

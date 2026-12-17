@@ -116,9 +116,7 @@ struct PrivateMapPostEditorIntegrationTests {
         c.fixture.seed([server])
         c.editor.select(legacy.id)
         await c.editor.preparePublicationActionsIfNeeded()
-        let environment = AppEnvironment.connected(to: c.backend)
-        let post = try #require(c.backend.cachedSnapshot(for: [legacy.id]).reels.first)
-        #expect(c.editor.openProfilePost(post, environment: environment))
+        #expect(c.editor.selectedID == legacy.id)
         var unrelatedPlaceUpdates = 0
         let observation = c.backend.feedPOIs.dropFirst().sink { _ in unrelatedPlaceUpdates += 1 }
         defer { observation.cancel() }
@@ -209,7 +207,7 @@ struct PrivateMapPostEditorIntegrationTests {
         try await c.seed([parent])
         let env = AppEnvironment.connected(to: c.backend)
         let post = try #require(c.backend.cachedSnapshot(for: [parent.id]).reels.first)
-        let entry = ProfileATrialEntry(id: "post:" + parent.id.uuidString, kind: .post, title: "Saved trip",
+        let entry = ProfileEntry(id: "post:" + parent.id.uuidString, kind: .post, title: "Saved trip",
             subtitle: "", date: parent.createdAt, coordinate: post.center, placeID: nil, thumbnailURL: nil,
             isPrivate: true, post: post)
         #expect(!c.backend.supportsLegacyBubbleEditing)
@@ -247,7 +245,7 @@ struct PrivateMapPostEditorIntegrationTests {
         await c.editor.preparePublicationActionsIfNeeded()
         let environment = AppEnvironment.connected(to: c.backend)
         let post = try #require(c.backend.cachedSnapshot(for: [parentID]).reels.first)
-        #expect(c.editor.openProfilePost(post, environment: environment))
+        c.editor.select(post.id)
         var edited = try #require(c.editor.selectedRecord)
         #expect(edited.id == parentID && !edited.isPlacementOnly)
         #expect(edited.legacyBubbleMemberIDs == [frozen.id, removed.id])
@@ -256,7 +254,7 @@ struct PrivateMapPostEditorIntegrationTests {
         // never reinstate a cleared group or grant a guest access to those rows.
         var projected = post
         projected.capsuleId = nil
-        var mapEntry = ProfileATrialEntry(id: parentID.uuidString, kind: .post, title: "Holiday",
+        var mapEntry = ProfileEntry(id: parentID.uuidString, kind: .post, title: "Holiday",
             subtitle: "", date: created, coordinate: post.center, placeID: nil, thumbnailURL: nil,
             isPrivate: true, post: projected)
         func mapIDs() -> [UUID]? {
@@ -568,7 +566,7 @@ struct PrivateMapPostEditorIntegrationTests {
         let archive = environment.myMapArchive.privateReels
         let row = try #require(archive.first { $0.id == requested.id })
         context.editor.select(previous.id)
-        #expect(context.editor.openProfilePost(row, environment: environment))
+        context.editor.select(row.id)
         var editable = try #require(context.editor.selectedRecord)
         #expect(editable.id == requested.id && editable.locationID == group)
         editable.caption = "Edited from the profile"
@@ -594,17 +592,15 @@ struct PrivateMapPostEditorIntegrationTests {
         let rows = environment.myMapArchive.privateReels
         var publicRow = try #require(rows.first { $0.id == publicMemory.id })
         context.editor.select(writable.id)
-        #expect(context.editor.openProfilePost(publicRow, environment: environment))
+        context.editor.select(publicRow.id)
         #expect(context.editor.selectedRecord?.id == publicMemory.id && context.editor.selectedRecord?.isPlacementOnly == true)
         #expect(context.editor.publishedOrganizerPost(publicMemory.id, in: environment)?.id == publicMemory.id)
         context.editor.select(writable.id)
         // A stale or mislabeled list row never overrides server authority.
         publicRow.visibility = .privateOnly
-        #expect(!context.editor.openProfilePost(publicRow, environment: environment))
-        let phantom = MapEditablePostRecord(id: UUID(), locationID: UUID(), latitude: 47, longitude: -122,
-            placeName: "", caption: "Only a list projection", photos: [], audience: .privateOnly, createdAt: .now)
-        #expect(!context.editor.openProfilePost(phantom.mapPost(ownerID: writable.ownerId), environment: environment))
-        #expect(!context.editor.openProfilePost(phantom.mapPost(ownerID: UUID()), environment: environment))
+        #expect(context.editor.publishedOrganizerPost(publicRow.id, in: environment)?.visibility == .publicAll)
+        context.editor.select(UUID())
+        #expect(MapPostStore.layoutRecords([publicRow], at: UUID(), owner: UUID()).isEmpty)
         #expect(context.editor.selectedID == writable.id)
         #expect(Set(context.editor.records.map(\.id)) == [writable.id, publicMemory.id])
         #expect(context.editor.records.first { $0.id == publicMemory.id }?.isPlacementOnly == true)
@@ -663,7 +659,7 @@ struct PrivateMapPostEditorIntegrationTests {
         let editor = context.editor
         let environment = AppEnvironment.connected(to: context.backend)
         environment.mapPostNotebook = editor
-        let profile = ProfileATrialSource(environment: environment)
+        let profile = ProfileArchiveSource(environment: environment)
         editor.openNew(at: .init(latitude: 47.61, longitude: -122.33))
         var desired = try #require(editor.selectedRecord)
         desired.placeName = "An empty place is worth keeping"
@@ -815,7 +811,7 @@ struct PrivateMapPostEditorIntegrationTests {
         let editor = context.editor
         let environment = AppEnvironment.connected(to: context.backend)
         environment.mapPostNotebook = editor
-        let profile = ProfileATrialSource(environment: environment)
+        let profile = ProfileArchiveSource(environment: environment)
         #expect(editor.mapObservation.snapshot.recordIDs == [first.id, second.id])
         #expect(profile.ownerPostGrid.isEmpty)
         editor.select(first.id)
@@ -939,7 +935,7 @@ final class PrivateEditorContext {
     let fixture = PrivateEditorTransport()
     let backend: BackendStore
     let session: URLSession
-    let editor: MapEditablePostPreviewStore
+    let editor: MapPostStore
 
     init() {
         PrivateEditorProtocol.install { [fixture] operation in fixture.respond(operation) }
@@ -950,12 +946,12 @@ final class PrivateEditorContext {
         api.token = "isolated-private-editor"
         backend = BackendStore(user: fixture.user.user, api: api,
             storageDirectory: directory.appendingPathComponent("backend"), automaticallySync: false, observesConnectivity: false)
-        editor = MapEditablePostPreviewStore(privateStorageContainer: directory, observesConnectivity: false)
+        editor = MapPostStore(privateStorageContainer: directory, observesConnectivity: false)
         editor.configure(backend: backend)
     }
 
-    func makeEditor() -> MapEditablePostPreviewStore {
-        MapEditablePostPreviewStore(privateStorageContainer: directory, observesConnectivity: false)
+    func makeEditor() -> MapPostStore {
+        MapPostStore(privateStorageContainer: directory, observesConnectivity: false)
     }
 
     func seed(_ records: [BackendMemory], projectedPublic: [BackendMemory] = []) async throws {

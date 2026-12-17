@@ -67,6 +67,9 @@ final class ProfileBTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--profile-b-trial", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
+        let visits = app.buttons["profile-c.tab.visit"]
+        XCTAssertTrue(visits.waitForExistence(timeout: 8))
+        visits.tap()
         let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "profile-b.row.visit:"))
         let first = rows.firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 10))
@@ -95,7 +98,7 @@ final class ProfileBTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--profile-b-trial", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
-        let posts = app.buttons["profile-b.tab.post"]
+        let posts = app.buttons["profile-c.tab.post"]
         XCTAssertTrue(posts.waitForExistence(timeout: 8))
         posts.tap()
         // Nairobi photo, Kyoto video, stationary same-place video and
@@ -104,12 +107,11 @@ final class ProfileBTests: XCTestCase {
         for suffix in ["009122", "009118", "043502", "043503"] {
             let id = "00000000-0000-0000-0000-000000" + suffix
             let row = app.revealPersonalPost(id)
-            XCTAssertTrue((row.value as? String ?? "").contains("Published"))
-            let title = row.label
+            XCTAssertTrue((row.value as? String ?? "").contains("Friends"))
             row.tap()
             let caption = app.descendants(matching: .any).matching(identifier: "experience.real.caption." + id).firstMatch
             XCTAssertTrue(caption.waitForExistence(timeout: 6), "The selected original Post must open.")
-            XCTAssertEqual(caption.label, title)
+            XCTAssertFalse(caption.label.isEmpty)
             let count = app.buttons["experience.real.likes." + id].firstMatch
             let heart = app.buttons["experience.real.toggle-like." + id].firstMatch
             XCTAssertTrue(heart.waitForExistence(timeout: 4))
@@ -138,7 +140,7 @@ final class ProfileBTests: XCTestCase {
             XCTAssertFalse(app.buttons["maptalk.editable-post.edit-toggle"].exists)
             XCTAssertFalse(app.buttons["profile.post.edit-caption"].exists)
             XCTAssertFalse(app.textViews["post.caption.editor"].exists)
-            let back = app.buttons["profile-a.focused-map.back"]
+            let back = app.buttons["profile-a.return-list"]
             XCTAssertTrue(back.isHittable)
             back.tap()
             XCTAssertTrue(row.waitForExistence(timeout: 6))
@@ -152,36 +154,19 @@ final class ProfileBTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--profile-b-trial", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
-        let posts = app.buttons["profile-b.tab.post"]
+        let posts = app.buttons["profile-c.tab.post"]
         XCTAssertTrue(posts.waitForExistence(timeout: 8))
         posts.tap()
-        let search = app.textFields["profile-a.search"]
-        XCTAssertTrue(search.waitForExistence(timeout: 4))
-        search.tap()
-        search.typeText("MyMap\n")
-        let privateRowID = "profile-b.row.post:00000000-0000-0000-0000-000000043505"
-        let row = app.buttons[privateRowID]
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
-        XCTAssertFalse((row.value as? String ?? "").contains("Published"))
-        let selectedCaption = row.label
+        let id = "00000000-0000-0000-0000-000000043505"
+        let privateRowID = "profile-b.row.post:" + id
+        let row = app.revealPersonalPost(id)
+        XCTAssertEqual(row.value as? String, "Only me")
         row.tap()
-        let caption = app.buttons["maptalk.editable-post.read-caption"].firstMatch
-        XCTAssertTrue(caption.waitForExistence(timeout: 6))
-        XCTAssertEqual(caption.label, selectedCaption, "A Post tap must open its own body, not the location cover.")
-        let edit = app.buttons["maptalk.editable-post.edit-toggle"].firstMatch
-        XCTAssertTrue(edit.isHittable)
-        edit.tap()
-        XCTAssertTrue(app.buttons["maptalk.editable-post.add-photos"].firstMatch.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.descendants(matching: .any)["maptalk.editable-post.caption"].firstMatch.exists)
-        let back = app.buttons["profile-a.focused-map.back"]
-        XCTAssertTrue(back.isHittable)
-        XCTAssertFalse(app.textViews["post.caption.editor"].exists)
-        back.tap()
-        XCTAssertTrue(row.waitForExistence(timeout: 3) && row.isHittable && posts.isSelected)
-        XCTAssertFalse(app.buttons["profile-a.return-list"].exists)
-        row.tap()
-        XCTAssertTrue(edit.waitForExistence(timeout: 4) && edit.isHittable,
-                      "Returning must not leave an old sheet or editing selection in the way.")
+        let edit = app.buttons["Post options"].firstMatch
+        XCTAssertTrue(edit.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.descendants(matching: .any)["experience.real.timestamp." + id].firstMatch.exists)
+        app.buttons["profile-a.return-list"].tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5) && posts.isSelected)
 
         // The same account is signed in for Friend View; routing must honor the
         // browsing context, not infer edit permission from matching user IDs.
@@ -205,12 +190,12 @@ final class ProfileBTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--profile-b-trial", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
-        let search = app.textFields["profile-a.search"]
-        XCTAssertTrue(search.waitForExistence(timeout: 8))
-        search.tap()
-        search.typeText("Harbor\n")
+        let visits = app.buttons["profile-c.tab.visit"]
+        XCTAssertTrue(visits.waitForExistence(timeout: 8))
+        visits.tap()
         let earlier = app.buttons["profile-b.row.visit:00000000-0000-0000-0000-000000009203"]
-        XCTAssertTrue(earlier.waitForExistence(timeout: 4))
+        for _ in 0..<10 where !earlier.isHittable { app.swipeUp() }
+        XCTAssertTrue(earlier.isHittable)
         earlier.tap()
         let history = app.descendants(matching: .any)["owner-place.history-card"].firstMatch
         let back = app.buttons["profile-a.focused-map.back"]
@@ -225,7 +210,7 @@ final class ProfileBTests: XCTestCase {
         XCTAssertFalse(app.descendants(matching: .any)["saved-place.history-card"].firstMatch.exists)
         back.tap()
         XCTAssertTrue(earlier.waitForExistence(timeout: 5))
-        XCTAssertEqual(search.value as? String, "Harbor")
+        XCTAssertTrue(visits.isSelected)
     }
 
     @MainActor
@@ -234,7 +219,7 @@ final class ProfileBTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--profile-b-trial", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
-        let saved = app.buttons["profile-b.tab.saved"]
+        let saved = app.buttons["profile-c.tab.saved"]
         XCTAssertTrue(saved.waitForExistence(timeout: 8))
         saved.tap()
         let place = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "profile-b.row.saved:")).firstMatch
@@ -253,120 +238,22 @@ final class ProfileBTests: XCTestCase {
     }
 
     @MainActor
-    func testCurrentPostPeriodStaysPinnedBelowSwitchableOwnerTabs() {
+    func testPinnedTabsAndFilterStayAvailableWithoutSearch() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["--mock-data", "--profile-b-trial", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchArguments = ["--mock-data", "--profile-b-trial"]
         app.launch()
-        let posts = app.buttons["profile-b.tab.post"]
-        let avatar = app.buttons["profile-b.audience"]
-        XCTAssertTrue(posts.waitForExistence(timeout: 8) && avatar.isHittable)
-        posts.tap()
-        let search = app.textFields["profile-a.search"]
-        let filters = app.buttons["profile-a.filters"]
-        let periods = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH %@", "profile-b.post-period."))
-        XCTAssertTrue(periods.firstMatch.waitForExistence(timeout: 4))
-        func assertPinnedPeriod(file: StaticString = #filePath, line: UInt = #line) {
-            let tabsBottom = posts.frame.maxY
-            XCTAssertTrue(search.isHittable && filters.isHittable,
-                          "Both archive controls should remain usable while scrolling.", file: file, line: line)
-            XCTAssertGreaterThanOrEqual(min(search.frame.minY, filters.frame.minY), tabsBottom - 1, file: file, line: line)
-            let controlsBottom = max(search.frame.maxY, filters.frame.maxY)
-            // The same slot may now contain a different day or an older month.
-            let current = periods.allElementsBoundByIndex.first { heading in
-                let frame = heading.frame
-                // Allow the row's 8 pt bottom inset and the heading's 10 pt top inset.
-                return frame.height > 0 && frame.minY >= controlsBottom - 1 && frame.minY <= controlsBottom + 20
-            }
-            XCTAssertTrue(current?.label.isEmpty == false,
-                          "The current date group should sit directly below the pinned search/filter row.", file: file, line: line)
+        let posts = app.buttons["profile-c.tab.post"]
+        XCTAssertTrue(posts.waitForExistence(timeout: 8) && posts.isSelected)
+        app.swipeUp()
+        let filter = app.buttons["profile-c.filter"]
+        XCTAssertTrue(filter.isHittable && posts.isHittable)
+        for kind in ["visit", "saved", "post"] {
+            let tab = app.buttons["profile-c.tab." + kind]
+            tab.tap()
+            XCTAssertTrue(tab.isSelected && filter.isHittable)
+            XCTAssertFalse(app.textFields.firstMatch.exists)
         }
-        let initialY = posts.frame.midY
-        func scrollOlder() {
-            let from = app.coordinate(withNormalizedOffset: .init(dx: 0.42, dy: 0.76))
-            let to = app.coordinate(withNormalizedOffset: .init(dx: 0.42, dy: 0.25))
-            from.press(forDuration: 0.02, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.1)
-        }
-        scrollOlder()
-        let pinnedY = posts.frame.midY
-        XCTAssertLessThan(pinnedY, initialY - 50)
-        XCTAssertLessThan(pinnedY, app.frame.minY + app.frame.height * 0.23)
-        let statusBar = app.statusBars.firstMatch
-        if statusBar.exists, statusBar.frame.height > 0 {
-            XCTAssertGreaterThanOrEqual(posts.frame.minY, statusBar.frame.maxY - 1,
-                                        "The pinned archive header must remain below the status bar.")
-        }
-        XCTAssertFalse(avatar.exists && avatar.isHittable)
-        assertPinnedPeriod()
-        let pinnedSearchY = search.frame.midY
-        let pinnedFiltersY = filters.frame.midY
-        scrollOlder()
-        assertPinnedPeriod()
-        XCTAssertEqual(search.frame.midY, pinnedSearchY, accuracy: 3)
-        XCTAssertEqual(filters.frame.midY, pinnedFiltersY, accuracy: 3)
-        for kind in ["visit", "post", "saved"] {
-            let tab = app.buttons["profile-b.tab." + kind]
-            XCTAssertTrue(tab.isHittable)
-            XCTAssertEqual(tab.frame.midY, pinnedY, accuracy: 3)
-        }
-        let saved = app.buttons["profile-b.tab.saved"]
-        saved.tap()
-        XCTAssertTrue(saved.isSelected)
-        let savedRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "profile-b.row.saved:")).firstMatch
-        XCTAssertTrue(savedRow.waitForExistence(timeout: 4))
-    }
-
-    @MainActor
-    func testEqualArchiveTabsAndOwnerOnlyScopedSearch() {
-        continueAfterFailure = false
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data", "--profile-b-trial", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        app.launch()
-
-        let kinds = ["visit", "post", "saved"]
-        let tabs = kinds.map { app.buttons["profile-b.tab." + $0] }
-        let tools = app.buttons["profile-b.archive-tools"]
-        let settings = app.buttons["profile.settings"]
-        let field = app.textFields["profile-a.search"]
-        let filters = app.buttons["profile-a.filters"]
-        XCTAssertTrue(tabs[0].waitForExistence(timeout: 8))
-        XCTAssertFalse(tools.exists, "Owner search belongs below the category tabs, not in the toolbar.")
-        let frames = tabs.map(\.frame)
-        for frame in frames {
-            XCTAssertGreaterThanOrEqual(frame.height, 44)
-            XCTAssertEqual(frame.width, frames[0].width, accuracy: 1)
-        }
-        XCTAssertEqual(frames[0].maxX, frames[1].minX, accuracy: 1)
-        XCTAssertEqual(frames[1].maxX, frames[2].minX, accuracy: 1)
-        XCTAssertGreaterThan(frames[2].maxX - frames[0].minX, app.frame.width * 0.75)
-        XCTAssertTrue(settings.isHittable)
-        XCTAssertLessThan(settings.frame.maxY, frames[0].minY)
-
-        for (index, hint) in ["Search check-ins", "Search posts", "Search saved places"].enumerated() {
-            if index > 0 { tabs[index].tap() }
-            XCTAssertTrue(field.waitForExistence(timeout: 4) && field.isHittable)
-            XCTAssertTrue(filters.isHittable)
-            XCTAssertGreaterThanOrEqual(field.frame.minY, tabs[index].frame.maxY - 1)
-            XCTAssertEqual(field.placeholderValue, hint)
-            XCTAssertTrue(tabs[index].isSelected)
-            XCTAssertFalse(app.keyboards.firstMatch.exists, "Showing a category must not start editing.")
-            if index == 0 {
-                field.tap()
-                field.typeText("Harbor\n")
-                XCTAssertTrue(app.buttons["profile-b.row.visit:00000000-0000-0000-0000-000000009202"].waitForExistence(timeout: 5))
-            } else {
-                XCTAssertNotEqual(field.value as? String, "Harbor", "The check-in query must not leak into another category.")
-            }
-        }
-        tabs[0].tap()
-        XCTAssertEqual(field.value as? String, "Harbor", "Returning to Check-ins should restore its query.")
-        let audience = app.buttons["profile-b.audience"]
-        for _ in 0..<3 where !audience.isHittable { app.swipeDown() }
-        audience.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["profile-b.friend-stats"].waitForExistence(timeout: 4))
-        XCTAssertFalse(tools.exists)
-        XCTAssertFalse(field.exists)
-        XCTAssertFalse(filters.exists)
     }
 
     @MainActor
@@ -376,7 +263,7 @@ final class ProfileBTests: XCTestCase {
         app.launchArguments = ["--mock-data", "--profile-b-trial", "-AppleLanguages", "(en)"]
         app.launch()
         for kind in ["visit", "saved"] {
-            let tab = app.buttons["profile-b.tab." + kind]
+            let tab = app.buttons["profile-c.tab." + kind]
             XCTAssertTrue(tab.waitForExistence(timeout: 6))
             if !tab.isSelected { tab.tap() }
             let first = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "profile-b.row." + kind + ":")).firstMatch
@@ -391,7 +278,7 @@ final class ProfileBTests: XCTestCase {
             row.press(forDuration: 0.8)
             XCTAssertTrue(action.waitForExistence(timeout: 4))
             action.tap()
-            if kind == "visit" {
+            if kind == "post" {
                 let cancel = app.alerts.buttons["Cancel"]
                 XCTAssertTrue(cancel.waitForExistence(timeout: 4))
                 cancel.tap()
@@ -416,55 +303,19 @@ final class ProfileBTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 8), .completed)
         let original = try XCTUnwrap(list.value as? String).components(separatedBy: ";")
         XCTAssertEqual(original.count, 3)
-        app.buttons["profile-a.map-tools"].tap()
-        XCTAssertTrue(app.buttons["profile-a.layer.saved"].exists)
-        let posts = app.buttons["profile-a.layer.post"], visits = app.buttons["profile-a.layer.visit"]
-        func expect(_ postCount: String, _ visitCount: String) {
-            let value = [postCount, visitCount, original[2]].joined(separator: ";")
-            let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: list)
+        func toggle(_ kind: String, expected: [String]) {
+            app.buttons["profile-c.map.filter"].tap()
+            let layer = app.buttons["profile-c.map.layer." + kind]
+            XCTAssertTrue(layer.waitForExistence(timeout: 4))
+            layer.tap()
+            app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Show '")).firstMatch.tap()
+            let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", expected.joined(separator: ";")), object: list)
             XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 5), .completed)
         }
-        posts.tap()
-        expect("posts=0", original[1])
-        visits.tap()
-        expect("posts=0", "visits=0")
-        posts.tap()
-        expect(original[0], "visits=0")
-        visits.tap()
-        expect(original[0], original[1])
-    }
-
-    @MainActor
-    func testCheckInSearchAndDateFilterSurviveMapReturn() {
-        continueAfterFailure = false
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data", "--profile-b-trial", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        app.launch()
-        let visits = app.buttons["profile-b.tab.visit"]
-        XCTAssertTrue(visits.waitForExistence(timeout: 8))
-        XCTAssertTrue(visits.isSelected)
-        let search = app.textFields["profile-a.search"]
-        XCTAssertTrue(search.waitForExistence(timeout: 5))
-        search.tap()
-        search.typeText("Harbor\n")
-        app.buttons["profile-a.filters"].tap()
-        let date = app.buttons["Past year"]
-        XCTAssertTrue(date.waitForExistence(timeout: 5))
-        for _ in 0..<4 where !date.isHittable { app.swipeUp() }
-        date.tap()
-        let apply = app.buttons.matching(NSPredicate(format: "label MATCHES %@", "Show [0-9]+ memor(y|ies)")).firstMatch
-        XCTAssertTrue(apply.isHittable)
-        apply.tap()
-        let visit = app.buttons["profile-b.row.visit:00000000-0000-0000-0000-000000009202"]
-        XCTAssertTrue(visit.waitForExistence(timeout: 5))
-        visit.tap()
-        let back = app.buttons["profile-a.focused-map.back"]
-        XCTAssertTrue(back.waitForExistence(timeout: 6))
-        XCTAssertTrue((back.value as? String)?.contains("Harbor Strata Steps") == true)
-        back.tap()
-        XCTAssertTrue(visit.waitForExistence(timeout: 5))
-        XCTAssertEqual(search.value as? String, "Harbor")
-        XCTAssertTrue(app.buttons["Clear Past year filter"].exists)
+        toggle("post", expected: ["posts=0", original[1], original[2]])
+        toggle("visit", expected: ["posts=0", "visits=0", original[2]])
+        toggle("post", expected: [original[0], "visits=0", original[2]])
+        toggle("visit", expected: original)
     }
 
     @MainActor
@@ -475,7 +326,7 @@ final class ProfileBTests: XCTestCase {
         app.launch()
         let openMap = app.buttons["profile-b.open-map"]
         let backToProfile = app.buttons["profile-a.return-list"]
-        let done = app.buttons["mymap.organizer.done"]
+        let done = app.buttons["profile-c.map.edit"]
         app.openPersonalMap()
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value MATCHES %@",
             "posts=[1-9][0-9]*;visits=[1-9][0-9]*;saved=[1-9][0-9]*"), object: backToProfile)
@@ -507,7 +358,7 @@ final class ProfileBTests: XCTestCase {
         let audience = app.buttons["profile-b.audience"]
         let cityBadges = app.descendants(matching: .any).matching(identifier: "profile-b.city-badges").firstMatch
         let friendStats = app.descendants(matching: .any).matching(identifier: "profile-b.friend-stats").firstMatch
-        let ownerStats = app.descendants(matching: .any).matching(identifier: "profile-b.owner-stats").firstMatch
+        let ownerStats = app.descendants(matching: .any).matching(identifier: "profile-c.owner-stats").firstMatch
         let message = app.buttons["profile-b.friend-message"]
         let friendStatus = app.buttons["profile-b.friend-status"]
         let edit = app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@", "profile.edit", "Edit")).firstMatch
@@ -523,7 +374,7 @@ final class ProfileBTests: XCTestCase {
         func overviewInventory(expectingGuest: Bool) throws -> [String: Int] {
             XCTAssertEqual(app.buttons.matching(identifier: "profile-b.open-map").count, 1)
             if !expectingGuest {
-                XCTAssertGreaterThan(overview.frame.midY, app.frame.midY, "The owner switches to the map from below the list.")
+                XCTAssertLessThan(overview.frame.midY, app.buttons["profile-c.tab.post"].frame.minY)
             }
             overview.tap()
             let back = app.buttons["profile-a.return-list"]
@@ -533,11 +384,11 @@ final class ProfileBTests: XCTestCase {
                 : "posts=[1-9][0-9]*;visits=[1-9][0-9]*;saved=[1-9][0-9]*"
             let loaded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value MATCHES %@", pattern), object: back)
             XCTAssertEqual(XCTWaiter.wait(for: [loaded], timeout: 8), .completed)
-            XCTAssertEqual(app.buttons["profile-a.map-tools"].exists, !expectingGuest)
+            XCTAssertEqual(app.buttons["profile-c.map.filter"].exists, !expectingGuest)
             if expectingGuest {
                 XCTAssertFalse(app.buttons["profile-b.organize"].exists)
             } else {
-                XCTAssertGreaterThan(back.frame.midY, app.frame.midY, "The owner's List control stays at the bottom.")
+                XCTAssertTrue(app.buttons["profile-c.map.edit"].exists)
             }
             let value = try XCTUnwrap(back.value as? String)
             let counts = Dictionary(uniqueKeysWithValues: value.split(separator: ";").compactMap { part -> (String, Int)? in
@@ -551,17 +402,17 @@ final class ProfileBTests: XCTestCase {
         }
 
         XCTAssertTrue(overview.waitForExistence(timeout: 10))
-        XCTAssertTrue(rows("visit").firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(rows("post").firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(ownerStats.exists)
         let statsText = ([ownerStats.label, ownerStats.value as? String ?? ""] +
             ownerStats.descendants(matching: .staticText).allElementsBoundByIndex.map(\.label)).joined(separator: " ")
-        for title in ["Published", "Check-ins"] { XCTAssertTrue(statsText.contains(title), statsText) }
+        for title in ["POI", "Posts"] { XCTAssertTrue(statsText.contains(title), statsText) }
         XCTAssertFalse(statsText.contains("Following"))
         XCTAssertFalse(statsText.contains("Saved"), "Saved belongs in the private archive, not the profile statistics.")
         XCTAssertNotNil(statsText.first(where: \.isNumber), "Statistics should show counts.")
         var previousTab: XCUIElement?
-        for (kind, title) in [("visit", "Check-ins"), ("post", "Posts"), ("saved", "Saved")] {
-            let section = app.buttons["profile-b.tab." + kind]
+        for (kind, title) in [("post", "Posts"), ("visit", "Visits"), ("saved", "Saved")] {
+            let section = app.buttons["profile-c.tab." + kind]
             XCTAssertEqual(section.label, title, "Tabs are plain labels, not another row of statistics.")
             XCTAssertEqual(section.isSelected, kind == "visit")
             if let previousTab { XCTAssertLessThan(previousTab.frame.midX, section.frame.midX) }
@@ -569,9 +420,9 @@ final class ProfileBTests: XCTestCase {
             XCTAssertLessThan(ownerStats.frame.maxY, section.frame.midY)
         }
         XCTAssertFalse(app.buttons["profile-b.archive-tools"].exists)
-        XCTAssertTrue(app.textFields["profile-a.search"].isHittable)
-        XCTAssertTrue(app.buttons["profile-a.filters"].isHittable)
-        XCTAssertTrue(edit.exists, app.debugDescription)
+        XCTAssertFalse(app.textFields.firstMatch.exists)
+        XCTAssertTrue(app.buttons["profile-c.filter"].isHittable)
+        XCTAssertFalse(edit.exists)
         XCTAssertFalse(friendStats.exists)
         XCTAssertFalse(message.exists)
         XCTAssertFalse(friendStatus.exists)
@@ -579,10 +430,10 @@ final class ProfileBTests: XCTestCase {
         capture("Profile B - My profile")
         let own = try overviewInventory(expectingGuest: false)
 
-        app.buttons["profile-b.tab.post"].tap()
+        app.buttons["profile-c.tab.post"].tap()
         XCTAssertTrue(rows("post").firstMatch.waitForExistence(timeout: 5))
-        app.buttons["profile-b.tab.visit"].tap()
-        XCTAssertTrue(app.buttons["profile-b.tab.visit"].isSelected)
+        app.buttons["profile-c.tab.visit"].tap()
+        XCTAssertTrue(app.buttons["profile-c.tab.visit"].isSelected)
         let visit = rows("visit").firstMatch
         XCTAssertTrue(visit.waitForExistence(timeout: 5))
         let visitID = visit.identifier
@@ -591,8 +442,8 @@ final class ProfileBTests: XCTestCase {
         XCTAssertTrue(back.waitForExistence(timeout: 6))
         back.tap()
         XCTAssertTrue(app.buttons[visitID].waitForExistence(timeout: 5))
-        app.buttons["profile-b.tab.saved"].tap()
-        XCTAssertTrue(app.buttons["profile-b.tab.saved"].isSelected)
+        app.buttons["profile-c.tab.saved"].tap()
+        XCTAssertTrue(app.buttons["profile-c.tab.saved"].isSelected)
         XCTAssertTrue(rows("saved").firstMatch.waitForExistence(timeout: 5))
 
         for _ in 0..<3 where !audience.isHittable { app.swipeDown() }
@@ -617,14 +468,14 @@ final class ProfileBTests: XCTestCase {
         XCTAssertFalse(cityBadges.exists)
         XCTAssertFalse(edit.exists)
         XCTAssertFalse(app.buttons["profile.settings"].exists)
-        XCTAssertFalse(app.buttons["profile-b.tab.post"].exists)
-        XCTAssertFalse(app.buttons["profile-b.tab.visit"].exists)
-        XCTAssertFalse(app.buttons["profile-b.tab.saved"].exists)
+        XCTAssertFalse(app.buttons["profile-c.tab.post"].exists)
+        XCTAssertFalse(app.buttons["profile-c.tab.visit"].exists)
+        XCTAssertFalse(app.buttons["profile-c.tab.saved"].exists)
         XCTAssertFalse(rows("saved").firstMatch.exists)
         XCTAssertFalse(rows("visit").firstMatch.exists)
         XCTAssertFalse(app.buttons["profile-b.archive-tools"].exists)
         XCTAssertFalse(app.textFields["profile-a.search"].exists)
-        XCTAssertFalse(app.buttons["profile-a.filters"].exists)
+        XCTAssertFalse(app.buttons["profile-c.filter"].exists)
         capture("Profile B - Friend view")
         let guest = try overviewInventory(expectingGuest: true)
         XCTAssertLessThan(try XCTUnwrap(guest["posts"]) + XCTUnwrap(guest["visits"]),

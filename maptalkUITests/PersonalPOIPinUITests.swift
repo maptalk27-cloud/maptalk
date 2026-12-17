@@ -9,7 +9,7 @@ final class PersonalPOIPinUITests: XCTestCase {
         app.launchArguments = ["--mock-data", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
         app.openPersonalProfile()
-        let checkIns = app.buttons["profile-b.tab.visit"]
+        let checkIns = app.buttons["profile-c.tab.visit"]
         XCTAssertTrue(checkIns.waitForExistence(timeout: 5))
         if !checkIns.isSelected { checkIns.tap() }
         let firstVisit = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@",

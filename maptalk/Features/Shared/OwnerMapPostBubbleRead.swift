@@ -12,7 +12,7 @@ struct OwnerMapPostBubbleRead {
     }
     private let source: Source
 
-    @MainActor init?(entry: ProfileATrialEntry, guestView: Bool, in env: AppEnvironment) {
+    @MainActor init?(entry: ProfileEntry, guestView: Bool, in env: AppEnvironment) {
         guard !guestView, !entry.isGuestProjection, entry.kind == .post, entry.isPrivate,
               let post = entry.post, post.visibility == .privateOnly,
               post.userId == env.currentUser.id, env.myMapArchive.currentUserID == post.userId else { return nil }

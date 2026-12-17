@@ -70,11 +70,11 @@ final class ProfileMapInPlaceTests: XCTestCase {
         check(1)
         swipe(left: false)
         check(0)
-        let lake = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
-            "maptalk.mock-post.marker.", "湖边的清晨")).firstMatch
-        XCTAssertTrue(lake.waitForExistence(timeout: 4))
-        let centered = NSPredicate { _, _ in abs(lake.frame.midX - app.frame.midX) < 25 }
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: centered, object: lake)], timeout: 5), .completed)
+        // The first demo Post is a standalone pin. Check its ID, not a title from the old comparison gallery.
+        let pin = app.buttons["maptalk.mock-post.marker." + ids[0]]
+        XCTAssertTrue(pin.waitForExistence(timeout: 4))
+        let centered = NSPredicate { _, _ in abs(pin.frame.midX - app.frame.midX) < 25 }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: centered, object: pin)], timeout: 5), .completed)
         swipe(left: true)
         check(1)
         swipe(left: true)

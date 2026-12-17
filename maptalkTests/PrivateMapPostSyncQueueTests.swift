@@ -31,24 +31,15 @@ struct PrivateMapPostSyncQueueTests {
     }
 
     @Test
-    func publishedProfileStartsOnItsOwnIDAndNeverIncludesAPrivateSibling() {
-        let place = UUID(), owner = UUID()
-        var first = record(locationID: place), second = record(locationID: place)
-        let privateEntry = record(locationID: place)
-        first.audience = .publicAll
-        second.audience = .friends
-        var start = first.mapPost(ownerID: owner)
-        start.visibility = .publicAll
-        let mixed = [privateEntry, second, first]
-        let filtered = MapNotebookReaderScope.pages(mixed, all: false, starting: start, selectedID: first.id, retained: [])
-        #expect(filtered.map(\.id) == [second.id, first.id])
-        #expect(filtered.firstIndex(where: { $0.id == start.id }) == 1)
-        #expect(MapNotebookReaderScope.pages(mixed, all: false, starting: privateEntry.mapPost(ownerID: owner),
-                                              selectedID: privateEntry.id, retained: []).map(\.id) == [privateEntry.id])
-        #expect(MapNotebookReaderScope.pages(mixed, all: true, starting: nil, selectedID: nil, retained: []) == mixed)
-        first.audience = .privateOnly
-        #expect(MapNotebookReaderScope.pages([privateEntry, second, first], all: false, starting: start,
-                                              selectedID: first.id, retained: [first.id]).map(\.id) == [second.id, first.id])
+    func organizerUsesScopedRowsAndSampleHidesUnselectedPlacements() {
+        let place = UUID()
+        var shared = record(locationID: place)
+        shared.audience = .friends
+        let draft = record(locationID: place)
+        let mixed = [draft, shared]
+        #expect(MapNotebookReaderScope.pages(mixed, all: true, selectedID: nil, retained: []) == mixed)
+        #expect(MapNotebookReaderScope.pages(mixed, all: false, selectedID: draft.id, retained: []) == [draft])
+        #expect(MapNotebookReaderScope.pages(mixed, all: false, selectedID: draft.id, retained: [shared.id]) == mixed)
     }
 
     @Test
@@ -269,7 +260,7 @@ struct PrivateMapPostSyncQueueTests {
         other.clearLocalMedia()
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PrivateMapPostEditors")
-        let store = MapEditablePostPreviewStore(defaults: defaults)
+        let store = MapPostStore(defaults: defaults)
         defer {
             store.configure(accountID: UUID())
             defaults.removePersistentDomain(forName: defaultsName)

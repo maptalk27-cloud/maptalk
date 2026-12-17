@@ -5,16 +5,15 @@ import PhotosUI
 
 /// An editable local postcard on the existing home map, never another page.
 struct MapEditablePostCard: View {
-    @ObservedObject var store: MapEditablePostPreviewStore
+    @ObservedObject var store: MapPostStore
     let isExpanded: Bool
     let drag: MapEditablePostPinDrag?
-    /// Map organizers show the whole place; a list selection keeps its audience scope.
+    /// The organizer supplies a pre-scoped inventory, unlike the isolated publishing sample.
     let includesOriginalPosts: Bool
     /// A display layout references finished originals, never editable copies or a blank page.
     let orderedPosts: [MapEditablePostRecord]?
     let originalProvider: ((UUID) -> RealPost?)?
     let managesOriginals: Bool
-    let profileStartingPost: RealPost?
     let journeyProvider: (UUID) -> JourneyPost?
     let userProvider: (UUID) -> User?
     let onOpenBubble: (JourneyPost) -> Void
@@ -68,8 +67,8 @@ struct MapEditablePostCard: View {
     // to an original. Do not import all its already-published siblings.
     @State private var publishedHere: Set<UUID> = []
 
-    init(store: MapEditablePostPreviewStore, isExpanded: Bool, drag: MapEditablePostPinDrag? = nil,
-         includesOriginalPosts: Bool = false, profileStartingPost: RealPost? = nil,
+    init(store: MapPostStore, isExpanded: Bool, drag: MapEditablePostPinDrag? = nil,
+         includesOriginalPosts: Bool = false,
          originalProvider: ((UUID) -> RealPost?)? = nil, orderedPosts: [MapEditablePostRecord]? = nil,
          managesOriginals: Bool = false,
          journeyProvider: @escaping (UUID) -> JourneyPost? = { _ in nil },
@@ -83,13 +82,12 @@ struct MapEditablePostCard: View {
         self.originalProvider = originalProvider
         self.managesOriginals = managesOriginals
         self.orderedPosts = orderedPosts
-        self.profileStartingPost = profileStartingPost
         self.journeyProvider = journeyProvider
         self.userProvider = userProvider
         self.onOpenBubble = onOpenBubble
         self.onExpand = onExpand
         self.onClose = onClose
-        _pagerID = State(initialValue: profileStartingPost?.id ?? store.selectedID)
+        _pagerID = State(initialValue: store.selectedID)
     }
 
     private enum Field: Hashable { case place(UUID), title(UUID), caption(UUID) }
@@ -130,7 +128,7 @@ struct MapEditablePostCard: View {
         let siblings = store.supportsNotebookEditing
             ? store.notebookPagerRecords(allowsAdding: allowsContentEditing)
             : store.recordsAtSelectedPlace.filter { allowsContentEditing || !store.isTransientDraft($0.id) }
-        return MapNotebookReaderScope.pages(siblings, all: includesOriginalPosts, starting: profileStartingPost,
+        return MapNotebookReaderScope.pages(siblings, all: includesOriginalPosts,
                                             selectedID: store.selectedID, retained: publishedHere)
     }
     private func canEditContent(_ record: MapEditablePostRecord) -> Bool {
@@ -831,7 +829,6 @@ struct MapEditablePostCard: View {
         // Opening an original is a read. It never allocates a private draft;
         // a private sibling still prepares its ordinary + slot when selected.
         guard let selected = store.selectedRecord, selected.isDraft, canEditContent(selected) else { return }
-        if let first = profileStartingPost, first.visibility != .privateOnly || first.capsuleId != nil { return }
         if store.supportsNotebookEditing { store.ensureLeadingNotebookDraft() }
         else { store.ensureLeadingDraftAtSelectedPlace() }
     }
@@ -932,7 +929,7 @@ struct MapEditablePostCard: View {
                 (record.hasAttachedBubble != true || notebook.canShareOriginalBubble(record))),
             edit: canRevise ? {
                 guard let post = originalProvider?(record.id), store.selectedID == record.id else { return }
-                var revision = MapEditablePostPreviewStore.layoutRecords([post], at: record.locationID, owner: environment.currentUser.id).first
+                var revision = MapPostStore.layoutRecords([post], at: record.locationID, owner: environment.currentUser.id).first
                 revision?.caption = post.inlineBubbleBody ?? post.albumBody ?? post.message ?? ""
                 if environment.backend != nil, audience == .privateOnly {
                     revision = notebook.records.first { $0.id == post.id && $0.audience == audience }
@@ -1236,7 +1233,7 @@ struct MapEditablePostCard: View {
         setEditorFocus(nil)
         if store.previewsPublication {
             // The sample never touches the user's Photos library or writes a media file.
-            guard let clip = MapEditablePostPreviewStore.sampleVideo, let video = clip.videoURL else { return }
+            guard let clip = MapPostStore.sampleVideo, let video = clip.videoURL else { return }
             edit(recordID) { draft in
                 let sample = MapEditablePostPhoto(url: video, videoURL: video)
                 if let id, let index = draft.photos.firstIndex(where: { $0.id == id }) {
@@ -1415,14 +1412,10 @@ struct MapOriginalBubbleControl: View {
 }
 
 enum MapNotebookReaderScope {
-    /// A shared profile row is a reader, not an editor for other private siblings.
     /// Keep items whose visibility was explicitly changed in this mounted session.
-    static func pages(_ siblings: [MapEditablePostRecord], all: Bool, starting first: RealPost?,
+    static func pages(_ siblings: [MapEditablePostRecord], all: Bool,
                       selectedID: UUID?, retained: Set<UUID>) -> [MapEditablePostRecord] {
         if all { return siblings } // The owner's map organizer.
-        if let first, first.visibility != .privateOnly || first.capsuleId != nil {
-            return siblings.filter { $0.audience != .privateOnly || $0.id == first.id || retained.contains($0.id) }
-        }
         return siblings.filter { !$0.isPlacementOnly || retained.contains($0.id) || $0.id == selectedID }
     }
 }

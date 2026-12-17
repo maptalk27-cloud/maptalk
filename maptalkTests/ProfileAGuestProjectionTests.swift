@@ -16,9 +16,9 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         let a = post(47), b = post(48), c = post(49)
         let destination = try XCTUnwrap(b.locationID)
         let records = [a, b, c].flatMap {
-            MapEditablePostPreviewStore.layoutRecords([$0], at: $0.locationID ?? $0.id, owner: owner)
+            MapPostStore.layoutRecords([$0], at: $0.locationID ?? $0.id, owner: owner)
         }
-        let store = MapEditablePostPreviewStore.layoutSession(owner: owner, records: records, names: [:])
+        let store = MapPostStore.layoutSession(owner: owner, records: records, names: [:])
         XCTAssertEqual(store.records, records)
         let initial = store.mapObservation.snapshot
         store.select(a.id)
@@ -34,7 +34,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         try layout.save(to: file)
         let restored = try ProfilePostLayout.load(from: file)
         let rows = [a, b, c].map { p in
-            ProfileATrialEntry(id: "post:" + p.id.uuidString, kind: .post, title: "", subtitle: "",
+            ProfileEntry(id: "post:" + p.id.uuidString, kind: .post, title: "", subtitle: "",
                 date: .now, coordinate: p.center, placeID: nil, thumbnailURL: nil, isPrivate: true, post: p)
         }
         let visible = restored.applying(to: rows)
@@ -42,7 +42,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         XCTAssertEqual(visible[0].coordinate?.latitude, 48)
         XCTAssertEqual(rows[0].post?.center.latitude, 47)
         XCTAssertEqual(visible[2].post?.locationID, c.locationID)
-        let index = ProfileATrialMapIndex(entries: visible)
+        let index = ProfileMapIndex(entries: visible)
         let timeline = index.ownerPostTimeline([rows[2], rows[0], rows[1]], owner: owner)
         XCTAssertEqual(timeline.map(\.id), [rows[2].id, rows[0].id, rows[1].id])
         XCTAssertEqual(timeline[1].coordinate?.latitude, 48)
@@ -66,7 +66,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
                   inlineBubbles: [.init(offset: 6, memberIds: [rider]), .init(offset: 6, memberIds: [café])],
                   inlineBubbleBody: "Before")
         }
-        func entry(_ p: RealPost, guest: Bool = false, isPrivate: Bool = true) -> ProfileATrialEntry {
+        func entry(_ p: RealPost, guest: Bool = false, isPrivate: Bool = true) -> ProfileEntry {
             .init(id: "post:" + p.id.uuidString, kind: .post, title: "Title", subtitle: "", date: .now,
                   coordinate: p.center, placeID: nil, thumbnailURL: nil, isPrivate: isPrivate,
                   post: p, isGuestProjection: guest)
@@ -103,14 +103,14 @@ final class ProfileAGuestProjectionTests: XCTestCase {
             comments: [.init(userId: other, content: .text("Public conversation"))],
             endorsements: .init(hype: 99, solid: 88, meh: 77, questionable: 66), tags: [.init(tag: .explore, count: 44)],
             isFavoritedByCurrentUser: true, favoritesCount: 33)
-        func entry(_ visit: RatedPOI.CheckIn?, kind: ProfileATrialKind = .visit, guest: Bool = false) -> ProfileATrialEntry {
+        func entry(_ visit: RatedPOI.CheckIn?, kind: ProfileKind = .visit, guest: Bool = false) -> ProfileEntry {
             .init(id: UUID().uuidString, kind: kind, title: landmark.name, subtitle: "", date: visit?.activityDate ?? at,
                   coordinate: landmark.coordinate, placeID: landmark.id.uuidString, thumbnailURL: nil,
                   isPrivate: visit?.ownerOnly == true, checkIn: visit, poi: shared, isGuestProjection: guest)
         }
         let saved = entry(nil, kind: .saved)
         let rejected = [saved, entry(foreign), entry(notInCurrentFilter, guest: true)]
-        let pin = try XCTUnwrap(ProfileATrialMapIndex(entries: rejected + [entry(earlier), entry(newest), entry(earlier)]).pin(for: saved.id))
+        let pin = try XCTUnwrap(ProfileMapIndex(entries: rejected + [entry(earlier), entry(newest), entry(earlier)]).pin(for: saved.id))
         let history = try XCTUnwrap(pin.ownerVisitHistory(ownerID: me))
         XCTAssertEqual(history.id, landmark.id)
         XCTAssertEqual(history.checkIns, [newest, earlier], "Use only the distinct visit rows on this pin, not sibling data embedded in a shared POI.")
@@ -121,7 +121,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         XCTAssertNil(history.secondary)
         XCTAssertEqual(history.favoritesCount, 0)
         XCTAssertEqual(history.endorsements, .init(hype: 1, solid: 0, meh: 0, questionable: 0))
-        let noOwnerVisits = try XCTUnwrap(ProfileATrialMapIndex(entries: rejected).pin(for: saved.id))
+        let noOwnerVisits = try XCTUnwrap(ProfileMapIndex(entries: rejected).pin(for: saved.id))
         XCTAssertNil(noOwnerVisits.ownerVisitHistory(ownerID: me), "A bookmark or guest projection alone must not create an owner-history page.")
     }
 
@@ -130,9 +130,9 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         let me = UUID()
         let trace = [CLLocationCoordinate2D(latitude: 47, longitude: -122),
                      CLLocationCoordinate2D(latitude: 47.001, longitude: -122)]
-        func line(owner: UUID) -> ProfileATrialEntry {
+        func line(owner: UUID) -> ProfileEntry {
             let id = UUID()
-            var entry = ProfileATrialEntry(id: "road:" + id.uuidString, kind: .visit, title: "On the road",
+            var entry = ProfileEntry(id: "road:" + id.uuidString, kind: .visit, title: "On the road",
                 subtitle: "", date: .now, coordinate: trace[1], placeID: nil, thumbnailURL: nil, isPrivate: true)
             entry.recordedRoad = .init(id: id, ownerID: owner, title: "On the road", createdAt: entry.date,
                                        coordinates: trace, videoURL: nil)
@@ -140,44 +140,43 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         }
         let mine = line(owner: me), theirs = line(owner: UUID())
         let rows = [mine, theirs, mine]
-        let archive = ProfileATrialMapIndex(entries: rows, roadOwnerID: me)
+        let archive = ProfileMapIndex(entries: rows, roadOwnerID: me)
         let id = try XCTUnwrap(mine.recordedRoad?.id)
         XCTAssertEqual(archive.roads.map(\.id), [id])
         XCTAssertEqual(archive.roadEntries[id]?.id, mine.id)
         XCTAssertTrue(archive.pins.isEmpty)
-        let guest = ProfileATrialMapIndex(entries: rows)
+        let guest = ProfileMapIndex(entries: rows)
         XCTAssertTrue(guest.roads.isEmpty)
         XCTAssertTrue(guest.pins.isEmpty)
     }
 
     @MainActor
-    func testPostGridFillsBothColumnsAcrossDaysAndMonthBoundaries() {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        func entry(_ month: Int, _ day: Int) -> ProfileATrialEntry {
-            let date = cal.date(from: DateComponents(year: 2026, month: month, day: day))!
-            return .init(id: "\(month)-\(day)", kind: .post, title: "", subtitle: "",
-                         date: date, coordinate: nil, placeID: nil, thumbnailURL: nil, isPrivate: true)
-        }
-        let entries = [entry(12, 3), entry(12, 2), entry(12, 1), entry(11, 30), entry(11, 29)]
-        XCTAssertEqual(ProfileArchiveLayout.postMonthRanges(entries, calendar: cal), [0..<4, 4..<5])
-        XCTAssertEqual(ProfileArchiveLayout.postMonthRanges(Array(entries[2...3]), calendar: cal), [0..<2])
-        XCTAssertEqual(ProfileArchiveLayout.postMonthRanges([], calendar: cal), [])
+    func testVisitorUsesOnlyTheRequestedAuthorsSharedRecords() async throws {
+        let environment = AppEnvironment.bootstrap()
+        let friend = try XCTUnwrap(PreviewData.sampleFriends.first)
+        let model = UserMapViewModel(environment: environment, context: .friend(friend))
+        let visitor = ProfileArchiveSource(profile: model, visiting: true)
+        XCTAssertEqual(visitor.user.id, friend.id)
+        XCTAssertTrue(visitor.entries.isEmpty && visitor.ownerPostGrid.isEmpty)
+        XCTAssertTrue(visitor.guestEntries.allSatisfy { !$0.isPrivate && $0.kind != .saved })
+        XCTAssertTrue(visitor.guestEntries.allSatisfy { ($0.post?.userId ?? $0.checkIn?.userId) == friend.id })
+        XCTAssertEqual(Set(visitor.guestEntries.compactMap { $0.post?.id }),
+                       Set(model.reels.filter { $0.visibility != .privateOnly }.map(\.id)))
     }
 
     @MainActor
     func testOwnerMapPrivateBadgeDescribesVisitsNotBookmarksOrAFilteredSubset() throws {
         let place = UUID(), owner = UUID()
-        func row(_ kind: ProfileATrialKind, privacy: Bool?, guest: Bool = false) -> ProfileATrialEntry {
+        func row(_ kind: ProfileKind, privacy: Bool?, guest: Bool = false) -> ProfileEntry {
             var visit = RatedPOI.CheckIn(userId: owner)
             visit.ownerOnly = privacy
             return .init(id: UUID().uuidString, kind: kind, title: "Gym", subtitle: "", date: .now,
                          coordinate: .init(latitude: 47, longitude: -122), placeID: place.uuidString, thumbnailURL: nil,
                          isPrivate: privacy == true, checkIn: kind == .visit ? visit : nil, isGuestProjection: guest)
         }
-        func badge(_ rows: [ProfileATrialEntry], ownerArchiveConfirmsPrivateOnly: Bool = true) throws -> Bool {
+        func badge(_ rows: [ProfileEntry], ownerArchiveConfirmsPrivateOnly: Bool = true) throws -> Bool {
             let places: Set<UUID> = ownerArchiveConfirmsPrivateOnly ? [place] : []
-            return try XCTUnwrap(ProfileATrialMapIndex(entries: rows, privateOnlyOwnerPlaceIDs: places).pins.first).showsPrivateCheckInBadge
+            return try XCTUnwrap(ProfileMapIndex(entries: rows, privateOnlyOwnerPlaceIDs: places).pins.first).showsPrivateCheckInBadge
         }
         let mine = row(.visit, privacy: true), saved = row(.saved, privacy: true)
         XCTAssertTrue(try badge([mine, saved]))
@@ -192,7 +191,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
     func testOwnerPinGlowUsesOnlyTheActualPublishedVisitAndExpiresAfterOneDay() throws {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let place = UUID().uuidString, owner = UUID()
-        func row(_ kind: ProfileATrialKind, privateOnly: Bool, visitAt: Date? = nil, guest: Bool = false) -> ProfileATrialEntry {
+        func row(_ kind: ProfileKind, privateOnly: Bool, visitAt: Date? = nil, guest: Bool = false) -> ProfileEntry {
             .init(id: UUID().uuidString, kind: kind, title: "Cafe", subtitle: "", date: now,
                   coordinate: .init(latitude: 47, longitude: -122), placeID: place, thumbnailURL: nil,
                   isPrivate: privateOnly, checkIn: visitAt.map { .init(userId: owner, createdAt: .distantPast, publishedAt: $0) },
@@ -203,8 +202,8 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         let personal = row(.visit, privateOnly: true, visitAt: now)
         let guest = row(.visit, privateOnly: false, visitAt: now, guest: true)
         let shared = row(.visit, privateOnly: false, visitAt: now.addingTimeInterval(-60))
-        func glowing(_ rows: [ProfileATrialEntry], at check: Date? = nil) throws -> Bool {
-            let pin = try XCTUnwrap(ProfileATrialMapIndex(entries: rows).pins.first)
+        func glowing(_ rows: [ProfileEntry], at check: Date? = nil) throws -> Bool {
+            let pin = try XCTUnwrap(ProfileMapIndex(entries: rows).pins.first)
             return pin.hasRecentOwnerSharedVisit(asOf: check ?? now)
         }
         XCTAssertFalse(try glowing([saved]))
@@ -220,12 +219,12 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         let domain = "OwnerAutosave." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
-        environment.mapPostNotebook = MapEditablePostPreviewStore(defaults: defaults, observesConnectivity: false)
+        environment.mapPostNotebook = MapPostStore(defaults: defaults, observesConnectivity: false)
         try await assertOwnerAutosave(in: environment)
         let savedID = try XCTUnwrap(environment.mapPostNotebook.selectedID)
         let reopened = AppEnvironment.bootstrap()
-        reopened.mapPostNotebook = MapEditablePostPreviewStore(defaults: defaults, observesConnectivity: false)
-        let profile = ProfileATrialSource(environment: reopened)
+        reopened.mapPostNotebook = MapPostStore(defaults: defaults, observesConnectivity: false)
+        let profile = ProfileArchiveSource(environment: reopened)
         let saved = try XCTUnwrap(profile.ownerPostGrid.first { $0.post?.id == savedID })
         XCTAssertFalse(saved.isPublishedPost)
         XCTAssertEqual(profile.ownerPostGrid.map(\.date), profile.ownerPostGrid.map(\.date).sorted(by: >),
@@ -236,7 +235,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
     @MainActor
     func testSharingChangesTheStampAndCountButNotTheOwnerGridPosition() async throws {
         let environment = AppEnvironment.bootstrap()
-        let source = ProfileATrialSource(environment: environment)
+        let source = ProfileArchiveSource(environment: environment)
         let archive = environment.myMapArchive
         let t = Date(timeIntervalSince1970: 1_700_000_000)
         var first = RealPost(id: UUID(), userId: archive.currentUserID,
@@ -246,13 +245,13 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         let next = RealPost(id: UUID(), userId: archive.currentUserID, center: first.center, radiusMeters: 100,
                             message: "Today", attachments: [], likes: [], comments: [], visibility: .privateOnly,
                             createdAt: t.addingTimeInterval(100), expiresAt: .distantFuture)
-        let previousCount = source.publishedPostCount
+        let previousCount = source.ownerPostGrid.filter(\.isPublishedPost).count
         archive.saveReel(first, audience: .privateMyMap)
         archive.saveReel(next, audience: .privateMyMap)
         try archive.updateDemoPost(next.id) { $0.visibility = .privateOnly }
         XCTAssertFalse(try XCTUnwrap(source.ownerPostGrid.first { $0.post?.id == first.id }).isPublishedPost,
                        "A requested public audience alone isn't a confirmed publication.")
-        XCTAssertEqual(source.publishedPostCount, previousCount)
+        XCTAssertEqual(source.ownerPostGrid.filter(\.isPublishedPost).count, previousCount)
 
         first.publishedAt = t.addingTimeInterval(200)
         archive.saveReel(first, audience: .livePublic)
@@ -261,7 +260,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         XCTAssertEqual(mine.compactMap { $0.post?.id }, [next.id, first.id])
         XCTAssertEqual(mine.map(\.date), [next.createdAt, first.createdAt])
         XCTAssertEqual(mine.map(\.isPublishedPost), [false, true])
-        XCTAssertEqual(source.publishedPostCount, previousCount + 1)
+        XCTAssertEqual(source.ownerPostGrid.filter(\.isPublishedPost).count, previousCount + 1)
         XCTAssertEqual(source.guestEntries.first { $0.post?.id == first.id }?.date, first.publishedAt)
         XCTAssertFalse(source.guestEntries.contains { $0.post?.id == next.id })
     }
@@ -272,7 +271,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         defer { context.finish() }
         let environment = AppEnvironment.connected(to: context.backend)
         environment.mapPostNotebook = context.editor
-        let profile = ProfileATrialSource(environment: environment)
+        let profile = ProfileArchiveSource(environment: environment)
         context.editor.openNew(at: .init(latitude: 47.6, longitude: -122.3))
         var draft = try XCTUnwrap(context.editor.selectedRecord)
         draft.placeName = "Trip diary"
@@ -300,7 +299,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         try await context.seed([original, published], projectedPublic: [published])
         let environment = AppEnvironment.connected(to: context.backend)
         environment.mapPostNotebook = context.editor
-        let profile = ProfileATrialSource(environment: environment)
+        let profile = ProfileArchiveSource(environment: environment)
         let before = try XCTUnwrap(profile.guestEntries.first { $0.post?.id == published.id }?.post)
         let moved = CLLocationCoordinate2D(latitude: 47.62, longitude: -122.34)
         context.editor.movePost(published.id, to: moved)
@@ -312,7 +311,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         XCTAssertEqual(post.locationID, before.locationID)
         XCTAssertEqual(post.message, before.message)
         XCTAssertEqual(post.activityDate, before.activityDate)
-        XCTAssertFalse(context.editor.openProfilePost(post, environment: environment))
+        XCTAssertFalse(context.editor.mapObservation.snapshot.recordIDs.contains(post.id))
         XCTAssertEqual(profile.guestEntries.first { $0.post?.id == published.id }?.coordinate?.latitude,
                        before.center.latitude, "Local placement must not rewrite what a friend sees.")
     }
@@ -331,7 +330,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
     @MainActor
     private func assertOwnerAutosave(in environment: AppEnvironment) async throws {
         let notebook = environment.mapPostNotebook
-        let profile = ProfileATrialSource(environment: environment)
+        let profile = ProfileArchiveSource(environment: environment)
         notebook.openNew(at: .init(latitude: 47, longitude: -122))
         var record = try XCTUnwrap(notebook.selectedRecord)
         let id = record.id
@@ -357,7 +356,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         let domain = "ProfileAGuestProjectionTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
-        let notebook = MapEditablePostPreviewStore(defaults: defaults, observesConnectivity: false)
+        let notebook = MapPostStore(defaults: defaults, observesConnectivity: false)
         environment.mapPostNotebook = notebook
         let archive = environment.myMapArchive
         let privateID = UUID()
@@ -371,9 +370,11 @@ final class ProfileAGuestProjectionTests: XCTestCase {
                                  attachments: [], likes: [], comments: [], visibility: .publicAll,
                                  createdAt: .now, expiresAt: .distantFuture, locationName: "Shared place", locationID: UUID())
         archive.saveReel(published, audience: .livePublic)
-        let source = ProfileATrialSource(environment: environment)
+        let source = ProfileArchiveSource(environment: environment)
         let guestIDs = Set(source.guestEntries.map(\.id))
-        XCTAssertTrue(notebook.openProfilePost(base, environment: environment))
+        let history = MapTalkPostLocationLibrary(ownPosts: [base], visitedPlaces: [], currentUserID: base.userId)
+        XCTAssertNotNil(notebook.importHistory(try XCTUnwrap(history.choices.first)))
+        notebook.select(base.id)
         var edit = try XCTUnwrap(notebook.selectedRecord)
         edit.title = "Owner title"
         edit.caption = "Owner caption"
@@ -388,7 +389,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         XCTAssertEqual(reader.message, "Owner title\nOwner caption", "The read card includes the separately authored title once.")
         XCTAssertEqual(rows.first?.thumbnailURL, edit.photos.first?.url)
         XCTAssertEqual(rows.first?.date, base.activityDate)
-        XCTAssertTrue(notebook.openProfilePost(reader, environment: environment))
+        notebook.select(reader.id)
         XCTAssertEqual(notebook.selectedRecord?.title, "Owner title")
         XCTAssertEqual(notebook.selectedRecord?.caption, "Owner caption", "Opening the reader for editing must not write its title into the body.")
         notebook.close()
@@ -421,11 +422,11 @@ final class ProfileAGuestProjectionTests: XCTestCase {
     }
 
     @MainActor
-    func testPrivateCheckInsNeverReachGuestPinsOrCityBadges() async throws {
+    func testPrivateCheckInsNeverReachGuestPins() async throws {
         let environment = AppEnvironment.bootstrap()
-        let source = ProfileATrialSource(environment: environment)
-        let ownerMap = ProfileATrialMapIndex(entries: source.entries)
-        let guestMap = ProfileATrialMapIndex(entries: source.guestEntries)
+        let source = ProfileArchiveSource(environment: environment)
+        let ownerMap = ProfileMapIndex(entries: source.entries)
+        let guestMap = ProfileMapIndex(entries: source.guestEntries)
         let privateVisit = "visit:00000000-0000-0000-0000-000000009202"
         XCTAssertNotNil(ownerMap.pin(for: privateVisit))
         XCTAssertNil(guestMap.pin(for: privateVisit))
@@ -436,11 +437,6 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         let shared = places.flatMap { $0.checkIns }.filter { $0.userId == profile.user.id }
         XCTAssertFalse(shared.isEmpty)
         XCTAssertEqual(Set(source.guestEntries.compactMap { $0.checkIn?.id }), Set(shared.map(\.id)))
-        let cities = Set(places.filter { place in place.checkIns.contains { $0.userId == profile.user.id } }
-            .compactMap { PreviewData.locationLabel(for: $0.poi.id) }.compactMap { UserMapCity.city(from: $0) })
-        XCTAssertEqual(source.featuredGuestCities, ["Bangkok", "Los Angeles"])
-        XCTAssertTrue(Set(source.featuredGuestCities).isSubset(of: cities))
-
         // A subsequent private check-in at an already shared place must not
         // turn into another visible visit or replace the public card's content.
         let sharedEntry = try XCTUnwrap(source.guestEntries.first { $0.kind == .visit })

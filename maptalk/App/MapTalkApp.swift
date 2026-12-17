@@ -21,7 +21,7 @@ struct MapTalkApp: App {
             ChatLinkScene {
 #if DEBUG && targetEnvironment(simulator)
                 if MyMapLayoutComparisonPreview.isRequested {
-                    MyMapLayoutComparisonPreview()
+                    MockAppRoot()
                 } else if ProcessInfo.processInfo.arguments.contains("--visit-removal-designs") {
                     VisitRemovalDesignPreview()
                 } else if showsPostStateMatrix {

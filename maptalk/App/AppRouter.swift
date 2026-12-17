@@ -13,7 +13,7 @@ struct AppRouter: View {
     @State private var linkedFriend: User?
     @State private var chatLinkIssue: String?
 #if DEBUG && targetEnvironment(simulator)
-    @State private var selectedTab: Tab = ProcessInfo.processInfo.arguments.contains("--profile-b-trial") ? .profile : .map
+    @State private var selectedTab: Tab = (ProcessInfo.processInfo.arguments.contains("--profile-b-trial") || MyMapLayoutComparisonPreview.isRequested) ? .profile : .map
 #else
     @State private var selectedTab: Tab = .map
 #endif
@@ -125,17 +125,8 @@ struct AppRouter: View {
         }
     }
 
-    @ViewBuilder private var personalTab: some View {
-        #if DEBUG && targetEnvironment(simulator)
-        if ProcessInfo.processInfo.arguments.contains("--archive-component-harness") {
-            // Exercise the retained archive component independently of product navigation.
-            UserMapView(viewModel: .init(environment: environment, context: .me, dataScope: .privateArchive))
-        } else {
-            PersonalProfileView(environment: environment)
-        }
-        #else
-        PersonalProfileView(environment: environment)
-        #endif
+    private var personalTab: some View {
+        PersonalProfileView(viewModel: .init(environment: environment, context: .me))
     }
 
     // TabView reads icon metadata rather than rendering an ordinary view. Keep

@@ -46,9 +46,9 @@ struct PostPlaceGroupingTests {
 
     @Test
     func profileListKeepsEveryPostSeparateEvenWhenTheMapGroupsItsPlace() throws {
-        let profile = UserProfileViewModel(environment: .bootstrap(), context: .me)
-        let rows = profile.postActivities
-        let orderedPosts = profile.reels.sorted {
+        let profile = UserMapViewModel(environment: .bootstrap(), context: .me)
+        let rows = ProfileArchiveSource(profile: profile, visiting: true).guestEntries.compactMap(\.post)
+        let orderedPosts = profile.reels.filter { $0.visibility != .privateOnly }.sorted {
             if $0.activityDate != $1.activityDate { return $0.activityDate > $1.activityDate }
             return $0.id.uuidString < $1.id.uuidString
         }
@@ -59,14 +59,9 @@ struct PostPlaceGroupingTests {
             let matches = rows.filter { $0.id == post.id }
             #expect(matches.count == 1, "Each same-place publication keeps its own list row")
             let row = try #require(matches.first)
-            #expect(row.timestamp == post.activityDate)
-            if case let .reel(original) = row.kind {
-                #expect(original.id == post.id)
-                #expect(original.message == post.message)
-                #expect(original.attachments == post.attachments)
-            } else {
-                Issue.record("The profile Post list must not include POI rows")
-            }
+            #expect(row.activityDate == post.activityDate)
+            #expect(row.message == post.message)
+            #expect(row.attachments == post.attachments)
         }
     }
 

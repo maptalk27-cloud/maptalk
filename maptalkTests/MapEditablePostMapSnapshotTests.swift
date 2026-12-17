@@ -99,10 +99,10 @@ struct MapEditablePostMapSnapshotTests {
         #expect(!store.mapObservation.snapshot.hasSelection)
     }
 
-    private func makeStore() -> (store: MapEditablePostPreviewStore, cleanup: () -> Void) {
+    private func makeStore() -> (store: MapPostStore, cleanup: () -> Void) {
         let suite = "MapEditablePostMapSnapshotTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
-        let store = MapEditablePostPreviewStore(defaults: defaults)
+        let store = MapPostStore(defaults: defaults)
         store.configure(accountID: UUID(uuidString: "00000000-0000-0000-0000-000000000009")!)
         return (store, { defaults.removePersistentDomain(forName: suite) })
     }

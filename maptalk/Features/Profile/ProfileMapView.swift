@@ -9,16 +9,16 @@ extension CLLocationCoordinate2D {
 }
 
 /// A list chooses the starting entry and swipe sequence, never the map's pins.
-struct ProfileATrialFocusRequest: Identifiable {
+struct ProfileFocusRequest: Identifiable {
     let id = UUID()
-    let entry: ProfileATrialEntry
-    let queue: [ProfileATrialEntry]
+    let entry: ProfileEntry
+    let queue: [ProfileEntry]
 }
 
 /// A friend preview is not another signed-in account. Native card controls
 /// must not read/write the owner's saved flags, visit counts or caption editor.
 @MainActor
-private final class TrialGuestServices: LocationService, NotificationService, POIRepository, ActivePOIRepository, RealRepository {
+private final class GuestPreviewServices: LocationService, NotificationService, POIRepository, ActivePOIRepository, RealRepository {
     let authorization = CurrentValueSubject<CLAuthorizationStatus,Never>(.denied)
     let location = CurrentValueSubject<CLLocation?,Never>(nil)
     func requestWhenInUse() {}
@@ -28,7 +28,7 @@ private final class TrialGuestServices: LocationService, NotificationService, PO
     func active(in region:MKMapRect?)->AnyPublisher<[RealPost],Never> { Just([]).eraseToAnyPublisher() }
 
     static let environment: AppEnvironment = {
-        let none = TrialGuestServices()
+        let none = GuestPreviewServices()
         return AppEnvironment(build: .init(configuration:.debug, featureFlags:[]), location:none,
             notifications:none, activePOIRepo:none, poiRepo:none, realRepo:none,
             myMapArchive:MyMapArchiveStore(currentUserID:UUID(), startsEmpty:true))
@@ -38,20 +38,20 @@ private final class TrialGuestServices: LocationService, NotificationService, PO
 extension AppEnvironment {
     /// Render an existing card without giving its profile, comments or media
     /// controls a route to the signed-in account, location or backend.
-    static var detachedReaderPreview: AppEnvironment { TrialGuestServices.environment }
+    static var detachedReaderPreview: AppEnvironment { GuestPreviewServices.environment }
 }
 
 @MainActor
-private struct TrialMemorySequence {
-    struct Stop { let entry: ProfileATrialEntry; let pinID: String }
+private struct ProfileMemorySequence {
+    struct Stop { let entry: ProfileEntry; let pinID: String }
     let pager: ExperienceDetailView.SequencePager
     let groups: [PostPlaceGroup]
     let stops: [UUID:Stop]
     let first: UUID
     let userProvider: (UUID) -> User?
 
-    init?(starting entry: ProfileATrialEntry, queue: [ProfileATrialEntry],
-          index: ProfileATrialMapIndex, environment: AppEnvironment, isGuestPreview:Bool) {
+    init?(starting entry: ProfileEntry, queue: [ProfileEntry],
+          index: ProfileMapIndex, environment: AppEnvironment, isGuestPreview:Bool) {
         var items: [ExperienceDetailView.SequencePager.Item] = []
         var stops: [UUID:Stop] = [:], posts: [RealPost] = []
         var authors = Set<UUID>()
@@ -110,49 +110,50 @@ private struct TrialMemorySequence {
 }
 
 @MainActor
-struct ProfileATrialUnifiedMap: View {
-    private typealias Pin = ProfileATrialMapIndex.Pin
+struct ProfileMapView: View {
+    private typealias Pin = ProfileMapIndex.Pin
     private struct AnnotationPoint: Identifiable {
         let pins: [Pin]
         var pin: Pin { pins[0] }
         var id: String { pin.id }
     }
     private enum Card {
-        case memory(TrialMemorySequence)
+        case memory(ProfileMemorySequence)
         case ownerPlaceHistory(pinID: String, ownerID: UUID)
-        case notebook(ProfileATrialEntry, MapEditablePostPreviewStore)
-        case bookmark(ProfileATrialEntry, RatedPOI)
+        case notebook(ProfileEntry, MapPostStore)
+        case bookmark(ProfileEntry, RatedPOI)
         case road(UUID)
 
-        var notebookStore: MapEditablePostPreviewStore? {
+        var notebookStore: MapPostStore? {
             if case .notebook(_, let store) = self { return store }
             return nil
         }
     }
-    private let index: ProfileATrialMapIndex
+    private let index: ProfileMapIndex
     private let mapPoints: [AnnotationPoint]
     private let ownerSnapshot: MapEditablePostMapSnapshot
     private let overlappingPosts: [MapEditablePostRecord]
     @State private var ownerPinDrag = MapEditablePostPinDrag()
-    @State private var editSession: MapEditablePostPreviewStore?
+    @State private var editSession: MapPostStore?
     private let acceptLayout: (MapEditablePostMapSnapshot, MapEditablePostMapSnapshot) -> Void
     /// The general browse queue stays chronological. An owner's POI pin opens
     /// the selected place's history instead; bookmarks are never story stops.
-    private let mapMemories: [ProfileATrialEntry]
+    private let mapMemories: [ProfileEntry]
     private let inventory: String
     let environment: AppEnvironment
     let isGuestPreview: Bool
-    let usesTopBackButton: Bool
     let postOwnerID: UUID?
     let ownerTools: ((Binding<Bool>, Binding<Bool>) -> ProfileOwnerMapTools)?
     @State private var filterRequested = false
     // A Post inspected on the map is a selection, not a navigation destination.
     private var onPostMap: Bool { postOwnerID != nil && (card == nil || currentEntry?.post != nil) }
+    // Only a preview of my own profile needs to detach my signed-in controls.
+    private var previewingSelf: Bool { isGuestPreview && postOwnerID == environment.currentUser.id }
     let folderNames: [UUID: String]
     private var editingPosts: Bool { ownerTools != nil && ownerPinDrag.isEditingMap }
     private var hasPostFolder: Bool { postOwnerID != nil && ownerPinDrag.openFolderID != nil }
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
-    @Binding var request: ProfileATrialFocusRequest?
+    @Binding var request: ProfileFocusRequest?
     let onLeaveOverview: (MapCameraPosition) -> Void
     let onBackToList: (String?) -> Void
     let onFocusChange: (_ hasCard: Bool, _ preservesViewport: Bool) -> Void
@@ -170,14 +171,13 @@ struct ProfileATrialUnifiedMap: View {
     @StateObject private var presentation = MapExperiencePresentation(compactDetent:.fraction(ProfileCardPagingLayout.poiFraction),
                                                                        keepsSheetMountedOnSelection:true)
 
-    init(entries:[ProfileATrialEntry], environment:AppEnvironment, isGuestPreview:Bool, usesTopBackButton:Bool, postOwnerID: UUID?,
+    init(entries:[ProfileEntry], environment:AppEnvironment, isGuestPreview:Bool, postOwnerID: UUID?,
          ownerTools: ((Binding<Bool>, Binding<Bool>) -> ProfileOwnerMapTools)?,
          acceptLayout: @escaping (MapEditablePostMapSnapshot, MapEditablePostMapSnapshot) -> Void, folderNames: [UUID: String],
-         request:Binding<ProfileATrialFocusRequest?>, initialViewport: MapCameraPosition?,
+         request:Binding<ProfileFocusRequest?>, initialViewport: MapCameraPosition?,
          onLeaveOverview: @escaping (MapCameraPosition) -> Void, onBackToList: @escaping (String?) -> Void,
          onFocusChange:@escaping (Bool, Bool)->Void = { _, _ in }) {
         self.environment=environment; self.isGuestPreview=isGuestPreview; self._request=request
-        self.usesTopBackButton = usesTopBackButton
         self.postOwnerID = postOwnerID
         self.ownerTools = isGuestPreview ? nil : ownerTools
         self.acceptLayout = acceptLayout
@@ -188,7 +188,7 @@ struct ProfileATrialUnifiedMap: View {
         self.onBackToList=onBackToList; self.onFocusChange=onFocusChange
         let privatePlaces: Set<UUID> = !isGuestPreview && environment.myMapArchive.currentUserID == environment.currentUser.id
             ? environment.myMapArchive.knownPrivateOnlyPOIIDs { environment.backend?.canonicalPlaceID(for: $0) ?? $0 } : []
-        let index=ProfileATrialMapIndex(entries:entries, privateOnlyOwnerPlaceIDs: privatePlaces,
+        let index=ProfileMapIndex(entries:entries, privateOnlyOwnerPlaceIDs: privatePlaces,
                                         roadOwnerID: isGuestPreview ? nil : environment.currentUser.id)
         self.index=index
         mapMemories=index.pins.flatMap(\.memories).sorted {
@@ -208,7 +208,7 @@ struct ProfileATrialUnifiedMap: View {
             let pins = collocated[pin.coordinate.mapPinOverlapKey] ?? [pin]
             if let owner = postOwnerID, pin.kind == .post,
                let post = pin.representative.post, post.userId == owner {
-                let group = MapEditablePostPreviewStore.layoutRecords(pin.memories.compactMap(\.post),
+                let group = MapPostStore.layoutRecords(pin.memories.compactMap(\.post),
                     at: post.locationID ?? post.id, owner: owner)
                 if pins.count == 1, !group.isEmpty {
                     records.append(contentsOf: group)
@@ -283,7 +283,7 @@ struct ProfileATrialUnifiedMap: View {
                     .accessibilityLabel("Back to list")
                     .accessibilityIdentifier("profile-a.return-list")
                     .accessibilityValue(editingPosts ? "" : inventory)
-                } else if usesTopBackButton || card != nil {
+                } else {
                     Button {
                         if card != nil { closeFocusedCard() } else { leaveOverview() }
                     } label: {
@@ -311,11 +311,6 @@ struct ProfileATrialUnifiedMap: View {
                         .font(.subheadline.weight(.medium)).padding(.horizontal, 16).padding(.vertical, 10)
                         .background(.regularMaterial, in: Capsule()).padding(.bottom, 18)
                         .allowsHitTesting(false)
-                } else if !usesTopBackButton && card == nil && request == nil {
-                    ArchiveMapListToggle(isMap: true, action: leaveOverview)
-                    .accessibilityIdentifier("profile-a.return-list")
-                    .accessibilityValue(inventory)
-                    .padding(.bottom, 18)
                 }
             }
             .onChange(of:request?.id,initial:true) { _, _ in
@@ -400,11 +395,11 @@ struct ProfileATrialUnifiedMap: View {
     }
     private var postEditor: MapPostEditor? {
         guard let owner = postOwnerID else { return nil }
-        func source() -> MapEditablePostPreviewStore {
+        func source() -> MapPostStore {
             if let session = editSession { return session }
             // Reuse the marker records. Overlapping Posts join only the editor's inventory.
             let records = overlappingPosts.isEmpty ? ownerSnapshot.records : ownerSnapshot.records + overlappingPosts
-            let session = MapEditablePostPreviewStore.layoutSession(owner: owner, records: records, names: folderNames)
+            let session = MapPostStore.layoutSession(owner: owner, records: records, names: folderNames)
             editSession = session
             return session
         }
@@ -481,7 +476,7 @@ struct ProfileATrialUnifiedMap: View {
         guard !editingPosts, let row = index.roadEntries[id], focusedRoadID != id else { return }
         show(row, queue: [], list:false, viewport: viewport)
     }
-    private func postEntry(_ id: UUID) -> ProfileATrialEntry? {
+    private func postEntry(_ id: UUID) -> ProfileEntry? {
         let key = "post:" + id.uuidString
         return index.pin(for: key)?.members.first { $0.id == key }
     }
@@ -490,7 +485,7 @@ struct ProfileATrialUnifiedMap: View {
               !isGuestPreview || (!entry.isPrivate && post.visibility != .privateOnly) else { return nil }
         return post
     }
-    private var currentEntry: ProfileATrialEntry? {
+    private var currentEntry: ProfileEntry? {
         switch card {
         case .memory(let seq): return selected.flatMap{seq.stops[$0]?.entry}
         case .ownerPlaceHistory: return focusedOwnerHistoryPin?.representative
@@ -564,7 +559,7 @@ struct ProfileATrialUnifiedMap: View {
     }
     private var highlightedPostLocation: UUID? { card?.notebookStore?.selectedRecord?.locationID }
 
-    private func previewPost(_ id: UUID, store: MapEditablePostPreviewStore, order: [MapEditablePostRecord]? = nil) {
+    private func previewPost(_ id: UUID, store: MapPostStore, order: [MapEditablePostRecord]? = nil) {
         guard let entry = postEntry(id), profileOriginal(id) != nil else { return }
         flight.cancelActiveTransition()
         postTimeline = order
@@ -591,7 +586,7 @@ struct ProfileATrialUnifiedMap: View {
         guard let target=focusedMember ?? pin.memories.first ?? pin.members.first else { return }
         show(target,queue:mapMemories,list:false,viewport:vp)
     }
-    private func show(_ e:ProfileATrialEntry,queue:[ProfileATrialEntry],list:Bool,viewport:MapCameraViewport) {
+    private func show(_ e:ProfileEntry,queue:[ProfileEntry],list:Bool,viewport:MapCameraViewport) {
         guard let c=e.coordinate else { return }
         let next:Card
         if let road = e.recordedRoad {
@@ -610,26 +605,8 @@ struct ProfileATrialUnifiedMap: View {
             guard owner == environment.myMapArchive.currentUserID, !e.isGuestProjection,
                   e.checkIn?.userId == owner, let pin = index.pin(for: e.id) else { return }
             next = .ownerPlaceHistory(pinID: pin.id, ownerID: owner)
-        } else if list, !isGuestPreview, !e.isGuestProjection, let post = e.post,
-                  post.userId == environment.currentUser.id {
-            // A row in My Posts opens *that record*, not the most recent
-            // sibling on its pin. The overview map keeps its mixed browse queue.
-            if (post.visibility == .privateOnly || environment.backend != nil),
-               environment.mapPostNotebook.openProfilePost(post, environment: environment) {
-                next = .notebook(e, environment.mapPostNotebook)
-            } else {
-                // Read shared originals in their normal Post pager. Swiping a
-                // shared Post must not turn a private notebook entry into a slide.
-                let shared = post.visibility == .privateOnly ? [e] : queue.filter {
-                    guard let sibling = $0.post else { return false }
-                    return sibling.userId == post.userId && sibling.visibility != .privateOnly
-                }
-                guard let seq = TrialMemorySequence(starting:e,queue:shared,index:index,environment:environment,
-                                                    isGuestPreview:false) else { return }
-                next = .memory(seq)
-            }
         } else {
-            guard let seq = TrialMemorySequence(starting:e,queue:queue,index:index,environment:environment,
+            guard let seq = ProfileMemorySequence(starting:e,queue:queue,index:index,environment:environment,
                                                 isGuestPreview:isGuestPreview) else { return }
             next = .memory(seq)
         }
@@ -661,7 +638,7 @@ struct ProfileATrialUnifiedMap: View {
         presentation.configureCompactDetent(.fraction(compactFraction(for:e.kind)))
         presentation.presentNewContent()
     }
-    private func frameEntry(_ entry: ProfileATrialEntry, center: CLLocationCoordinate2D, viewport: MapCameraViewport) {
+    private func frameEntry(_ entry: ProfileEntry, center: CLLocationCoordinate2D, viewport: MapCameraViewport) {
         let span = entry.post.map { min(max($0.radiusMeters * 8, 5500), 8000) } ?? 4500
         let target = cardViewport(viewport, for: entry.kind).framed(.init(center: center, latitudinalMeters: span, longitudinalMeters: span))
         currentRegion = target
@@ -698,7 +675,7 @@ struct ProfileATrialUnifiedMap: View {
         case .memory(let seq):
             let id=Binding<UUID>(get:{selected ?? seq.first},set:{ select($0,in:seq,viewport:vp) })
             MapExperienceCapsule(pager:seq.pager,selection:id,isExpanded:presentation.isExpanded,
-                usesClassicPostPreview:true,usesUpdatedPOIStyle:true,poiBrowsingUserID:environment.currentUser.id,
+                usesClassicPostPreview:true,usesUpdatedPOIStyle:true,poiBrowsingUserID:postOwnerID ?? environment.currentUser.id,
                 onCollapsedTap:presentation.expand,journeyProvider:ownerBubble(for:),userProvider:seq.userProvider,
                 onJourneyAvatarStackTap: isGuestPreview ? nil : { openedBubble = $0 },
                 postPlaceGroups:seq.groups)
@@ -707,8 +684,8 @@ struct ProfileATrialUnifiedMap: View {
             .environment(\.privateCheckInViewerID, isGuestPreview ? nil : environment.currentUser.id)
             .environment(\.allowsPersonalPOIPinning,!isGuestPreview)
             .environment(\.allowsOriginalPostCaptionEdit,false)
-            .environment(\.experienceLiveMediaHydrationEnabled,!isGuestPreview)
-            .environment(\.appEnv,isGuestPreview ? TrialGuestServices.environment : environment)
+            .environment(\.experienceLiveMediaHydrationEnabled, !previewingSelf)
+            .environment(\.appEnv, previewingSelf ? .detachedReaderPreview : environment)
             .accessibilityIdentifier("profile.map.memory-card")
             .id(presentation.contentRevision)
             .mapExperienceSheetChrome(presentation:presentation)
@@ -724,23 +701,19 @@ struct ProfileATrialUnifiedMap: View {
         case nil: EmptyView()
         }
     }
-    private func notebookCard(_ entry: ProfileATrialEntry, store: MapEditablePostPreviewStore, viewport: MapCameraViewport) -> some View {
-        let onMap = postOwnerID != nil
-        let original: ((UUID) -> RealPost?)? = onMap ? { id in profileOriginal(id) } : nil
-        let bubble: OwnerMapPostBubbleRead? = onMap ? currentEntry.flatMap {
-            OwnerMapPostBubbleRead(entry: $0, guestView: isGuestPreview, in: environment)
-        } : nil
+    private func notebookCard(_ entry: ProfileEntry, store: MapPostStore, viewport: MapCameraViewport) -> some View {
+        let bubble = currentEntry.flatMap { OwnerMapPostBubbleRead(entry: $0, guestView: isGuestPreview, in: environment) }
         return MapEditablePostCard(store: store, isExpanded: presentation.isExpanded,
-            drag: ownerTools != nil ? ownerPinDrag : nil, includesOriginalPosts: onMap,
-            profileStartingPost: onMap ? nil : entry.post, originalProvider: original, orderedPosts: postTimeline,
+            drag: ownerTools != nil ? ownerPinDrag : nil, includesOriginalPosts: true,
+            originalProvider: profileOriginal, orderedPosts: postTimeline,
             managesOriginals: ownerTools != nil,
             journeyProvider: ownerBubble(for:), userProvider: environment.user(for:),
             onOpenBubble: { if !isGuestPreview { openedBubble = $0 } }, onExpand: presentation.expand, onClose: closeFocusedCard)
             .inMapSheet(detent: presentation.nativeDetentSelection())
             .id(entry.id)
-            .environment(\.appEnv, isGuestPreview ? .detachedReaderPreview : environment)
+            .environment(\.appEnv, previewingSelf ? .detachedReaderPreview : environment)
             .environment(\.allowsOriginalPostCaptionEdit, false)
-            .environment(\.experienceLiveMediaHydrationEnabled, !isGuestPreview)
+            .environment(\.experienceLiveMediaHydrationEnabled, !previewingSelf)
             .environment(\.ownerMapPostBubbleRead, bubble)
             .onReceive(store.$selectedID.removeDuplicates()) { id in
                 guard card?.notebookStore === store, selected != id else { return }
@@ -752,10 +725,10 @@ struct ProfileATrialUnifiedMap: View {
                 follow(next, viewport: viewport, animated: true)
             }
     }
-    private func compactFraction(for kind: ProfileATrialKind) -> CGFloat {
+    private func compactFraction(for kind: ProfileKind) -> CGFloat {
         kind == .post ? ProfileCardPagingLayout.postFraction : ProfileCardPagingLayout.poiFraction
     }
-    private func cardViewport(_ base: MapCameraViewport, for kind: ProfileATrialKind) -> MapCameraViewport {
+    private func cardViewport(_ base: MapCameraViewport, for kind: ProfileKind) -> MapCameraViewport {
         .init(size: base.size, topInset: base.topInset,
               bottomInset: base.bottomInset + base.size.height * compactFraction(for: kind))
     }
@@ -766,7 +739,7 @@ struct ProfileATrialUnifiedMap: View {
             ?? archive.legacyJourneyCatalog.first { $0.id == id }
     }
 
-    private func ownerBubbleRead(in seq: TrialMemorySequence) -> OwnerMapPostBubbleRead? {
+    private func ownerBubbleRead(in seq: ProfileMemorySequence) -> OwnerMapPostBubbleRead? {
         // The pager keeps its original order, but the selected owner's draft may
         // have been edited or removed since it opened. Use its current map row.
         guard !isGuestPreview, let stop = seq.stops[selected ?? seq.first], stop.entry.kind == .post,
@@ -774,14 +747,14 @@ struct ProfileATrialUnifiedMap: View {
         else { return nil }
         return OwnerMapPostBubbleRead(entry: row, guestView: isGuestPreview, in: environment)
     }
-    private func select(_ id:UUID,in seq:TrialMemorySequence,viewport:MapCameraViewport) {
+    private func select(_ id:UUID,in seq:ProfileMemorySequence,viewport:MapCameraViewport) {
         guard id != selected, let next=seq.stops[id], next.entry.coordinate != nil else {return}
         let old=selected.flatMap{seq.stops[$0]?.pinID}; selected=id
         presentation.configureCompactDetent(.fraction(compactFraction(for:next.entry.kind)))
         guard old != next.pinID else { return }
         follow(next.entry, viewport: viewport, animated: !presentation.isExpanded)
     }
-    private func follow(_ entry: ProfileATrialEntry, viewport: MapCameraViewport, animated: Bool) {
+    private func follow(_ entry: ProfileEntry, viewport: MapCameraViewport, animated: Bool) {
         guard !hasPostFolder, let c = entry.coordinate else { return }
         let viewport = cardViewport(viewport, for: entry.kind)
         let span = entry.post.map { max($0.radiusMeters, 3500) * 2 } ?? 3600

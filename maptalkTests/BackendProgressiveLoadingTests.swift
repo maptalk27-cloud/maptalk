@@ -122,11 +122,11 @@ struct BackendProgressiveLoadingTests {
         defer { context.finish() }
         let environment = AppEnvironment.connected(to: context.store)
         let myMap = UserMapViewModel(environment: environment, dataScope: .privateArchive)
-        let profile = UserProfileViewModel(environment: environment, context: .me)
+        let profile = UserMapViewModel(environment: environment, context: .me)
         var archiveRefreshes = 0
         var profileRefreshes = 0
         let archiveSubscription = myMap.$summary.dropFirst().sink { _ in archiveRefreshes += 1 }
-        let profileSubscription = profile.$postActivities.dropFirst().sink { _ in profileRefreshes += 1 }
+        let profileSubscription = profile.$reels.dropFirst().sink { _ in profileRefreshes += 1 }
         defer { archiveSubscription.cancel(); profileSubscription.cancel() }
         var metadata: [[BackendMemory]] = []
         let subscription = context.store.feedRecords.sink { metadata.append($0) }
@@ -174,18 +174,14 @@ struct BackendProgressiveLoadingTests {
         defer { context.finish() }
         let environment = AppEnvironment.connected(to: context.store)
         let myMap = UserMapViewModel(environment: environment, dataScope: .privateArchive)
-        let profile = UserProfileViewModel(environment: environment, context: .me)
+        let profile = UserMapViewModel(environment: environment, context: .me)
         var archiveUpdates: [[UUID]] = []
         var profileUpdates: [[UUID]] = []
         let archiveSubscription = myMap.$reels.dropFirst().sink {
             archiveUpdates.append($0.first?.attachments.map(\.id) ?? [])
         }
-        let profileSubscription = profile.$postActivities.dropFirst().sink { activities in
-            guard case let .post(media) = activities.first?.preview else {
-                profileUpdates.append([])
-                return
-            }
-            profileUpdates.append(media.map(\.id))
+        let profileSubscription = profile.$reels.dropFirst().sink { posts in
+            profileUpdates.append(posts.first?.attachments.map(\.id) ?? [])
         }
         defer { archiveSubscription.cancel(); profileSubscription.cancel() }
         let operation = Task { try await context.store.refresh() }
@@ -195,7 +191,7 @@ struct BackendProgressiveLoadingTests {
         #expect(archiveUpdates == [[]])
         #expect(profileUpdates == [[]])
         #expect(myMap.reels.first?.id == context.recordID)
-        #expect(profile.postActivities.first?.id == context.recordID)
+        #expect(profile.reels.first?.id == context.recordID)
         photo.respond(context.photo, contentType: "image/png")
         try await operation.value
         #expect(context.mediaRequestPaths == [context.photoPath])
@@ -211,11 +207,11 @@ struct BackendProgressiveLoadingTests {
         #expect(archiveUpdates == [[], [context.photoID], [context.videoID, context.photoID]])
         #expect(profileUpdates == archiveUpdates, "No duplicate final refresh after the last media batch")
         // New subscribers receive the complete current value synchronously.
-        let reopened = UserProfileViewModel(environment: environment, context: .me)
-        #expect(reopened.postActivities.first?.id == context.recordID)
+        let reopened = UserMapViewModel(environment: environment, context: .me)
+        #expect(reopened.reels.first?.id == context.recordID)
         #expect(reopened.reels.first?.attachments.map(\.id) == [context.videoID, context.photoID])
         let updateCount = profileUpdates.count
-        for _ in 0..<20 { _ = profile.postActivities }
+        for _ in 0..<20 { _ = profile.reels }
         #expect(profileUpdates.count == updateCount, "Reading cached rows must not rebuild them")
     }
 

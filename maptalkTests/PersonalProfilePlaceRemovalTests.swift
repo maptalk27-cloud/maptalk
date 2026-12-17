@@ -32,14 +32,13 @@ final class PersonalProfilePlaceRemovalTests: XCTestCase {
         let foreign = road(other, 1, isPrivate: true)
         // Persisted source snapshot predates profile creation — no republish/new event.
         store.roadRecords.send([old, foreign, recent])
-        let source = ProfileATrialSource(environment: .connected(to: store))
+        let source = ProfileArchiveSource(environment: .connected(to: store))
         XCTAssertEqual(source.entries.compactMap { $0.recordedRoad?.id }, [recent.id, old.id])
         let row = try XCTUnwrap(source.entries.first { $0.recordedRoad?.id == recent.id })
         XCTAssertEqual(row.kind, .visit)
         XCTAssertEqual(row.date, recent.createdAt)
         XCTAssertNil(row.placeID)
         XCTAssertNil(row.checkIn)
-        XCTAssertNil(source.visitCount(for: row))
         XCTAssertTrue(row.isPrivate && row.isPendingRoad)
         XCTAssertTrue(source.guestEntries.isEmpty)
         XCTAssertTrue(source.ownerPostGrid.isEmpty)
@@ -54,7 +53,7 @@ final class PersonalProfilePlaceRemovalTests: XCTestCase {
     }
 
     @MainActor
-    func testOwnerVisitCountCountsLocalDaysSurvivesPartialDeletionAndOmitsSavedOnly() async throws {
+    func testDeletingOneVisitKeepsSameDaySiblingsAndBookmarkWithoutAdoptingFriendsVisits() async throws {
         let fixture = Fixture()
         let archive = fixture.environment.myMapArchive
         var place = try XCTUnwrap(archive.privatePOIs.first { $0.id == fixture.placeID })
@@ -65,29 +64,27 @@ final class PersonalProfilePlaceRemovalTests: XCTestCase {
         let friend = RatedPOI.CheckIn(userId: UUID(), visitDay: "2026-11-19")
         place.checkIns = [morning, evening, yesterday, friend]
         archive.savePOI(place, publicVersion: place, audience: .livePublic)
-        let source = ProfileATrialSource(environment: fixture.environment)
-        func row(_ visit: RatedPOI.CheckIn) throws -> ProfileATrialEntry {
+        let source = ProfileArchiveSource(environment: fixture.environment)
+        func row(_ visit: RatedPOI.CheckIn) throws -> ProfileEntry {
             try XCTUnwrap(source.entries.first { $0.checkIn?.id == visit.id })
         }
-        func bookmark() throws -> ProfileATrialEntry {
-            try XCTUnwrap(source.entries.first { $0.kind == .saved && $0.placeID == fixture.placeID.uuidString })
+        func visibleVisits() -> Set<UUID> {
+            Set(source.entries.filter { $0.placeID == fixture.placeID.uuidString }.compactMap { $0.checkIn?.id })
         }
-        XCTAssertEqual(source.visitCount(for: try row(yesterday)), 2)
-        XCTAssertEqual(source.visitCount(for: try bookmark()), 2)
-        let guest = try XCTUnwrap(source.guestEntries.first { $0.checkIn?.id == morning.id })
-        XCTAssertNil(source.visitCount(for: guest), "The guest view must not learn a private lifetime count.")
+        XCTAssertEqual(visibleVisits(), [morning.id, evening.id, yesterday.id])
         try await source.removePlaceRow(try row(morning))
-        XCTAssertEqual(source.visitCount(for: try row(evening)), 2)
+        XCTAssertEqual(visibleVisits(), [evening.id, yesterday.id])
         try await source.removePlaceRow(try row(evening))
-        XCTAssertEqual(source.visitCount(for: try row(yesterday)), 1)
+        XCTAssertEqual(visibleVisits(), [yesterday.id])
         try await source.removePlaceRow(try row(yesterday))
-        XCTAssertNil(source.visitCount(for: try bookmark()), "A friend's visit does not count as the owner's.")
+        XCTAssertTrue(visibleVisits().isEmpty)
+        XCTAssertTrue(source.entries.contains { $0.kind == .saved && $0.placeID == fixture.placeID.uuidString })
     }
 
     @MainActor
     func testDeleteCheckInRemovesOnlyThatVisitAndKeepsBookmark() async throws {
         let fixture = Fixture()
-        let source = ProfileATrialSource(environment: fixture.environment)
+        let source = ProfileArchiveSource(environment: fixture.environment)
         let row = try XCTUnwrap(source.entries.first { $0.checkIn?.id == fixture.first.id })
         try await source.removePlaceRow(row)
         // A stale row action must not fall back to deleting the whole POI.
@@ -104,7 +101,7 @@ final class PersonalProfilePlaceRemovalTests: XCTestCase {
 
     @MainActor
     func testPlaceRemovalRefusesPostRows() async throws {
-        let source = ProfileATrialSource(environment: Fixture().environment)
+        let source = ProfileArchiveSource(environment: Fixture().environment)
         let post = try XCTUnwrap(source.entries.first { $0.kind == .post })
         let originalIDs = Set(source.entries.map(\.id))
         do {
@@ -118,11 +115,11 @@ final class PersonalProfilePlaceRemovalTests: XCTestCase {
     @MainActor
     func testUnsaveRemovesOnlyBookmarkEvenAfterReopeningProfile() async throws {
         let fixture = Fixture()
-        let source = ProfileATrialSource(environment: fixture.environment)
+        let source = ProfileArchiveSource(environment: fixture.environment)
         let row = try XCTUnwrap(source.entries.first { $0.kind == .saved && $0.placeID == fixture.placeID.uuidString })
         try await source.removePlaceRow(row)
 
-        let reopened = ProfileATrialSource(environment: fixture.environment)
+        let reopened = ProfileArchiveSource(environment: fixture.environment)
         for profile in [source, reopened] {
             XCTAssertFalse(profile.entries.contains { $0.id == row.id })
             XCTAssertEqual(Set(profile.entries.filter { $0.placeID == row.placeID }.compactMap { $0.checkIn?.id }),

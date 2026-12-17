@@ -32,10 +32,10 @@ struct ProfileMapStartupTests {
             request.respond(request.request.url?.path.hasSuffix("/memories") == true ? emptyPage : identity)
         }
         let env = AppEnvironment.connected(to: store)
-        let otherProfile = UserProfileViewModel(environment: env, context: .friend(peer))
+        let otherProfile = UserMapViewModel(environment: env, context: .friend(peer))
         #expect(otherProfile.messageRecipient == nil)
-        #expect(UserProfileViewModel(environment: env, context: .me).messageRecipient == nil)
-        #expect(UserProfileViewModel(environment: env, context: .friend(owner)).messageRecipient == nil)
+        #expect(UserMapViewModel(environment: env, context: .me).messageRecipient == nil)
+        #expect(UserMapViewModel(environment: env, context: .friend(owner)).messageRecipient == nil)
         await otherProfile.refreshFromBackend()
         #expect(otherProfile.messageRecipient?.id == peer.id)
         #expect(otherProfile.messageRecipient?.handle == "confirmed-peer")

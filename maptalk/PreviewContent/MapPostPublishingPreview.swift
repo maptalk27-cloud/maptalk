@@ -72,7 +72,7 @@ private final class PublishingSample: ObservableObject {
         center: .init(latitude: coordinate.latitude - 0.0031, longitude: coordinate.longitude),
         latitudinalMeters: 1_500, longitudinalMeters: 1_500)
 
-    let store = MapEditablePostPreviewStore(defaults: DiscardingDefaults(),
+    let store = MapPostStore(defaults: DiscardingDefaults(),
         privateStorageContainer: FileManager.default.temporaryDirectory, observesConnectivity: false,
         previewsPublication: true)
     private let poster = FileManager.default.temporaryDirectory
@@ -85,7 +85,7 @@ private final class PublishingSample: ObservableObject {
     func prepare() async {
         // Read only the clip we already ship; no remote image, Photos/library
         // access, location permission, archive, signed-in store, or upload.
-        let video = MapEditablePostPreviewStore.sampleVideo?.videoURL
+        let video = MapPostStore.sampleVideo?.videoURL
         var thumbnail: URL?
         if let video {
             let generator = AVAssetImageGenerator(asset: AVURLAsset(url: video))

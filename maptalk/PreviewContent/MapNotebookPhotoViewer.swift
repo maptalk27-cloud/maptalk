@@ -39,7 +39,7 @@ struct MapNotebookPhotoSession: Identifiable {
 
 struct MapNotebookPhotoViewer: View {
     let session: MapNotebookPhotoSession
-    @ObservedObject var store: MapEditablePostPreviewStore
+    @ObservedObject var store: MapPostStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selection: UUID
@@ -48,7 +48,7 @@ struct MapNotebookPhotoViewer: View {
     @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.16))) private var pull: CGFloat = 0
     @State private var releasedPull: CGFloat?
 
-    init(session: MapNotebookPhotoSession, store: MapEditablePostPreviewStore,
+    init(session: MapNotebookPhotoSession, store: MapPostStore,
          replace: @escaping (UUID) -> Void = { _ in }, remove: @escaping (UUID) -> Void = { _ in }) {
         self.session = session
         self.store = store
@@ -136,7 +136,7 @@ struct MapNotebookPhotoViewer: View {
 private struct MapNotebookAlbumVideo: View {
     let photo: MapEditablePostPhoto
     let recordID: UUID
-    let store: MapEditablePostPreviewStore
+    let store: MapPostStore
     let active: Bool
     @State private var url: URL?
     @State private var unavailable = false

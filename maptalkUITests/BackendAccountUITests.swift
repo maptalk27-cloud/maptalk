@@ -221,7 +221,7 @@ final class BackendAccountUITests: XCTestCase {
         password.tap(); password.typeText("onlyfordisposablesmoke\n")
         let me = app.tabBars.buttons["Me"]
         XCTAssertTrue(me.waitForExistence(timeout: 20)); me.tap()
-        let posts = app.buttons["profile-b.tab.post"]
+        let posts = app.buttons["profile-c.tab.post"]
         XCTAssertTrue(posts.waitForExistence(timeout: 6)); posts.tap()
         for (suffix, title) in [(1, "Old shared photo"), (2, "Private movie"), (3, "Latest shared photo")] {
             let id = "ADFA4041-0000-4000-9000-" + String(format: "%012d", suffix)
@@ -723,8 +723,14 @@ final class BackendAccountUITests: XCTestCase {
         let auth = try JSONDecoder().decode(Auth.self, from: registration)
         let recordID = UUID()
         let caption = "Row action acceptance \(UUID().uuidString.prefix(8))"
-        try await createPrivateReel(id: recordID, text: caption, token: auth.token,
-                                    baseURL: baseURL, session: session)
+        let completed: [String: Any] = [
+            "id": recordID.uuidString, "expectedRevision": NSNull(), "locationId": UUID().uuidString,
+            "locationName": "Waterfront", "location": ["latitude": 37.3688, "longitude": -122.0363],
+            "caption": caption, "capturedAt": ISO8601DateFormatter().string(from: .now),
+            "mediaIds": [String](), "postCompleted": true
+        ]
+        _ = try await sendJSON(["mutationId": UUID().uuidString, "posts": [completed]],
+            path: "v1/private-posts", method: "PUT", token: auth.token, expectedStatus: 200, baseURL: baseURL, session: session)
 
         let app = XCUIApplication()
         app.launchArguments = ["--local-backend", "--developer-login",
@@ -732,7 +738,7 @@ final class BackendAccountUITests: XCTestCase {
         app.launchEnvironment["MAPTALK_BACKEND_URL"] = baseURL.absoluteString
         app.launchEnvironment["MAPTALK_ACCOUNT_TEST_NAMESPACE"] = UUID().uuidString
         defer { app.terminate() }
-        app.launchArchiveComponentHarness()
+        app.launch()
         let handle = app.textFields["account.handle"]
         XCTAssertTrue(handle.waitForExistence(timeout: 10))
         handle.tap()
@@ -743,9 +749,9 @@ final class BackendAccountUITests: XCTestCase {
         // The keyboard's Go action submits the existing form even when the
         // sign-in button is below the keyboard on the current simulator.
         password.typeText("\n")
-        app.enterArchiveComponentHarness()
+        app.openPersonalPosts()
 
-        let row = app.buttons["mymap.list-record.\(recordID.uuidString)"]
+        let row = app.buttons["profile-b.row.post:" + recordID.uuidString]
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         row.press(forDuration: 0.8)
         let edit = app.buttons["Edit caption"]
@@ -970,6 +976,9 @@ final class BackendAccountUITests: XCTestCase {
         let auth = try await authenticate(account, baseURL: baseURL, session: session)
 
         openTab("Me", in: app)
+        let settings = app.buttons["profile.settings"]
+        waitForAvatarControl(settings)
+        settings.tap()
         let edit = app.buttons["profile.edit"]
         waitForAvatarControl(edit)
         edit.tap()
@@ -1286,10 +1295,10 @@ final class BackendAccountUITests: XCTestCase {
         XCTFail("The locally accepted Reel did not reach the backend before cross-account verification")
     }
 
-    private func sendJSON(_ body: [String: Any], path: String, token: String?, expectedStatus: Int,
+    private func sendJSON(_ body: [String: Any], path: String, method: String = "POST", token: String?, expectedStatus: Int,
                           baseURL: URL, session: URLSession) async throws -> Data {
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
-        request.httpMethod = "POST"
+        request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)

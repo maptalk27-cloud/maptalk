@@ -12,7 +12,7 @@ struct MapPostEditor {
     let editingEnvironment: AppEnvironment?
     private var canEdit: Bool { editingEnvironment?.currentUser.id == ownerID }
     let snapshot: () -> MapEditablePostMapSnapshot
-    let store: () -> MapEditablePostPreviewStore
+    let store: () -> MapPostStore
     let enabled: () -> Bool
     let sheetVisible: () -> Bool
     let expanded: () -> Bool

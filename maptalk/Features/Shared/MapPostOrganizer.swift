@@ -7,7 +7,7 @@ import SwiftUI
 struct MapPostOrganizer {
     typealias Target = MapEditablePostPinDrag.Target
     let drag: MapEditablePostPinDrag
-    let store: MapEditablePostPreviewStore
+    let store: MapPostStore
     let ownerID: UUID
     var usesPlaceNames = false
 

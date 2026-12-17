@@ -387,10 +387,7 @@ struct POICardDesignPreview: View {
             .navigationTransition(.zoom(sourceID: playback.sourceID, in: revisitTransition))
         }
         .fullScreenCover(item: $selectedProfile) { context in
-            NavigationStack {
-                UserProfileView(viewModel: .init(environment: environment, context: context),
-                                showsCloseButton: true)
-            }.appEnvironment(environment)
+            PersonalProfileView(viewModel: .init(environment: environment, context: context), presented: true).appEnvironment(environment)
         }
         // Detent is deliberately not an identity: resizing keeps the player.
         .id("\(scenario.rawValue)-\(context.rawValue)-\(mediaKind.rawValue)-\(browsingHistory)")

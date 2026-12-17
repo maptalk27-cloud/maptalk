@@ -13,14 +13,12 @@ struct BackendAccountAndLoadingTests {
         let environment = AppEnvironment.bootstrap()
         var constructions = 0
         func map() -> MapTalkViewModel { constructions += 1; return .init(environment: environment) }
-        func archive() -> UserMapViewModel { constructions += 1; return .init(environment: environment, context: .me) }
         func chats() -> FriendsViewModel { constructions += 1; return .init(environment: environment) }
-        func profile() -> UserProfileViewModel { constructions += 1; return .init(environment: environment, context: .me) }
+        func profile() -> UserMapViewModel { constructions += 1; return .init(environment: environment, context: .me) }
         for _ in 0..<10 {
             _ = MapTalkView(viewModel: map())
-            _ = UserMapView(viewModel: archive())
             _ = FriendsView(viewModel: chats())
-            _ = UserProfileView(viewModel: profile())
+            _ = PersonalProfileView(viewModel: profile())
         }
         #expect(constructions == 0, "StateObject must evaluate the factory only when SwiftUI installs a new view identity")
     }
@@ -336,7 +334,7 @@ struct BackendProfileTests {
         // and menu evaluation during Combine's willChange delivery.
         let environment = AppEnvironment.connected(to: store)
         let myMap = UserMapViewModel(environment: environment, context: .me, dataScope: .privateArchive)
-        let profile = UserProfileViewModel(environment: environment, context: .me)
+        let profile = UserMapViewModel(environment: environment, context: .me)
         var observations = 0
         var subscriptions = Set<AnyCancellable>()
         let observe = {
@@ -345,8 +343,8 @@ struct BackendProfileTests {
             _ = store.user(for: fixture.userID)
             _ = myMap.userProvider(for: fixture.userID)
             _ = profile.userProvider(for: fixture.userID)
-            _ = profile.historyActivities
-            _ = profile.stats
+            _ = profile.reels
+            _ = profile.summary
         }
         store.objectWillChange.sink { observe() }.store(in: &subscriptions)
         myMap.objectWillChange.sink { observe() }.store(in: &subscriptions)

@@ -269,12 +269,7 @@ struct FriendStoryContentView: View {
             onReadReady(page.readKey)
         }
         .fullScreenCover(item: $selectedProfile) { context in
-            NavigationStack {
-                UserProfileView(
-                    viewModel: .init(environment: environment, context: context),
-                    showsCloseButton: true
-                )
-            }
+            PersonalProfileView(viewModel: .init(environment: environment, context: context), presented: true)
             .environment(\.friendStoryPlaybackEnabled, true)
             .environment(\.friendStoryExpectedMedia, [])
             .environment(\.friendStoryOnMediaReady, nil)
