@@ -1,11 +1,51 @@
 import SwiftUI
 import UIKit
 import Combine
+import CoreLocation
 @preconcurrency import AVFoundation
 
 internal enum MapTalkCameraCaptureResult {
     case photo(UIImage)
-    case video(URL)
+    case video(URL, roadTrace: [CLLocationCoordinate2D])
+}
+
+/// Only samples emitted during this individual movie. A stationary phone may
+/// jitter, so require displacement beyond the accuracy of the two fixes.
+private struct CaptureRoadTrace {
+    let startedAt: Date
+    private(set) var fixes: [CLLocation] = []
+    private var moved = false
+    private var length: CLLocationDistance = 0
+
+    init(startedAt: Date) { self.startedAt = startedAt }
+
+    mutating func append(_ fix: CLLocation) {
+        guard fix.timestamp >= startedAt, fix.timestamp <= Date.now.addingTimeInterval(1),
+              CLLocationCoordinate2DIsValid(fix.coordinate),
+              fix.horizontalAccuracy > 0, fix.horizontalAccuracy <= 25 else { return }
+        if let last = fixes.last {
+            let dt = fix.timestamp.timeIntervalSince(last.timestamp)
+            let distance = fix.distance(from: last)
+            guard dt > 0, distance >= max(5, 0.7 * max(last.horizontalAccuracy, fix.horizontalAccuracy)),
+                  distance <= 80 * dt + last.horizontalAccuracy + fix.horizontalAccuracy else { return }
+            length += distance
+        }
+        if let first = fixes.first,
+           fix.distance(from: first) >= max(12, first.horizontalAccuracy + fix.horizontalAccuracy) {
+            moved = true
+        }
+        // Preserve the endpoints and avoid unbounded collection even if a
+        // location provider emits much faster than the usual 1 Hz.
+        if fixes.count == 128 {
+            fixes = fixes.enumerated().compactMap { $0.offset.isMultiple(of: 2) ? $0.element : nil }
+        }
+        fixes.append(fix)
+    }
+
+    var coordinates: [CLLocationCoordinate2D] {
+        guard moved, (10...5_000).contains(length), fixes.count >= 2 else { return [] }
+        return fixes.map(\.coordinate)
+    }
 }
 
 /// The composer owns presentation and clipping; the camera never presents a second screen.
@@ -19,15 +59,24 @@ internal struct MapTalkInlineCameraView: View {
     var showsControls = true
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.appEnv) private var environment
     @StateObject private var camera = MapTalkInlineCameraModel()
 
     var body: some View {
         ZStack {
             Color.black
             if let session = camera.session {
-                MapTalkCameraPreview(session: session)
+                MapTalkCameraPreview(session: session, onZoom: camera.adjustZoom)
                     .accessibilityHidden(true)
             }
+#if DEBUG && targetEnvironment(simulator)
+            if let url = camera.simulatedMovie, isActive {
+                ExperienceDetailView.LoopingVideoPlayerView(url: url, isMuted: true, shouldPlay: camera.isRecordingVideo,
+                                       videoGravity: .resizeAspectFill)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+#endif
 
             LinearGradient(
                 colors: [.clear, .black.opacity(0.1), .black.opacity(0.72)],
@@ -73,6 +122,13 @@ internal struct MapTalkInlineCameraView: View {
                         .padding(.top, 18)
                     }
                     Spacer(minLength: 16)
+                    if let range = camera.zoomRange, range.maximumFactor > range.minimumFactor {
+                        MapTalkCameraZoomDial(range: range, displayZoom: camera.displayZoom,
+                            isEnabled: camera.canZoom, onChange: camera.selectZoom)
+                            .frame(height: 112)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 8)
+                    }
                     HStack {
                         Button(action: onOpenLibrary) {
                             Image(systemName: "photo.on.rectangle")
@@ -127,6 +183,14 @@ internal struct MapTalkInlineCameraView: View {
             }
         }
         .onAppear {
+            // The POI composer already requests precise When-In-Use fixes.
+            // Never create another location manager or background GPS demand.
+            camera.locationSource = environment.backend == nil ? nil : environment.location
+#if DEBUG && targetEnvironment(simulator)
+            if environment.backend == nil && RecordedRoadStore.isPreviewEnabled {
+                camera.simulatedMovie = RecordedRoadStore.sampleVideoURL
+            }
+#endif
             camera.onCapture = onCapture
             camera.onIssue = onIssue
             camera.onCaptureActivityChanged = onCaptureActivityChanged
@@ -244,6 +308,8 @@ private final class MapTalkInlineCameraModel: ObservableObject {
     @Published private(set) var isRecordingVideo = false
     @Published private(set) var recordingStartedAt: Date?
     @Published private(set) var unavailableMessage: String?
+    @Published private(set) var zoomRange: MapTalkCameraZoomRange?
+    @Published private(set) var displayZoom: CGFloat = 1
     @Published private var microphoneJustGranted = false
 
     var onCapture: (@MainActor (MapTalkCameraCaptureResult) -> Void)?
@@ -257,9 +323,32 @@ private final class MapTalkInlineCameraModel: ObservableObject {
     private var previousIdleTimerDisabled: Bool?
     private var engine: MapTalkInlineCameraEngine?
     private var enginePreparation: Task<Void, Never>?
+    private var zoomRevision: UInt64 = 0
+    weak var locationSource: (any LocationService)?
+    private var roadUpdates: AnyCancellable?
+    private var recordingTrace: CaptureRoadTrace?
+#if DEBUG && targetEnvironment(simulator)
+    var simulatedMovie: URL?
+#endif
 
     var canBeginCapture: Bool {
         isVisible && wantsActive && isReady && captureInProgress == false
+    }
+
+    var canZoom: Bool { isVisible && wantsActive && isReady && !isFinishing }
+
+    func adjustZoom(_ scale: CGFloat) {
+        guard canZoom, scale.isFinite, scale > 0 else { return }
+        zoomRevision &+= 1
+        engine?.zoom(by: scale, revision: zoomRevision)
+    }
+
+    func selectZoom(_ displayFactor: CGFloat, animated: Bool) {
+        guard canZoom, let zoomRange else { return }
+        let factor = zoomRange.factor(forDisplay: displayFactor)
+        zoomRevision &+= 1
+        displayZoom = zoomRange.display(forFactor: factor)
+        engine?.setZoom(factor, animated: animated && !UIAccessibility.isReduceMotionEnabled, revision: zoomRevision)
     }
 
     var shutterHint: String {
@@ -313,6 +402,10 @@ private final class MapTalkInlineCameraModel: ObservableObject {
         wantsActive = active && isVisible
         guard wantsActive else {
             isReady = false
+            stopSamplingRoad()
+#if DEBUG && targetEnvironment(simulator)
+            if simulatedMovie != nil { resetCapture(); return }
+#endif
             if captureInProgress, backgroundTask == .invalid {
                 backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Finish place recording") { [weak self] in
                     guard let self else { return }
@@ -324,6 +417,13 @@ private final class MapTalkInlineCameraModel: ObservableObject {
             return
         }
 #if targetEnvironment(simulator)
+#if DEBUG
+        if simulatedMovie != nil {
+            unavailableMessage = nil
+            isReady = true
+            return
+        }
+#endif
         unavailableMessage = "Use your library to add a photo or video."
         return
 #else
@@ -369,6 +469,21 @@ private final class MapTalkInlineCameraModel: ObservableObject {
 
     func capturePhoto() {
         guard canBeginCapture else { return }
+#if DEBUG && targetEnvironment(simulator)
+        if let simulatedMovie {
+            captureInProgress = true
+            isFinishing = true
+            Task { [weak self] in
+                let generator = AVAssetImageGenerator(asset: AVURLAsset(url: simulatedMovie))
+                generator.appliesPreferredTrackTransform = true
+                let frame = try? await generator.image(at: .zero)
+                guard let self, self.wantsActive, self.captureInProgress else { return }
+                self.resetCapture()
+                if let frame { self.onCapture?(.photo(UIImage(cgImage: frame.image))) }
+            }
+            return
+        }
+#endif
         microphoneJustGranted = false
         captureInProgress = true
         isFinishing = true
@@ -377,6 +492,14 @@ private final class MapTalkInlineCameraModel: ObservableObject {
 
     func beginHeldRecording() {
         guard canBeginCapture else { return }
+#if DEBUG && targetEnvironment(simulator)
+        if simulatedMovie != nil {
+            captureInProgress = true
+            isRecordingVideo = true
+            recordingStartedAt = Date()
+            return
+        }
+#endif
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
                 // A permission prompt ends this touch. Never replay its old
@@ -395,6 +518,23 @@ private final class MapTalkInlineCameraModel: ObservableObject {
 
     func endHeldRecording() {
         guard isRecordingVideo, isFinishing == false else { return }
+        stopSamplingRoad()
+#if DEBUG && targetEnvironment(simulator)
+        if let simulatedMovie {
+            let copy = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString).appendingPathExtension("mp4")
+            resetCapture()
+            do {
+                // The normal import takes ownership and deletes its source. Never
+                // hand it the read-only bundle asset.
+                try FileManager.default.copyItem(at: simulatedMovie, to: copy)
+                onCapture?(.video(copy, roadTrace: []))
+            } catch {
+                onIssue?("Couldn't prepare the simulator clip. Please try again.")
+            }
+            return
+        }
+#endif
         isFinishing = true
         engine?.stopRecording()
     }
@@ -406,6 +546,8 @@ private final class MapTalkInlineCameraModel: ObservableObject {
     }
 
     private func resetCapture() {
+        stopSamplingRoad()
+        recordingTrace = nil
         captureInProgress = false
         isFinishing = false
         isRecordingVideo = false
@@ -415,6 +557,22 @@ private final class MapTalkInlineCameraModel: ObservableObject {
             UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
             self.previousIdleTimerDisabled = nil
         }
+    }
+
+    private func startSamplingRoad(at date: Date) {
+        guard wantsActive, !isFinishing, let locationSource else { return }
+        recordingTrace = CaptureRoadTrace(startedAt: date)
+        roadUpdates = locationSource.location
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] fix in
+                guard let self, self.roadUpdates != nil, let fix else { return }
+                self.recordingTrace?.append(fix)
+            }
+    }
+
+    private func stopSamplingRoad() {
+        roadUpdates?.cancel()
+        roadUpdates = nil
     }
 
     private func endBackgroundTask() {
@@ -433,6 +591,13 @@ private final class MapTalkInlineCameraModel: ObservableObject {
             isReady = wantsActive
             self.canFlip = canFlip
             unavailableMessage = nil
+        case let .zoom(range, factor):
+            zoomRange = range
+            displayZoom = range.display(forFactor: factor)
+        case let .zoomChanged(range, factor, revision):
+            guard revision == zoomRevision else { return }
+            zoomRange = range
+            displayZoom = range.display(forFactor: factor)
         case .stopped:
             isReady = false
         case let .unavailable(message):
@@ -442,18 +607,21 @@ private final class MapTalkInlineCameraModel: ObservableObject {
         case let .recording(date):
             recordingStartedAt = date
             captureInProgress = true
+            startSamplingRoad(at: date)
             if previousIdleTimerDisabled == nil {
                 previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
                 UIApplication.shared.isIdleTimerDisabled = true
             }
         case .finishing:
+            stopSamplingRoad()
             isFinishing = true
         case let .photo(preview):
             resetCapture()
             onCapture?(.photo(UIImage(cgImage: preview.image)))
         case let .video(url):
+            let trace = recordingTrace?.coordinates ?? []
             resetCapture()
-            onCapture?(.video(url))
+            onCapture?(.video(url, roadTrace: trace))
         case let .failed(message):
             resetCapture()
             onIssue?(message)
@@ -465,6 +633,8 @@ private final class MapTalkInlineCameraModel: ObservableObject {
 
 nonisolated private enum MapTalkInlineCameraEvent: Sendable {
     case ready(canFlip: Bool)
+    case zoom(MapTalkCameraZoomRange, CGFloat)
+    case zoomChanged(MapTalkCameraZoomRange, CGFloat, UInt64)
     case stopped
     case unavailable(String)
     case recording(Date)
@@ -481,6 +651,10 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
     AVCapturePhotoCaptureDelegate, AVCaptureFileOutputRecordingDelegate {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "maptalk.inline-camera", qos: .userInitiated)
+    private let photoProcessingQueue = DispatchQueue(label: "maptalk.inline-camera.photos", qos: .userInitiated)
+    private let zoomLock = NSLock()
+    private var pendingZoom: (command: MapTalkCameraZoomCommand, revision: UInt64)?
+    private var zoomWorkScheduled = false
     private let onEvent: @Sendable (MapTalkInlineCameraEvent) -> Void
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
@@ -551,6 +725,7 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
             wantsActive = active
             if discardCapture { self.discardCapture = true }
             guard active else {
+                clearPendingZoom()
                 stopRecordingOnQueue()
                 if session.isRunning { session.stopRunning() }
                 onEvent(.stopped)
@@ -558,8 +733,8 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
             }
             do {
                 if configured == false { try configure() }
-                resumeIfNeeded()
                 prepareRecordingResourcesOnQueue()
+                resumeIfNeeded()
             } catch {
                 onEvent(.unavailable("Camera is unavailable right now. You can still use your library."))
             }
@@ -567,11 +742,14 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
     }
 
     private func configure() throws {
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        guard let device = Self.cameraDevice(position: .back)
             ?? AVCaptureDevice.default(for: .video) else { throw CameraError.unavailable }
         let input = try AVCaptureDeviceInput(device: device)
         session.beginConfiguration()
         defer { session.commitConfiguration() }
+        // The mic warms up during preview. Allow other apps to keep playing
+        // before that happens; the movie still records only its microphone input.
+        session.configuresApplicationAudioSessionToMixWithOthers = true
         session.sessionPreset = session.canSetSessionPreset(.hd1920x1080) ? .hd1920x1080 : .high
         guard session.canAddInput(input) else { throw CameraError.unavailable }
         session.addInput(input)
@@ -583,11 +761,97 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
         }
         session.addOutput(photoOutput)
         session.addOutput(movieOutput)
+        // iOS 26 defers these outputs by default. This is a quick-capture
+        // surface: prepare them before enabling the shutter, not at first hold.
+        photoOutput.isDeferredStartEnabled = false
+        movieOutput.isDeferredStartEnabled = false
         movieOutput.maxRecordedDuration = CMTime(seconds: MapTalkInlineCameraPolicy.maximumDuration, preferredTimescale: 600)
         movieOutput.movieFragmentInterval = CMTime(seconds: 1, preferredTimescale: 600)
         photoOutput.maxPhotoQualityPrioritization = .balanced
         updateOutputConnections()
+        configureZoom(reset: true)
         configured = true
+    }
+
+    private static func cameraDevice(position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+        let types: [AVCaptureDevice.DeviceType] = position == .back
+            ? [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera]
+            : [.builtInWideAngleCamera]
+        return types.lazy.compactMap { AVCaptureDevice.default($0, for: .video, position: position) }.first
+    }
+
+    private func configureZoom(reset: Bool) {
+        guard let device = videoInput?.device else { return }
+        let range = zoomRange(for: device)
+        if reset, (try? device.lockForConfiguration()) != nil {
+            device.videoZoomFactor = range.defaultFactor
+            device.unlockForConfiguration()
+        }
+        onEvent(.zoom(range, device.videoZoomFactor))
+    }
+
+    private func zoomRange(for device: AVCaptureDevice) -> MapTalkCameraZoomRange {
+        MapTalkCameraZoomRange(minimumFactor: device.minAvailableVideoZoomFactor,
+            maximumFactor: device.maxAvailableVideoZoomFactor,
+            displayMultiplier: device.displayVideoZoomFactorMultiplier)
+    }
+
+    func setZoom(_ factor: CGFloat, animated: Bool, revision: UInt64) {
+        enqueueZoom(.absolute(factor, animated: animated), revision: revision)
+    }
+
+    func zoom(by scale: CGFloat, revision: UInt64) {
+        guard scale.isFinite, scale > 0 else { return }
+        enqueueZoom(.relative(scale), revision: revision)
+    }
+
+    private func enqueueZoom(_ command: MapTalkCameraZoomCommand, revision: UInt64) {
+        zoomLock.lock()
+        pendingZoom = (pendingZoom?.command.appending(command) ?? command, revision)
+        let shouldSchedule = !zoomWorkScheduled
+        zoomWorkScheduled = true
+        zoomLock.unlock()
+        guard shouldSchedule else { return }
+        queue.async { [self] in
+            zoomLock.lock()
+            let latest = pendingZoom
+            pendingZoom = nil
+            zoomWorkScheduled = false
+            zoomLock.unlock()
+            guard let latest, wantsActive, session.isRunning,
+                  let device = videoInput?.device else { return }
+            switch latest.command {
+            case let .absolute(factor, animated, reportsValue):
+                // The dial already draws this value immediately. Don't echo an
+                // older hardware callback back into the finger's current value.
+                applyZoom(factor, animated: animated, device: device, reportValue: reportsValue, revision: latest.revision)
+            case let .relative(scale):
+                applyZoom(device.videoZoomFactor * scale, animated: false, device: device, reportValue: true, revision: latest.revision)
+            }
+        }
+    }
+
+    private func clearPendingZoom() {
+        zoomLock.lock()
+        pendingZoom = nil
+        zoomLock.unlock()
+    }
+
+    private func applyZoom(_ factor: CGFloat, animated: Bool, device: AVCaptureDevice, reportValue: Bool, revision: UInt64) {
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            let range = zoomRange(for: device)
+            let target = range.clamped(factor)
+            if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
+            if animated {
+                device.ramp(toVideoZoomFactor: target, withRate: 5)
+            } else {
+                // The pinch itself supplies the animation, without a trailing ramp.
+                device.videoZoomFactor = target
+            }
+            if reportValue { onEvent(.zoomChanged(range, target, revision)) }
+        } catch { /* A transient hardware lock must not interrupt capture. */ }
     }
 
     private func updateOutputConnections() {
@@ -621,6 +885,7 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
         updateOutputConnections()
         if session.isRunning == false { session.startRunning() }
         if session.isRunning, session.isInterrupted == false {
+            configureZoom(reset: false)
             let front = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
             let back = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
             onEvent(.ready(canFlip: front != nil && back != nil))
@@ -631,8 +896,9 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
         queue.async { [self] in
             guard wantsActive, recordingURL == nil, activePhotoID == nil,
                   let previous = videoInput else { return }
+            clearPendingZoom()
             let position: AVCaptureDevice.Position = previous.device.position == .front ? .back : .front
-            guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
+            guard let device = Self.cameraDevice(position: position),
                   let input = try? AVCaptureDeviceInput(device: device) else {
                 resumeIfNeeded()
                 return
@@ -647,6 +913,7 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
             }
             updateOutputConnections()
             session.commitConfiguration()
+            configureZoom(reset: true)
             resumeIfNeeded()
         }
     }
@@ -679,7 +946,6 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
                 recordingStop.begin()
                 movieOutput.startRecording(to: url, recordingDelegate: self)
             } catch {
-                removeMicrophoneOnQueue()
                 onEvent(.failed("Couldn't start recording. Please try again."))
             }
         }
@@ -706,12 +972,16 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
 
     private func prepareRecordingResourcesOnQueue() {
         guard wantsActive, configured, recordingURL == nil else { return }
-        // Allocate only: this input is NOT attached to the running session, so
-        // opening the photo camera still does not start microphone capture.
+        // This surface supports both photo and hold-to-video. Prepare authorized
+        // audio while opening it, so a hold doesn't rebuild the running graph.
+        // Nothing is saved until recording; setActive(false) stops both inputs.
         if preparedMicrophone == nil,
            AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
            let microphone = AVCaptureDevice.default(for: .audio) {
             preparedMicrophone = try? AVCaptureDeviceInput(device: microphone)
+        }
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            try? addMicrophoneIfNeeded()
         }
         if recordingDirectory == nil { recordingDirectory = try? makeRecordingDirectory() }
     }
@@ -730,15 +1000,6 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
         return directory
     }
 
-    private func removeMicrophoneOnQueue() {
-        guard let audioInput else { return }
-        session.beginConfiguration()
-        session.removeInput(audioInput)
-        self.audioInput = nil
-        session.commitConfiguration()
-        updateOutputConnections()
-    }
-
     func stopRecording() {
         queue.async { [self] in stopRecordingOnQueue() }
     }
@@ -753,15 +1014,18 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         let data = error == nil ? photo.fileDataRepresentation() : nil
         let uniqueID = photo.resolvedSettings.uniqueID
-        queue.async { [self] in
-            guard activePhotoID == uniqueID else { return }
-            activePhotoID = nil
-            if discardCapture {
-                onEvent(.cancelled)
-            } else if let data, let preview = try? PublishPhotoNormalizer.cameraPreview(from: data) {
-                onEvent(.photo(preview))
-            } else {
-                onEvent(.failed("Couldn't save this photo. Please try again."))
+        photoProcessingQueue.async { [self] in
+            let preview = data.flatMap { try? PublishPhotoNormalizer.cameraPreview(from: $0) }
+            queue.async { [self] in
+                guard activePhotoID == uniqueID else { return }
+                activePhotoID = nil
+                if discardCapture {
+                    onEvent(.cancelled)
+                } else if let preview {
+                    onEvent(.photo(preview))
+                } else {
+                    onEvent(.failed("Couldn't save this photo. Please try again."))
+                }
             }
         }
     }
@@ -793,9 +1057,6 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
         queue.async { [self] in
             guard recordingURL == outputFileURL else { return }
             recordingURL = nil
-            // Release the recording input before preview playback can acquire
-            // the shared audio session. Otherwise a quick Play tap can race it.
-            removeMicrophoneOnQueue()
             let size = (try? outputFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             if MapTalkInlineCameraPolicy.shouldKeepRecording(
                 finishedSuccessfully: succeeded, fileByteCount: size, wasCancelled: discardCapture
@@ -803,6 +1064,10 @@ nonisolated private final class MapTalkInlineCameraEngine: NSObject, @unchecked 
                 try? FileManager.default.removeItem(at: outputFileURL)
                 onEvent(discardCapture ? .cancelled : .failed("Couldn't save this video. Please try again."))
             } else {
+                // Yield the audio session before the composer starts playback.
+                // Keep the input graph for Retake; don't tear it down each time.
+                if session.isRunning { session.stopRunning() }
+                onEvent(.stopped)
                 onEvent(.video(outputFileURL))
             }
         }
@@ -856,6 +1121,15 @@ internal final class MapTalkShutterControl: UIControl {
     private let shutterFill = CALayer()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let feedback = UIImpactFeedbackGenerator(style: .light)
+    private struct Appearance: Equatable {
+        let allowsCapture: Bool
+        let recording: Bool
+        let starting: Bool
+        let finishing: Bool
+        let pressed: Bool
+        let highlighted: Bool
+    }
+    private var lastAppearance: Appearance?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -899,6 +1173,11 @@ internal final class MapTalkShutterControl: UIControl {
     }
 
     func updateAppearance() {
+        let appearance = Appearance(allowsCapture: allowsNewCapture, recording: isRecording,
+            starting: isStarting, finishing: isFinishing, pressed: press.isPressed, highlighted: isHighlighted)
+        guard appearance != lastAppearance else { return }
+        lastAppearance = appearance
+        // Zoom/clock redraws must not keep restarting the shutter's animation.
         // Starting/finalizing must not disable the tracking touch: its release
         // is what stops the recording, including before didStart arrives.
         isEnabled = allowsNewCapture || isRecording || isFinishing || press.isPressed
@@ -1015,15 +1294,18 @@ internal final class MapTalkShutterControl: UIControl {
 @MainActor
 private struct MapTalkCameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
+    let onZoom: (CGFloat) -> Void
 
     func makeUIView(context: Context) -> MapTalkCameraPreviewUIView {
         let view = MapTalkCameraPreviewUIView()
         view.previewLayer.videoGravity = .resizeAspectFill
+        view.onZoom = onZoom
         view.attach(session: session)
         return view
     }
 
     func updateUIView(_ uiView: MapTalkCameraPreviewUIView, context: Context) {
+        uiView.onZoom = onZoom
         uiView.attach(session: session)
     }
 
@@ -1036,6 +1318,20 @@ private struct MapTalkCameraPreview: UIViewRepresentable {
 private final class MapTalkCameraPreviewUIView: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
     var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+    var onZoom: ((CGFloat) -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    @objc private func pinched(_ gesture: UIPinchGestureRecognizer) {
+        guard gesture.state == .changed else { return }
+        onZoom?(gesture.scale)
+        gesture.scale = 1
+    }
 
     func attach(session: AVCaptureSession) {
         guard previewLayer.session !== session else { return }

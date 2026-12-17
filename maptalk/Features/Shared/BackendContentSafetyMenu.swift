@@ -1,5 +1,9 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var allowsOriginalPostCaptionEdit: Bool = true
+}
+
 /// One existing options button: manage our own record or report someone else's.
 struct BackendContentSafetyMenu: View {
     struct Post: Identifiable {
@@ -12,6 +16,7 @@ struct BackendContentSafetyMenu: View {
     var onCaptionEdited: (BackendMemory) -> Void = { _ in }
     var onEditorVisibilityChanged: (Bool) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.allowsOriginalPostCaptionEdit) private var allowsCaptionEdit
     @State private var reportTarget: Post?
     @State private var blockTarget: Post?
     @State private var message: String?
@@ -65,11 +70,13 @@ struct BackendContentSafetyMenu: View {
         .confirmationDialog("Delete this post?", isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }), titleVisibility: .visible, presenting: deleteTarget) { post in
             Button("Delete", role: .destructive) {
                 deleteTarget = nil
+                guard let memory = store.ownedMemories[post.id], memory.ownerId == store.user.id,
+                      memory.kind != "reel" else { return }
                 run { try await store.deletePost(memoryID: post.id) }
             }
             Button("Cancel", role: .cancel) { deleteTarget = nil }
         } message: { _ in
-            Text("This removes your post from MyMap and the shared map. Other people's check-ins stay.")
+            Text("This removes your post from your profile and the shared map. Other people's check-ins stay.")
         }
         .confirmationDialog("Report this post", isPresented: Binding(get: { reportTarget != nil }, set: { if !$0 { reportTarget = nil } }), titleVisibility: .visible) {
             ForEach(["Inappropriate content", "Harassment or privacy", "Spam or misleading content"], id: \.self) { reason in
@@ -105,12 +112,21 @@ struct BackendContentSafetyMenu: View {
 
     @ViewBuilder private func ownActions(for post: Post) -> some View {
         if let memory = store.ownedMemories[post.id], memory.ownerId == store.user.id {
-            if memory.kind == "reel" {
+            if allowsCaptionEdit, memory.kind == "reel" {
                 Button("Edit caption", systemImage: "pencil") { editTarget = CaptionEdit(memory: memory) }
                     .disabled(store.pendingPublications[post.id] != nil || store.pendingMemoryMutations.contains(post.id))
             }
-            Button("Delete", systemImage: "trash", role: .destructive) { deleteTarget = post }
-                .disabled(store.pendingMemoryMutations.contains(post.id))
+            if memory.kind != "reel" {
+                Button("Delete", systemImage: "trash", role: .destructive) { deleteTarget = post }
+                    .disabled(store.pendingMemoryMutations.contains(post.id))
+            } else if memory.visibility != "private" {
+                Button("Unpublish", systemImage: "arrow.uturn.backward") {
+                    run {
+                        _ = try await store.changePostPublication(id: post.id, expectedRevision: memory.editRevision ?? 0, visibility: "private")
+                        dismiss()
+                    }
+                }.disabled(store.pendingMemoryMutations.contains(post.id))
+            }
         }
     }
 

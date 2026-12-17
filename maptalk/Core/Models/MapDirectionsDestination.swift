@@ -5,6 +5,8 @@ nonisolated enum MapDirectionsProvider: String, CaseIterable, Identifiable, Send
     case appleMaps
     case googleMaps
 
+    static let preferenceKey = "mapflick.directions.provider"
+
     var id: String { rawValue }
 
     var title: String {
@@ -20,7 +22,6 @@ nonisolated struct MapDirectionsDestination: Equatable, Sendable {
     let name: String
     let latitude: Double
     let longitude: Double
-    private let searchName: String?
 
     init?(name: String, coordinate: CLLocationCoordinate2D) {
         guard coordinate.latitude.isFinite,
@@ -32,18 +33,12 @@ nonisolated struct MapDirectionsDestination: Equatable, Sendable {
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         self.name = trimmedName.isEmpty ? "Selected location" : trimmedName
-        self.searchName = trimmedName.isEmpty ? nil : trimmedName
         self.latitude = coordinate.latitude
         self.longitude = coordinate.longitude
     }
 
-    /// Opens the place, not a route. Existing POIs don't retain provider place IDs:
-    /// Apple gets a named place card at the exact coordinate; Google gets a place
-    /// search with a coordinate hint and can show candidates for ambiguous names.
-    /// Apple unified URLs are supported on iOS 18.4+ (MapTalk targets iOS 26+):
-    /// https://developer.apple.com/documentation/mapkit/unified-map-urls
-    /// Google universal URLs open the app when installed and otherwise the browser:
-    /// https://developers.google.com/maps/documentation/urls/get-started
+    /// Request guidance to the POI pin, not a search for its name. Omit the
+    /// origin so the map app uses its own live location, not a cached MapFlick fix.
     func url(for provider: MapDirectionsProvider) -> URL {
         // Double's String conversion is locale-independent and preserves precision.
         let coordinate = String(latitude) + "," + String(longitude)
@@ -52,41 +47,26 @@ nonisolated struct MapDirectionsDestination: Equatable, Sendable {
         switch provider {
         case .appleMaps:
             components.host = "maps.apple.com"
-            components.path = "/place"
+            components.path = "/directions"
             components.queryItems = [
-                URLQueryItem(name: "coordinate", value: coordinate),
-                URLQueryItem(name: "name", value: name)
+                URLQueryItem(name: "destination", value: coordinate),
+                URLQueryItem(name: "mode", value: "driving"),
+                URLQueryItem(name: "start", value: "0")
             ]
         case .googleMaps:
             components.host = "www.google.com"
-            components.path = "/maps/search/"
+            components.path = "/maps/dir/"
             components.queryItems = [
                 URLQueryItem(name: "api", value: "1"),
-                URLQueryItem(name: "query", value: searchName.map { "\($0), \(coordinate)" } ?? coordinate)
+                URLQueryItem(name: "destination", value: coordinate),
+                URLQueryItem(name: "travelmode", value: "driving"),
+                URLQueryItem(name: "dir_action", value: "navigate")
             ]
         }
-        // Maps uses form-style queries: a literal '+' in a place name must not
-        // become a space. Google also requires encoded coordinate separators.
+        // Encode the coordinate separator as required by Google Maps URLs.
         components.percentEncodedQuery = components.percentEncodedQuery?
             .replacingOccurrences(of: "+", with: "%2B")
             .replacingOccurrences(of: ",", with: "%2C")
-
-        // Maps URLs have a 2,048-character limit. An unusually long custom name
-        // must still open its actual location, rather than produce a broken URL.
-        if (components.url?.absoluteString.utf8.count ?? 0) > 2_048 {
-            components.queryItems = components.queryItems?.map {
-                switch $0.name {
-                case "query": URLQueryItem(name: "query", value: coordinate)
-                case "name": URLQueryItem(name: "name", value: "Selected location")
-                default: $0
-                }
-            }
-            components.percentEncodedQuery = components.percentEncodedQuery?
-                .replacingOccurrences(of: "+", with: "%2B")
-                .replacingOccurrences(of: ",", with: "%2C")
-        }
-
-        // Names are encoded query values, never URL hosts, paths or parameters.
         return components.url!
     }
 }

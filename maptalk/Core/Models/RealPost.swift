@@ -2,6 +2,12 @@ import CoreLocation
 import Foundation
 
 struct RealPost: Identifiable, Hashable {
+    /// Existing Posts without a separate title use their first nonblank caption line.
+    static func titleLine(in message: String?) -> String? {
+        guard let line = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isNewline).first else { return nil }
+        return String(line).trimmingCharacters(in: .whitespaces)
+    }
     enum Visibility: Hashable {
         case publicAll
         case friendsOnly
@@ -100,12 +106,27 @@ struct RealPost: Identifiable, Hashable {
     var locationName: String? = nil
     /// Reusable Post subject identity; never a POI check-in foreign key.
     var locationID: UUID? = nil
+    var postLike: PostLikeSummary? = nil
+    var inlineBubbles: [MapPostInlineBubble]? = nil
+    /// With inline refs, offsets are relative to this raw body, not the display message.
+    var inlineBubbleBody: String? = nil
 
+    // Display projection only; never infer a title from a geographic label.
+    var albumTitle: String? = nil
+    var albumBody: String? = nil
     var activityDate: Date { publishedAt ?? createdAt }
+
+    /// Render the same entry in the reader and on Me. Never infer a title from a
+    /// place label or alter the separately stored body when publishing.
+    static func readerMessage(title: String?, body: String) -> String? {
+        guard let title = PostCaption.visibleText(title) else { return body.isEmpty ? nil : body }
+        guard let text = PostCaption.visibleText(body) else { return title }
+        return title == titleLine(in: text) ? text : title + "\n" + text
+    }
 
     var metrics: Metrics {
         Metrics(
-            likeCount: likes.count,
+            likeCount: postLike?.count ?? likes.count,
             commentCount: comments.count
         )
     }

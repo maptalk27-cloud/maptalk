@@ -119,19 +119,6 @@ enum FriendStoryPageSelection {
     static func pagerPages(in session: FriendStorySession, chronologicalPosts: Bool = false) -> [FriendStoryPage] {
         chronologicalPosts ? session.pagesInPostOrder : session.pagesInStoryOrder
     }
-
-    /// A map pin chooses an entry cursor, never a new order or membership.
-    /// Keep the first source-media slice when one visit has several pages.
-    static func latestPlacePage(placeID: UUID, in groups: [FriendStoryGroup]) -> FriendStoryPage? {
-        groups.lazy.flatMap(\.pages).reduce(nil as FriendStoryPage?) { latest, page in
-            guard case let .poi(place, _, _) = page.content, place.id == placeID else { return latest }
-            guard let latest else { return page }
-            if page.publishedAt != latest.publishedAt {
-                return page.publishedAt > latest.publishedAt ? page : latest
-            }
-            return page.memoryID.uuidString > latest.memoryID.uuidString ? page : latest
-        }
-    }
 }
 
 /// A local browsing session, never the selection/pager owned by the public map.
@@ -165,7 +152,6 @@ final class FriendStoryNavigation: ObservableObject {
     var lastFocusedAuthorID: UUID?
 
     var isActive: Bool { session != nil }
-    var isPlaceScoped: Bool { session?.scopedPlaceID != nil }
     var isBrowsingBubble: Bool {
         if case .bubble? = routes.last?.content { return true }
         return false
@@ -182,40 +168,22 @@ final class FriendStoryNavigation: ObservableObject {
 
     func needsMapFocus(locationKey: String, viewportSize: CGSize, authorID: UUID? = nil) -> Bool {
         lastLocationKey != locationKey || lastViewportSize != viewportSize
-            || (!isPlaceScoped && authorID != nil && lastFocusedAuthorID != authorID)
+            || (authorID != nil && lastFocusedAuthorID != authorID)
     }
 
     func begin(groups: [FriendStoryGroup], authorID: UUID, viewedKeys: Set<String>, origin: MapSnapshot) {
         guard groups.contains(where: { $0.authorID == authorID && !$0.pages.isEmpty })
-            || (!isPlaceScoped && session?.groups.contains(where: { $0.authorID == authorID }) == true) else { return }
+            || session?.groups.contains(where: { $0.authorID == authorID }) == true else { return }
         if self.origin == nil { self.origin = origin }
         // A deliberate avatar tap is a safe boundary to include newly public
         // posts. Background reconciliation still freezes the mounted pager.
         if let refreshed = FriendStorySession(groups: groups, authorID: authorID,
-            viewedKeys: viewedKeys, resuming: isPlaceScoped ? [:] : session?.resumePageIDs ?? [:]) {
+            viewedKeys: viewedKeys, resuming: session?.resumePageIDs ?? [:]) {
             session = refreshed
         } else {
             session?.selectAuthor(id: authorID, viewedKeys: viewedKeys)
         }
         routes.removeAll()
-    }
-
-    /// Only the map entry uses a place-limited, latest-visit-first session.
-    /// Every surviving page keeps that initial position during refreshes.
-    @discardableResult
-    func beginPlace(groups: [FriendStoryGroup], placeID: UUID, entryPageID: String,
-                    origin: MapSnapshot) -> Bool {
-        guard let entry = groups.flatMap(\.pages).first(where: { $0.id == entryPageID }),
-              var next = FriendStorySession(groups: groups, authorID: entry.authorID,
-                                            scopedPlaceID: placeID) else { return false }
-        next.selectPage(id: entryPageID)
-        self.origin = origin
-        session = next
-        routes.removeAll()
-        lastLocationKey = nil
-        lastViewportSize = nil
-        lastFocusedAuthorID = nil
-        return true
     }
 
     /// A native swipe commits exactly one neighboring page from the render
@@ -229,7 +197,7 @@ final class FriendStoryNavigation: ObservableObject {
         guard routes.isEmpty, var session,
               session.selectedAuthorID == fromAuthorID,
               session.currentPage?.id == fromPageID else { return false }
-        if chronologicalPosts || session.scopedPlaceID != nil {
+        if chronologicalPosts {
             let pages = FriendStoryPageSelection.pagerPages(in: session,
                 chronologicalPosts: chronologicalPosts)
             guard let sourceIndex = pages.firstIndex(where: { $0.id == fromPageID }),
@@ -337,7 +305,7 @@ struct FriendStoryFlow: View {
     let onClose: () -> Void
     var allowsPlayback = true
     var feedPresentation: MapTalkFeedPresentation = .personStory
-    var showsPlaceAuthors = false
+    var readDwellMilliseconds: Int = 400
     var cumulativeVisitDayCount: (UUID, UUID) -> Int? = { _, _ in nil }
     var showsBubbleProgress = false
     var hasMorePosts = false
@@ -404,12 +372,12 @@ struct FriendStoryFlow: View {
                     userProvider: userProvider,
                     placeProvider: placeProvider,
                     feedPresentation: feedPresentation,
+                    readDwellMilliseconds: readDwellMilliseconds,
                     showsVisitExpression: feedPresentation == .personStory,
                     showsPersonalVisitCount: feedPresentation == .personStory,
                     personalVisitCountLabel: cumulativeVisitLabel(for: page),
                     allowsLoadedVisitCountFallback: false,
                     showsHeaderTimestamp: feedPresentation != .personStory,
-                    placeAuthors: currentPlaceAuthors,
                     allowsPOIMediaLightbox: feedPresentation != .personStory
                 )
                 .environment(\.experiencePOIHistoryVisible, feedPresentation != .personStory)
@@ -421,11 +389,10 @@ struct FriendStoryFlow: View {
                 .environment(\.experiencePOIPlaceHeader, instantPlaceHeader(for: page))
                 .environment(\.experiencePOIPlaybackActions, instantPlaybackFooter(for: page))
                 .task(id: "\(page.id):\(visitCountRevision)") {
-                    guard feedPresentation == .personStory, allowsPlayback,
+                    guard feedPresentation == .personStory, page.kind != .roadVideo, allowsPlayback,
                           case let .poi(place, _, _) = page.content,
                           let store = environment.backend else { return }
-                    let authors = navigation.isPlaceScoped ? session.groups.map(\.authorID) : [page.authorID]
-                    await store.ensurePOIVisitDayCounts(placeID: place.id, ownerIDs: authors)
+                    await store.ensurePOIVisitDayCounts(placeID: place.id, ownerIDs: [page.authorID])
                 }
                 .opacity(navigation.routes.isEmpty ? 1 : 0)
                 .allowsHitTesting(navigation.routes.isEmpty)
@@ -476,16 +443,13 @@ struct FriendStoryFlow: View {
     }
 
     private func movePage(_ offset: Int) {
-        if feedPresentation == .posts || navigation.isPlaceScoped {
+        if feedPresentation == .posts {
             guard let session = navigation.session, let page = session.currentPage else { return }
             let pages = FriendStoryPageSelection.pagerPages(in: session,
                 chronologicalPosts: feedPresentation == .posts)
             guard let current = pages.firstIndex(where: { $0.id == page.id }) else { return }
             let (target, overflow) = current.addingReportingOverflow(offset)
-            guard !overflow, pages.indices.contains(target) else {
-                if navigation.isPlaceScoped, offset > 0 { onClose() }
-                return
-            }
+            guard !overflow, pages.indices.contains(target) else { return }
             selectPagerPage(pages[target].id, fromAuthorID: page.authorID, fromPageID: page.id)
             return
         }
@@ -535,7 +499,8 @@ struct FriendStoryFlow: View {
     }
 
     private func cumulativeVisitLabel(for page: FriendStoryPage) -> String? {
-        guard feedPresentation == .personStory, case let .poi(place, _, _) = page.content else { return nil }
+        guard feedPresentation == .personStory, page.kind != .roadVideo,
+              case let .poi(place, _, _) = page.content else { return nil }
         let count: Int?
         if environment.backend != nil {
             count = authoritativeVisitCounts[.init(placeId: place.id, ownerId: page.authorID)]
@@ -548,28 +513,22 @@ struct FriendStoryFlow: View {
         return count == 1 ? "1 visit" : "\(count) visits"
     }
 
-    /// The avatar stack describes this place; it does not own the pager.
-    private var currentPlaceAuthors: [User] {
-        guard showsPlaceAuthors, feedPresentation == .personStory, let session = navigation.session,
-              let current = session.currentPage,
-              case let .poi(currentPlace, _, _) = current.content else { return [] }
-        var seen = Set<UUID>()
-        return session.pagesInStoryOrder.compactMap { page in
-            guard case let .poi(place, _, _) = page.content, place.id == currentPlace.id,
-                  seen.insert(page.authorID).inserted else { return nil }
-            return userProvider(page.authorID) ?? session.groups.first { $0.authorID == page.authorID }?.user
-        }
-    }
-
     private func instantPlaceHeader(for page: FriendStoryPage) -> ((UUID) -> AnyView?)? {
         guard feedPresentation == .personStory, case .poi = page.content else { return nil }
         let pages = navigation.session?.pagesInStoryOrder ?? []
         return { id in
-            let place = placeProvider(id) ?? pages.compactMap { candidate -> RatedPOI? in
-                guard case let .poi(place, _, _) = candidate.content, place.id == id else { return nil }
-                return place
-            }.first
-            guard let place else { return nil }
+            // The pager mounts neighbors too: configure the requested heading,
+            // not the currently selected page's chrome.
+            func matchesPlace(_ candidate: FriendStoryPage) -> Bool {
+                if case let .poi(place, _, _) = candidate.content { return place.id == id }
+                return false
+            }
+            let candidate = matchesPlace(page) ? page : pages.first(where: matchesPlace)
+            if let candidate, candidate.kind == .roadVideo, case let .poi(road, _, _) = candidate.content {
+                return AnyView(POIStoryPlaceHeading(place: road, isRecordedRoad: true))
+            }
+            let fallback: RatedPOI? = if let candidate, case let .poi(place, _, _) = candidate.content { place } else { nil }
+            guard let place = placeProvider(id) ?? fallback else { return nil }
             // Instant browsing stays in its own queue. Historical visitor
             // avatars keep their separate viewer; this heading is display-only.
             return AnyView(POIStoryPlaceHeading(place: place,
@@ -579,12 +538,18 @@ struct FriendStoryFlow: View {
 
     private func instantPlaybackFooter(for page: FriendStoryPage) -> AnyView? {
         guard feedPresentation == .personStory, case let .poi(place, visit, _) = page.content else { return nil }
+        if page.kind == .roadVideo, environment.recordedRoads.road(id: page.memoryID) == nil { return nil }
+        // A local or private road can be replayed by its owner without ever
+        // issuing a social request for an unpublished attachment.
+        let ownerPreview = page.kind == .roadVideo && visit.userId == environment.currentUser.id && visit.ownerOnly == true
         return AnyView(POIStoryPlaybackFooter(place: place, publishedAt: page.publishedAt,
-            trailingActions: AnyView(POIStoryMediaActions(visit: visit, mediaID: page.mediaID).id(page.id))))
+            showsPrivateLock: ownerPreview,
+            showsDirections: page.kind != .roadVideo,
+            trailingActions: ownerPreview ? nil : AnyView(POIStoryMediaActions(visit: visit, mediaID: page.mediaID).id(page.id))))
     }
 
     private func openPlace(_ id: UUID, from sourcePage: FriendStoryPage) {
-        guard navigation.routes.isEmpty, allowsPlayback,
+        guard navigation.routes.isEmpty, allowsPlayback, sourcePage.kind != .roadVideo,
               navigation.session?.currentPage?.id == sourcePage.id,
               case let .poi(sourcePlace, _, _) = sourcePage.content,
               sourcePlace.id == id else { return }
@@ -706,7 +671,6 @@ struct FriendStoryFlow: View {
                     userProvider: userProvider
                 )
             case let .bubble(scope):
-                if showsBubbleProgress {
                     HomeBubbleContentView(
                         scope: scope,
                         selection: Binding(
@@ -730,31 +694,8 @@ struct FriendStoryFlow: View {
                         journeyProvider: journeyProvider,
                         userProvider: userProvider,
                         onRead: onRead,
-                        viewedKeys: viewedKeys
+                        viewedKeys: viewedKeys, showsNavigationHeader: showsBubbleProgress
                     )
-                } else if let selectedID = route.selectedID {
-                    MapExperienceCapsule(
-                        pager: .init(items: scope.sequenceItems),
-                        selection: Binding(
-                            get: { navigation.routes.first(where: { $0.id == route.id })?.selectedID ?? selectedID },
-                            set: { id in
-                                guard let index = navigation.routes.firstIndex(where: { $0.id == route.id }) else { return }
-                                navigation.routes[index].selectedID = id
-                                if let item = scope.sequenceItems.first(where: { $0.id == id }) { focusContent(item.mode) }
-                            }
-                        ),
-                        isExpanded: isExpanded,
-                        onCollapsedTap: { detent = .large },
-                        journeyProvider: journeyProvider,
-                        userProvider: userProvider,
-                        onJourneyAvatarStackTap: { openBubble($0) },
-                        onPOIContributorViewed: { $0.forEach(onRead) },
-                        isPOIContributorUnseen: { keys in keys.contains { !viewedKeys.contains($0) } }
-                    )
-                    .environment(\.experienceLiveMediaHydrationEnabled, false)
-                } else {
-                    MapJourneyEmptyCapsule()
-                }
             }
         }
         .environment(\.colorScheme, routeColorScheme(route))
@@ -829,7 +770,7 @@ struct FriendStoryFlow: View {
                 placeHistoryStatus[route.id] = .unavailable
             }
         }
-        .onReceive(environment.backend?.publicContentChanges.eraseToAnyPublisher()
+        .onReceive(environment.backend?.placeHistoryChanges.eraseToAnyPublisher()
             ?? Empty<Set<UUID>, Never>().eraseToAnyPublisher()) { _ in
             guard case .place = route.content else { return }
             // Every accumulated page belongs to one access revision. Never

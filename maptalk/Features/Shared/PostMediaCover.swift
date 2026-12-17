@@ -7,11 +7,11 @@ struct PostMediaCover: View {
     let side: CGFloat
     private let gap: CGFloat = 1
 
-    init(attachments: [RealPost.Attachment], side: CGFloat) {
+    init(attachments: [RealPost.Attachment], side: CGFloat, firstOnly: Bool = false) {
         self.attachments = Array(attachments.lazy.filter {
             if case .emoji = $0.kind { return false }
             return true
-        }.prefix(9))
+        }.prefix(firstOnly ? 1 : 9))
         self.side = side
     }
 

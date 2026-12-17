@@ -1,5 +1,11 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    /// Only an owner's notebook can supply a visibility control. Normal feed
+    /// cards and friend views keep their existing header geometry.
+    @Entry var postOwnerMenuGutter: CGFloat = 0
+}
+
 typealias MediaDisplayItem = ExperienceDetailView.MediaDisplayItem
 typealias FriendEngagement = ExperienceDetailView.FriendEngagement
 
@@ -46,11 +52,37 @@ struct CompactRealCard: View {
     @Environment(\.friendStoryChildPresentationChanged) private var childPresentationChanged
     @Environment(\.postMediaLayoutReference) private var postMediaLayoutReference
     @Environment(\.openPostEngagement) private var openPostEngagement
+    @Environment(\.postOwnerMenuGutter) private var ownerMenuGutter
+    @Environment(\.postAlbumBottomBleed) private var albumBottomBleed
+    @Environment(\.appEnv) private var inlineEnvironment
+    @Environment(\.ownerMapPostBubbleRead) private var ownerMapBubbleRead
+    @Environment(\.publishedPostReadGrant) private var inlineGrant
+    @Environment(\.allowsPublishedBubbleAccess) private var allowsPublishedBubbles
+    @Environment(\.snapshotPostAuthority) private var bubbleSnapshotAuthority
+    @State private var openBubble: BubbleSelection?
+    @Environment(\.mapNotebookAuthorLift) private var notebookAuthorLift
+#if DEBUG
     @Environment(\.postSheetDesign) private var postSheetDesign
+    @Environment(\.classicOwnerPostReader) private var classicOwnerPostID
+    private var usesAlbum: Bool { postSheetDesign == .album }
+    private var isRefined: Bool { postSheetDesign == .refined }
+#else
+    private var usesAlbum: Bool { true }
+    private var isRefined: Bool { false }
+#endif
     @Environment(\.postCardPalette) private var postCardPalette
     @Environment(\.postPlaceChromeIDs) private var postPlaceChromeIDs
     @ScaledMetric(relativeTo: .body) private var editorialCaptionLineHeight: CGFloat = 23
     @State private var childPresentationID = UUID()
+
+    private struct BubbleSelection: Identifiable {
+        enum Source {
+            case linked(BackendMemory, MapPostInlineBubble)
+            case frozen(JourneyPost)
+        }
+        let id = UUID()
+        let source: Source
+    }
 
     init(
         real: RealPost,
@@ -91,7 +123,11 @@ struct CompactRealCard: View {
 
     var body: some View {
         Group {
-            if usesNeutralAppearance && !isSingleVideo {
+            if usesAlbum && !suppressContent && showHeader &&
+                (usesNeutralAppearance || (isSingleVideo && singleVideoViewportHeight != nil)) {
+                publishedAlbum
+            } else if usesNeutralAppearance && !isSingleVideo {
+#if DEBUG
                 if postSheetDesign == .notebook {
                     notebookPostContent
                 } else if postSheetDesign == .editorial {
@@ -99,6 +135,9 @@ struct CompactRealCard: View {
                 } else {
                     postCardContent
                 }
+#else
+                postCardContent
+#endif
             } else if isSingleVideoDetail {
                 singleVideoRow
             } else {
@@ -106,11 +145,23 @@ struct CompactRealCard: View {
             }
         }
         .postPlaceChromeCard(postID: real.id)
-        .onChangeCompat(of: isLightboxPresented) { presented in
+        .onChangeCompat(of: hasChildPresentation) { presented in
             childPresentationChanged?(childPresentationID, presented)
         }
         .onDisappear {
-            if !isLightboxPresented { childPresentationChanged?(childPresentationID, false) }
+            if !hasChildPresentation { childPresentationChanged?(childPresentationID, false) }
+        }
+        .fullScreenCover(item: $openBubble) { selection in
+            switch selection.source {
+            case let .frozen(journey):
+                PublishedLegacyBubbleReplay(snapshot: journey, userProvider: userProvider)
+            case let .linked(parent, bubble):
+                if let backend = inlineEnvironment.backend {
+                    PublishedInlineBubbleReplay(backend: backend, parent: parent, bubble: bubble)
+                } else {
+                    PostBubbleReplayStatus(loading: false, retry: nil)
+                }
+            }
         }
         .fullScreenCover(isPresented: $isLightboxPresented) {
             if lightboxItems.isEmpty == false {
@@ -128,6 +179,7 @@ struct CompactRealCard: View {
         }
     }
 
+#if DEBUG
     private var notebookPostContent: some View {
         let reference = postMediaLayoutReference.cardSize(for: real.id, count: postAttachmentCount)
         return PostNotebookPageLayout(
@@ -290,14 +342,14 @@ struct CompactRealCard: View {
     private var editorialPostActions: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
-                if !suppressContent, let capsule = capsuleJourney { postBubble(capsule) }
+                if !suppressContent { readingCapsules }
                 Spacer(minLength: 0)
                 editorialPostEngagement
             }
             // Large accessibility text can use another row without shrinking
             // the tap areas or colliding with the existing Bubble.
             VStack(alignment: .leading, spacing: 8) {
-                if !suppressContent, let capsule = capsuleJourney { postBubble(capsule) }
+                if !suppressContent { readingCapsules }
                 editorialPostEngagement.frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
@@ -305,7 +357,7 @@ struct CompactRealCard: View {
 
     private var editorialPostEngagement: some View {
         HStack(spacing: 4) {
-            postEngagementButton(.likes, symbol: "heart", count: real.metrics.likeCount)
+            postLikes(tint: postCardPalette.primary.opacity(0.75))
             postEngagementButton(.comments, symbol: "bubble.right", count: real.metrics.commentCount)
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -347,16 +399,184 @@ struct CompactRealCard: View {
 
     // Posts have one reading column, like a Moments entry. Keep this separate
     // from the POI/video presentation, but reuse the same media and actions.
+    private var usesOwnerReadingColumn: Bool {
+        classicOwnerPostID == real.id && real.userId == inlineEnvironment.currentUser.id
+            && real.visibility != .privateOnly && isRefined && !isSingleVideo
+    }
+#else
+    private var usesOwnerReadingColumn: Bool { false }
+#endif
+
+    private var albumCover: Bool { isSinglePhoto || isSingleVideo }
+    private var albumText: String? {
+        PostCaption.visibleText(real.albumBody ?? real.message)
+    }
+    private var albumInk: Color { albumCover ? .white : postCardPalette.primary }
+
+    private var albumHeader: some View {
+        let title = PostCaption.visibleText(real.albumTitle)
+        return HStack(spacing: 9) {
+            profileButton {
+                if avatarCategory != nil { avatarView.frame(width: 38, height: 38) }
+                else { PostReadingAuthorAvatar(user: user, size: 38, displayNameOverride: displayNameOverride) }
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                if let title { Text(title).font(.title3.weight(.semibold)).lineLimit(style == .collapsed ? 1 : nil) }
+                HStack(spacing: 5) {
+                    profileButton {
+                        Text(displayNameOverride != nil || displayName.hasPrefix("@") ? displayName : "@"+displayName)
+                            .font(title == nil ? .headline : .caption).lineLimit(1)
+                            .accessibilityIdentifier("experience.real.author."+real.id.uuidString)
+                    }
+                    Text(real.cardDisplayDate.formatted(.relative(presentation: .named)))
+                        .font(.caption2).opacity(0.65).lineLimit(1).layoutPriority(-1)
+                        .accessibilityIdentifier("experience.real.timestamp."+real.id.uuidString)
+                }
+            }
+            Spacer(minLength: 0)
+        }.foregroundStyle(albumInk)
+        .padding(.trailing, max(36, ownerMenuGutter))
+        .frame(minHeight: 44)
+        .postStationaryChrome(.header, postID: real.id, isOverMedia: albumCover)
+    }
+
+    private var albumFooter: some View {
+        HStack(spacing: 4) {
+            if hasReadingCapsules {
+                readingCapsules.environment(\.postCardPalette, albumCover ? .black : postCardPalette)
+            }
+            Spacer(minLength: 4)
+            if real.visibility != .privateOnly {
+                postLikes(tint: albumInk.opacity(0.85))
+                postEngagementButton(.comments, symbol: "bubble.right", count: real.metrics.commentCount)
+            }
+        }.frame(minHeight: 44)
+        .postStationaryChrome(.footer, postID: real.id, isOverMedia: albumCover)
+    }
+
+    private var albumCaption: some View {
+        Text(albumText ?? " ").font(.body).foregroundStyle(albumInk.opacity(0.9)).lineSpacing(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityHidden(albumText == nil)
+            .accessibilityIdentifier("experience.real.caption."+real.id.uuidString)
+    }
+
+    private var publishedAlbum: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if albumCover {
+                albumCoverHeading
+                Spacer(minLength: 0)
+            } else {
+                albumPaperContent.padding(.horizontal, 16)
+                if style == .standard { Spacer(minLength: 0) }
+            }
+            // Every media count uses the same action row in normal content bounds.
+            // Only the background (and its gradient) continues below those bounds.
+            albumFooter.padding(.horizontal, 16).padding(.top, 3)
+                .padding(.bottom, albumBottomBleed)
+                .background {
+                    if albumCover {
+                        LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .top, endPoint: .bottom)
+                            .padding(.top, -17).allowsHitTesting(false)
+                    }
+                }
+        }
+        .frame(maxWidth: .infinity, minHeight: style == .standard ? singleVideoViewportHeight : nil,
+               maxHeight: style == .collapsed ? .infinity : nil, alignment: .topLeading)
+        .background { if albumCover { albumCoverMedia.clipped() } }
+    }
+
+    private var albumCoverHeading: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            albumHeader
+            if albumText != nil {
+                if style == .collapsed { albumCaption.lineLimit(2) }
+                else {
+                    ViewThatFits(in: .vertical) {
+                        albumCaption.fixedSize(horizontal: false, vertical: true)
+                        ScrollView { albumCaption }
+                    }.frame(maxHeight: singleVideoViewportHeight.map { $0 * 0.5 }, alignment: .top)
+                     .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }.padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 24)
+        .background(LinearGradient(colors: [.black.opacity(0.7), .clear], startPoint: .top, endPoint: .bottom).allowsHitTesting(false))
+    }
+
+    @ViewBuilder private var albumPaperContent: some View {
+        albumHeader.padding(.top, 8)
+        if style == .collapsed {
+            PostAlbumCompactBody(count: postAttachmentCount, editing: false, hasBody: albumText != nil) {
+                albumCaption
+            } grid: { n, side, _ in albumSquareGrid(n, side: side) }
+              tile: { albumTile(at: $0) }
+        } else if postAttachmentCount == 0 {
+            albumCaption.frame(minHeight: max(0, (singleVideoViewportHeight ?? 220) - 100), alignment: .leading)
+        } else {
+            albumCaption.padding(.bottom, 8)
+            if postAttachmentCount == 2 || postAttachmentCount == 3 {
+                PostRefinedPhotoLayout {
+                    ForEach(0..<postAttachmentCount, id: \.self) { albumTile(at: $0) }
+                }
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3) {
+                    ForEach(0..<postAttachmentCount, id: \.self) { i in
+                        Color.clear.aspectRatio(1, contentMode: .fit).overlay { albumTile(at: i) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func albumSquareGrid(_ n: Int, side: CGFloat) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.fixed(side), spacing: 3), count: 3),
+                  alignment: .leading, spacing: 3) {
+            ForEach(0..<n, id: \.self) { i in
+                albumTile(at: i).frame(width: side, height: side)
+            }
+        }
+        .frame(width: 3*side+6, alignment: .leading)
+    }
+
+    private func albumTile(at index: Int) -> some View {
+        let sources = collageSources
+        let media = sources.indices.contains(index) ? sources[index] : nil
+        let extra = style == .collapsed && index == 5 ? max(0,postAttachmentCount-6) : 0
+        return Button {
+            handleMediaTap(for: extra > 0 ? real.attachments.dropFirst(6).first ?? media : media)
+        } label: {
+            Color(uiColor: .secondarySystemBackground).overlay { collageTile(for: media) }
+                .overlay { if extra > 0 { postPhotoOverflow(extra) } }.clipped().contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        .accessibilityLabel("View attachment \(index+1) of \(postAttachmentCount)")
+        .accessibilityIdentifier("experience.real.media."+real.id.uuidString+".\(index)")
+    }
+
+    @ViewBuilder private var albumCoverMedia: some View {
+        let item = collageSources.first ?? nil
+        Button { handleMediaTap(for: item) } label: {
+            Color.clear.overlay {
+                if isSingleVideo, hideMedia {
+                    Color.clear // The compact map sheet owns the single active player.
+                } else if let item, case let .video(url, poster) = item.kind {
+                    ExperienceDetailView.AutoPlayVideoView(url: url, poster: poster, accentColor: lightboxAccentColor,
+                        mode: .card, usesAspectFit: false, isMuted: true,
+                        isPlaybackActive: isPlaybackActive && !hasChildPresentation, singlePostID: real.id)
+                } else { collageTile(for: item) }
+            }.clipped().contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(isSingleVideo ? "Open video" : "Open photo")
+    }
+
     private var postCardContent: some View {
         let reference = postMediaLayoutReference.cardSize(for: real.id, count: postAttachmentCount)
-        let isRefined = postSheetDesign == .refined
         let isPhotoOnly = isRefined && trimmedMessage == nil && shouldShowMedia
         let columnLayout = isRefined
             ? AnyLayout(PostRefinedColumnLayout(
                 isCompact: useSplitLayout,
-                referenceHeight: reference.map { max(0, $0.height - 26) },
+                referenceHeight: reference.map { max(0, $0.height - PostReadingStyle.topInset - PostReadingStyle.bottomInset) },
                 previewCaptionHeight: editorialCaptionLineHeight * 2,
-                leadingInset: showHeader ? avatarSize + 10 : 0
+                leadingInset: showHeader && !usesOwnerReadingColumn ? avatarSize + PostReadingStyle.avatarGap : 0,
+                flowsFromTop: usesOwnerReadingColumn
             ))
             : AnyLayout(PostContentColumnLayout(
                 isCompact: useSplitLayout,
@@ -364,11 +584,29 @@ struct CompactRealCard: View {
             ))
         let readingColumn = columnLayout {
                 if showHeader {
-                    userNameRow
+                    Group {
+                        if usesOwnerReadingColumn {
+                            HStack(spacing: 8) {
+                                profileButton {
+                                    PostReadingAuthorAvatar(user: user, size: 26, displayNameOverride: displayNameOverride)
+                                        .accessibilityIdentifier("experience.real.avatar.\(real.id.uuidString)")
+                                }
+                                profileButton {
+                                    Text(displayName)
+                                        .font(.subheadline.weight(.semibold)).foregroundStyle(postCardPalette.primary)
+                                        .lineLimit(1).accessibilityIdentifier("experience.real.author.\(real.id.uuidString)")
+                                }
+                                postTimestamp.layoutPriority(-1)
+                                Spacer(minLength: 0)
+                            }
+                        } else {
+                            userNameRow
+                        }
+                    }
                         // The expanded card's overflow menu uses this same
                         // quiet corner; leave it free in both states.
-                        .padding(.trailing, 36)
-                        .frame(minHeight: isPhotoOnly ? avatarSize : nil, alignment: .top)
+                        .padding(.trailing, max(36, ownerMenuGutter))
+                        .frame(minHeight: usesOwnerReadingColumn ? 32 : (isPhotoOnly ? avatarSize : nil), alignment: .top)
                         .postStationaryChrome(.header, postID: real.id)
                         .postContentRole(.header)
                 }
@@ -387,10 +625,11 @@ struct CompactRealCard: View {
                 }
                 // An absent Bubble gives its space back to the caption. The
                 // footer remains pinned to the same bottom edge either way.
-                if !suppressContent, let capsule = capsuleJourney {
+                if !suppressContent, hasReadingCapsules {
                     HStack {
-                        Spacer(minLength: 0)
-                        postBubble(capsule)
+                        if !usesOwnerReadingColumn { Spacer(minLength: 0) }
+                        readingCapsules
+                        if usesOwnerReadingColumn { Spacer(minLength: 0) }
                     }
                     .frame(height: 44)
                     .postStationaryChrome(.capsule, postID: real.id)
@@ -404,7 +643,7 @@ struct CompactRealCard: View {
         return Group {
             if isRefined {
                 readingColumn.overlay(alignment: .topLeading) {
-                    if showHeader {
+                    if showHeader && !usesOwnerReadingColumn {
                         profileButton { avatarView }
                             .postStationaryChrome(.avatar, postID: real.id)
                     }
@@ -419,9 +658,9 @@ struct CompactRealCard: View {
                 }
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 16)
-        .padding(.bottom, 10)
+        .padding(.horizontal, PostReadingStyle.sideInset)
+        .padding(.top, PostReadingStyle.topInset)
+        .padding(.bottom, PostReadingStyle.bottomInset)
         .frame(width: reference?.width, alignment: .topLeading)
         .frame(maxWidth: .infinity, maxHeight: useSplitLayout ? .infinity : nil, alignment: .top)
         .contentShape(Rectangle())
@@ -443,7 +682,7 @@ struct CompactRealCard: View {
             // imposing another arbitrary line cap. Expanded text is unbounded.
             .lineLimit(nil)
             .truncationMode(.tail)
-            .fixedSize(horizontal: false, vertical: style == .standard && postSheetDesign != .refined)
+            .fixedSize(horizontal: false, vertical: style == .standard && !isRefined)
             .accessibilityIdentifier("experience.real.caption.\(real.id.uuidString)")
     }
 
@@ -457,13 +696,20 @@ struct CompactRealCard: View {
 
     private var postFooterRow: some View {
         HStack(spacing: 12) {
-            postTimestamp
+            if !usesOwnerReadingColumn || !showHeader { postTimestamp }
             Spacer(minLength: 8)
             HStack(spacing: 8) {
-                postEngagementButton(.likes, symbol: "heart", count: real.metrics.likeCount)
+                postLikes(tint: (usesFixedVideoPostChrome ? Color.white : postCardPalette.primary).opacity(0.85))
                 postEngagementButton(.comments, symbol: "bubble.right", count: real.metrics.commentCount)
             }
             .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    @ViewBuilder
+    private func postLikes(tint: Color) -> some View {
+        if real.visibility != .privateOnly {
+            PostLikeControls(postID: real.id, seed: real.postLike, demoIDs: real.likes, tint: tint)
         }
     }
 
@@ -479,7 +725,7 @@ struct CompactRealCard: View {
                 .font(.system(size: 13, weight: .medium))
                 .monospacedDigit()
             }
-            .foregroundStyle((usesFixedVideoPostChrome ? Color.white : postCardPalette.primary).opacity(0.75))
+            .foregroundStyle((usesFixedVideoPostChrome || usesAlbum && albumCover ? Color.white : postCardPalette.primary).opacity(0.75))
             .padding(.horizontal, 10)
             .frame(minWidth: 60, minHeight: 44)
             .contentShape(Rectangle())
@@ -497,7 +743,7 @@ struct CompactRealCard: View {
             usesNeutralAppearance: true,
             isCompact: true,
             maxVisibleCount: 2,
-            onTap: onCapsuleTap
+            onTap: capsuleAction(for: capsule)
         )
         // Include the shared capsule's leading bleed in collision measurement.
         .padding(.leading, 8)
@@ -507,9 +753,16 @@ struct CompactRealCard: View {
 
     @ViewBuilder
     private var postMedia: some View {
-        if postSheetDesign == .refined {
-            refinedPostMedia
-        } else if isSinglePhoto {
+#if DEBUG
+        if isRefined { refinedPostMedia } else { standardPostMedia }
+#else
+        standardPostMedia
+#endif
+    }
+
+    @ViewBuilder
+    private var standardPostMedia: some View {
+        if isSinglePhoto {
             postSinglePhoto
         } else {
             PostPhotoGridLayout {
@@ -549,12 +802,14 @@ struct CompactRealCard: View {
         }
     }
 
+#if DEBUG
     @ViewBuilder
     private var refinedPostMedia: some View {
         if isSinglePhoto {
             PostRefinedSinglePhotoLayout(
-                centersPhoto: trimmedMessage == nil,
-                naturalWidthInset: trimmedMessage == nil && showHeader ? (avatarSize + 10) * 2 : 0
+                centersPhoto: !usesOwnerReadingColumn && trimmedMessage == nil,
+                naturalWidthInset: !usesOwnerReadingColumn && trimmedMessage == nil && showHeader
+                    ? (avatarSize + PostReadingStyle.avatarGap) * 2 : 0
             ) {
                 // A single picture is not a collage tile: retain the original
                 // reading-column size. Only extreme ratios use a bounded
@@ -571,10 +826,10 @@ struct CompactRealCard: View {
         // holds every attachment, including those behind the +N tile.
         let sources = Array(collageSources.prefix(6))
         let extraCount = max(0, postAttachmentCount - sources.count)
-        return PostRefinedPhotoLayout(
-            centersGroup: trimmedMessage == nil,
-            naturalWidthInset: trimmedMessage == nil && showHeader ? (avatarSize + 10) * 2 : 0
-        ) {
+        // With no caption the column offers the full card. Use the same gutters
+        // as the captioned column so only the alignment changes, not tile size.
+        let gutter = !usesOwnerReadingColumn && trimmedMessage == nil && showHeader ? avatarSize + PostReadingStyle.avatarGap : 0
+        return PostRefinedPhotoLayout {
             ForEach(Array(sources.enumerated()), id: \.offset) { element in
                 Color(uiColor: .secondarySystemBackground)
                     .overlay { collageTile(for: element.element) }
@@ -599,7 +854,10 @@ struct CompactRealCard: View {
                     .accessibilityIdentifier("experience.real.media.\(real.id.uuidString).\(element.offset)")
             }
         }
+        .padding(.horizontal, gutter)
     }
+
+#endif
 
     private func postPhotoOverflow(_ count: Int) -> some View {
         ZStack {
@@ -622,7 +880,7 @@ struct CompactRealCard: View {
                 MapImage(url: url) { phase in
                     switch phase {
                     case let .success(image):
-                        if postSheetDesign == .refined {
+                        if isRefined {
                             PostSinglePhotoViewportLayout {
                                 image.resizable().scaledToFit()
                             }
@@ -678,6 +936,7 @@ struct CompactRealCard: View {
             VStack(alignment: .leading, spacing: style == .collapsed ? (usesNeutralAppearance ? 8 : 6) : 12) {
                 if showHeader && isSingleVideoDetail == false {
                     userNameRow
+                        .padding(.trailing, ownerMenuGutter)
                         .postStationaryChrome(.header, postID: real.id)
                 }
 
@@ -690,7 +949,9 @@ struct CompactRealCard: View {
                         mediaRow
                     }
 
-                    if let capsule = capsuleJourney, usesCompactCapsule == false {
+                    if hasInlineReadingCapsules && !usesCompactCapsule {
+                        readingCapsules.postStationaryChrome(.capsule, postID: real.id)
+                    } else if let capsule = capsuleJourney, usesCompactCapsule == false {
                         CapsuleAttachmentCard(
                             journey: capsule,
                             userProvider: userProvider,
@@ -698,7 +959,7 @@ struct CompactRealCard: View {
                             usesNeutralAppearance: usesNeutralAppearance,
                             isCompact: usesInlineNeutralCapsule,
                             maxVisibleCount: usesInlineNeutralCapsule ? 3 : nil,
-                            onTap: onCapsuleTap
+                            onTap: capsuleAction(for: capsule)
                         )
                         // Compact capsules bleed 8pt left; compensate so the
                         // attachment surface aligns with the photo, not the footer.
@@ -712,7 +973,9 @@ struct CompactRealCard: View {
                     Spacer(minLength: 0)
                 }
 
-                if isSingleVideoCollapsed, let capsule = capsuleJourney {
+                if isSingleVideoCollapsed, hasInlineReadingCapsules {
+                    readingCapsules.postStationaryChrome(.capsule, postID: real.id)
+                } else if isSingleVideoCollapsed, let capsule = capsuleJourney {
                     CapsuleAttachmentCard(
                         journey: capsule,
                         userProvider: userProvider,
@@ -720,7 +983,7 @@ struct CompactRealCard: View {
                         usesNeutralAppearance: usesNeutralAppearance,
                         isCompact: true,
                         maxVisibleCount: 3,
-                        onTap: onCapsuleTap
+                        onTap: capsuleAction(for: capsule)
                     )
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 6)
@@ -780,8 +1043,8 @@ struct CompactRealCard: View {
     }
 
     private var avatarSize: CGFloat {
-        if postPlaceChromeIDs.contains(real.id) { return 36 }
-        return usesNeutralAppearance ? 36 : (style == .collapsed ? 34 : 40)
+        if postPlaceChromeIDs.contains(real.id) { return PostReadingStyle.avatarSize }
+        return usesNeutralAppearance ? PostReadingStyle.avatarSize : (style == .collapsed ? 34 : 40)
     }
 
     private var mediaHeight: CGFloat {
@@ -875,7 +1138,7 @@ struct CompactRealCard: View {
     }
 
     private var shouldOverlayCapsuleOnSinglePhoto: Bool {
-        !usesNeutralAppearance && isSinglePhoto && capsuleJourney != nil && style == .collapsed
+        !usesNeutralAppearance && isSinglePhoto && hasReadingCapsules && style == .collapsed
     }
 
     private var usesInlineNeutralCapsule: Bool {
@@ -885,7 +1148,7 @@ struct CompactRealCard: View {
     private var minimumSinglePhotoHeight: CGFloat {
         // Make room for the attachment row without enlarging the map sheet or
         // pushing engagement controls offscreen. Plain photo posts stay large.
-        usesInlineNeutralCapsule && capsuleJourney != nil ? 160 : singlePhotoHeight
+        usesInlineNeutralCapsule && hasReadingCapsules ? 160 : singlePhotoHeight
     }
 
     // Give the neutral Post's photo more of the existing card, rather than
@@ -931,28 +1194,12 @@ struct CompactRealCard: View {
         Group {
             if let category = avatarCategory {
                 POICategoryAvatar(category: category, size: avatarSize)
-            } else if let url = user?.avatarURL {
-                MapImage(url: url) { phase in
-                    switch phase {
-                    case let .success(image):
-                        image.resizable().scaledToFill()
-                    case .failure:
-                        Color.gray
-                    default:
-                        ProgressView()
-                    }
-                }
+                    .frame(width: avatarSize, height: avatarSize)
+                    .clipShape(Circle())
             } else {
-                Color.gray.opacity(0.4)
-                    .overlay {
-                        Text(displayInitials)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                    }
+                PostReadingAuthorAvatar(user: user, size: avatarSize, displayNameOverride: displayNameOverride)
             }
         }
-        .frame(width: avatarSize, height: avatarSize)
-        .clipShape(Circle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(displayName) avatar")
         .accessibilityIdentifier("experience.real.avatar.\(real.id.uuidString)")
@@ -960,12 +1207,6 @@ struct CompactRealCard: View {
 
     private var displayName: String {
         displayNameOverride ?? user?.handle ?? "Unknown user"
-    }
-
-    private var displayInitials: String {
-        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.isEmpty == false else { return "??" }
-        return String(trimmed.prefix(2)).uppercased()
     }
 
     @ViewBuilder
@@ -984,7 +1225,7 @@ struct CompactRealCard: View {
 
     @ViewBuilder
     private var contentText: some View {
-        if let caption = PostCaption.visibleText(real.message) {
+        if let caption = trimmedMessage {
             Text(caption)
                 .font(.subheadline.weight(usesNeutralAppearance ? .regular : .semibold))
                 .foregroundStyle(usesNeutralAppearance ? Color.primary : .white)
@@ -993,15 +1234,102 @@ struct CompactRealCard: View {
         }
     }
 
-    private var trimmedMessage: String? { PostCaption.visibleText(real.message) }
+    private var trimmedMessage: String? {
+        if let body = PostCaption.visibleText(real.message) { return body }
+        // A title-only notebook entry is valid. Present its existing title on
+        // the reader without writing it into the caption when it's withdrawn.
+        guard !hasMedia, !hasReadingCapsules else { return nil }
+        return PostCaption.visibleText(real.locationName)
+    }
+
+    // A reader's entry belongs in the capsule row, outside the caption's height
+    // budget. Editing still preserves the original position of each text anchor.
+    private var inlineParent: BackendMemory? {
+        guard allowsPublishedBubbles, !suppressContent, real.capsuleId == nil,
+              let parent = PublishedPostBubbleAccess.parent(for: real, backend: inlineEnvironment.backend,
+                  grant: inlineGrant, snapshot: bubbleSnapshotAuthority),
+              parent.inlineBubbles?.isEmpty == false else { return nil }
+        return parent
+    }
+
+    private var privateMapDocument: MapInlineMemoryDocument? {
+        guard !suppressContent, allowsPublishedBubbles, bubbleSnapshotAuthority == nil else { return nil }
+        return ownerMapBubbleRead?.document(for: real, in: inlineEnvironment)
+    }
+
+    private var privateMapOriginal: (backend: BackendStore, cluster: BackendCluster, ids: [UUID])? {
+        guard !suppressContent, allowsPublishedBubbles, bubbleSnapshotAuthority == nil else { return nil }
+        return ownerMapBubbleRead?.original(for: real, in: inlineEnvironment)
+    }
+
+    private var hasInlineReadingCapsules: Bool { inlineParent != nil || privateMapDocument != nil || privateMapOriginal != nil }
+    private var hasReadingCapsules: Bool { capsuleJourney != nil || hasInlineReadingCapsules }
+
+    @ViewBuilder private var readingCapsules: some View {
+        if let capsule = capsuleJourney { postBubble(capsule) }
+        else if let parent = inlineParent, let bubbles = parent.inlineBubbles {
+            PublishedMapBubbleRow(parent: parent, bubbles: bubbles,
+                dark: isSingleVideo || !usesNeutralAppearance || postCardPalette == .black) { bubble in
+                openBubble = .init(source: .linked(parent, bubble))
+            }
+            .onAppear { if !hasMedia { onMediaReady?() } }
+        } else if let original = privateMapOriginal {
+            MapOriginalBubbleControl(parentID: real.id, parentTitle: PostCaption.displayTitle(real.albumTitle, createdAt: real.createdAt), cluster: original.cluster, ids: original.ids,
+                editing: false, enabled: false, backend: original.backend, save: { _ in })
+                .onAppear { if !hasMedia { onMediaReady?() } }
+        } else if let document = privateMapDocument {
+            MapPostAuthorBubbleControl(parentID: real.id, parentTitle: PostCaption.displayTitle(real.albumTitle, createdAt: real.createdAt), document: .constant(document), editing: false,
+                canChange: false, dark: isSingleVideo || !usesNeutralAppearance || postCardPalette == .black)
+                .onAppear { if !hasMedia { onMediaReady?() } }
+        }
+    }
 
     private var hasMedia: Bool {
         !expectedMedia.isEmpty || !real.attachments.isEmpty
     }
 
     private var capsuleJourney: JourneyPost? {
-        guard let capsuleId = real.capsuleId else { return nil }
+        guard ownerMapBubbleRead?.handlesOriginal(real) != true,
+              let capsuleId = real.capsuleId ?? authorizedFrozenID else { return nil }
+        if capsuleId == real.id, real.visibility != .privateOnly {
+            guard allowsPublishedBubbles, bubbleSnapshotAuthority == nil else { return nil }
+            if let backend = inlineEnvironment.backend {
+                // Some card hosts only know about folders, others only the public feed.
+                // For a published snapshot the parent, not the host, is authoritative.
+                return backend.journey(for: capsuleId, publicOnly: true)
+                    .flatMap { $0.userId == real.userId ? $0 : nil }
+            }
+        }
         return journeyProvider(capsuleId)
+    }
+
+    // A feed or profile summary can omit the cluster. Prefer the full row
+    // already authorized for this opening; never infer a stranger's cluster
+    // by looking through the current user's private folder catalog.
+    private var authorizedFrozenID: UUID? {
+        guard allowsPublishedBubbles, bubbleSnapshotAuthority == nil, real.visibility != .privateOnly,
+              let backend = inlineEnvironment.backend, backend.isActive else { return nil }
+        let row: BackendMemory?
+        if real.userId == backend.user.id { row = backend.ownedMemories[real.id] }
+        else if let grant = inlineGrant, grant.session == ObjectIdentifier(backend),
+                grant.viewer == backend.user.id { row = grant.row }
+        else { return nil }
+        guard let row, row.id == real.id, row.ownerId == real.userId,
+              row.owner.id == real.userId, row.cluster?.id == real.id else { return nil }
+        return row.id
+    }
+
+    private var hasChildPresentation: Bool {
+        isLightboxPresented || openBubble != nil
+    }
+
+    private func capsuleAction(for journey: JourneyPost) -> ((JourneyPost) -> Void)? {
+        if journey.isPublishedSnapshot, real.visibility != .privateOnly {
+            guard allowsPublishedBubbles, bubbleSnapshotAuthority == nil,
+                  journey.id == real.id, journey.userId == real.userId else { return nil }
+            return { openBubble = .init(source: .frozen($0)) }
+        }
+        return onCapsuleTap
     }
 
     private var shouldShowMedia: Bool {
@@ -1097,7 +1425,8 @@ struct CompactRealCard: View {
                     mode: ExperienceDetailView.MediaCardView.Mode.card,
                     usesAspectFit: false,
                     isMuted: false,
-                    isPlaybackActive: isPlaybackActive && !isLightboxPresented
+                    isPlaybackActive: isPlaybackActive && !hasChildPresentation,
+                    singlePostID: real.id
                 )
                 .modifier(SingleVideoViewport(height: singleVideoViewportHeight))
                 .background(Color.black)
@@ -1110,8 +1439,8 @@ struct CompactRealCard: View {
                 .accessibilityLabel("Play video")
                 .accessibilityAddTraits(.isButton)
                 .accessibilityIdentifier("experience.real.video.\(real.id.uuidString)")
-                // The text/footer are visual-only. Leaving their full-size
-                // overlay hit-testable blocks the pager's horizontal drag.
+                // Only the social controls accept touches. The header and
+                // empty space still pass playback taps/drags to the video.
                 .overlay(singleVideoOverlay)
                 // Only the compact Journey capsule itself is interactive; it
                 // stays above the video's tap target without swallowing swipes.
@@ -1120,6 +1449,7 @@ struct CompactRealCard: View {
                 }
             } else if !expectedMedia.isEmpty {
                 loadingMediaTile.modifier(SingleVideoViewport(height: singleVideoViewportHeight))
+                    .overlay(alignment: .bottomLeading) { singleVideoJourneyCapsuleOverlay }
             }
         }
     }
@@ -1136,15 +1466,17 @@ struct CompactRealCard: View {
                     Text(displayName)
                         .font(.headline.weight(.semibold))
                         .foregroundStyle(.white)
+                        .padding(.trailing, ownerMenuGutter)
                         .accessibilityIdentifier("experience.real.author.\(real.id.uuidString)")
                         .postStationaryChrome(.header, postID: real.id, isOverMedia: true)
                     if suppressContent == false {
-                        contentText
+                        contentText.allowsHitTesting(false)
                     }
                 }
             }
 
-            Spacer(minLength: 0)
+            .allowsHitTesting(notebookAuthorLift?.isEnabled == true)
+            Spacer(minLength: 0).allowsHitTesting(false)
             if usesFixedVideoPostChrome {
                 // Grouped videos share the Post action positions and retain
                 // real per-Post engagement actions, rather than a second set
@@ -1161,12 +1493,17 @@ struct CompactRealCard: View {
         .padding(.leading, usesFixedVideoPostChrome ? 18 : singleVideoLeadingInset)
         .padding(.trailing, usesFixedVideoPostChrome ? 18 : singleVideoTrailingInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .allowsHitTesting(false)
     }
 
     @ViewBuilder
     private var singleVideoJourneyCapsuleOverlay: some View {
-        if let capsule = capsuleJourney {
+        if hasInlineReadingCapsules {
+            readingCapsules
+                .postStationaryChrome(.capsule, postID: real.id, isOverMedia: true)
+                .padding(.leading, singleVideoLeadingInset)
+                .padding(.trailing, singleVideoTrailingInset)
+                .padding(.bottom, 42 + fullBleedVideoBottomPadding)
+        } else if let capsule = capsuleJourney {
             CapsuleAttachmentCard(
                 journey: capsule,
                 userProvider: userProvider,
@@ -1175,13 +1512,13 @@ struct CompactRealCard: View {
                 isOverMedia: true,
                 isCompact: true,
                 maxVisibleCount: 3,
-                onTap: onCapsuleTap
+                onTap: capsuleAction(for: capsule)
             )
             .postStationaryChrome(.capsule, postID: real.id, isOverMedia: true)
             .padding(.leading, singleVideoLeadingInset)
             .padding(.trailing, singleVideoTrailingInset)
             .padding(.bottom, 42 + fullBleedVideoBottomPadding)
-            .allowsHitTesting(onCapsuleTap != nil)
+            .allowsHitTesting(capsuleAction(for: capsule) != nil)
         }
     }
 
@@ -1246,14 +1583,8 @@ struct CompactRealCard: View {
     }
 
     private var engagementMetrics: some View {
-        HStack(spacing: 10) {
-            metricsPill(
-                symbol: "heart.fill",
-                text: ExperienceDetailView.formatCount(real.metrics.likeCount)
-            )
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(real.metrics.likeCount) likes")
-            .accessibilityIdentifier("experience.real.likes.\(real.id.uuidString)")
+        HStack(spacing: 0) {
+            postLikes(tint: isSingleVideo || !usesNeutralAppearance ? .white.opacity(0.9) : .secondary)
             metricsPill(
                 symbol: "bubble.right.fill",
                 text: ExperienceDetailView.formatCount(real.metrics.commentCount),
@@ -1266,7 +1597,11 @@ struct CompactRealCard: View {
     private var footerRowWithCapsuleOverlay: some View {
         footerRow
             .overlay(alignment: .topTrailing) {
-            if let capsule = capsuleJourney {
+            if hasInlineReadingCapsules {
+                readingCapsules
+                    .background(CapsuleOverlayHeightReader())
+                    .offset(y: -(max(capsuleOverlayHeight, 0) + 4))
+            } else if let capsule = capsuleJourney {
                 CapsuleAttachmentCard(
                     journey: capsule,
                     userProvider: userProvider,
@@ -1275,7 +1610,7 @@ struct CompactRealCard: View {
                     isOverMedia: true,
                     isCompact: true,
                     maxVisibleCount: 3,
-                    onTap: onCapsuleTap
+                    onTap: capsuleAction(for: capsule)
                 )
                 .background(CapsuleOverlayHeightReader())
                 .offset(y: -(max(capsuleOverlayHeight, 0) + 4))
@@ -1402,27 +1737,24 @@ struct CompactRealCard: View {
     }
 
 
+    private func albumImage(_ url: URL, fallback: String) -> some View {
+        MapImage(url: url) { phase in
+            switch phase {
+            case let .success(image):
+                image.resizable().scaledToFill().onAppear { onMediaReady?() }
+            case .empty: ProgressView()
+            default: previewFallback(symbol: fallback)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+    }
+
     @ViewBuilder
     private func attachmentThumbnail(for attachment: RealPost.Attachment) -> some View {
         switch attachment.kind {
         case let .photo(url):
-            MapImage(url: url) { phase in
-                switch phase {
-                case let .success(image):
-                    image
-                        .resizable()
-                        .scaledToFill()
-                        .onAppear { onMediaReady?() }
-                case .empty:
-                    ProgressView()
-                case .failure:
-                    previewFallback(symbol: "photo")
-                @unknown default:
-                    previewFallback(symbol: "photo")
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
+            albumImage(url, fallback: "photo")
             .overlay {
                 if !usesNeutralAppearance {
                     LinearGradient(
@@ -1435,24 +1767,8 @@ struct CompactRealCard: View {
         case let .video(_, poster):
             ZStack {
                 if let poster {
-                    MapImage(url: poster) { phase in
-                        switch phase {
-                        case let .success(image):
-                            image
-                                .resizable()
-                                .scaledToFill()
-                                .onAppear { onMediaReady?() }
-                        case .empty:
-                            ProgressView()
-                        case .failure:
-                            previewFallback(symbol: "play.rectangle.fill")
-                        @unknown default:
-                            previewFallback(symbol: "play.rectangle.fill")
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    .overlay { Color.black.opacity(usesNeutralAppearance ? 0 : 0.25) }
+                    albumImage(poster, fallback: "play.rectangle.fill")
+                        .overlay { Color.black.opacity(usesNeutralAppearance ? 0 : 0.25) }
                 } else {
                     previewFallback(symbol: "play.rectangle.fill")
                 }
@@ -1571,7 +1887,11 @@ struct CompactRealCard: View {
         }
 
         var body: some View {
-            label
+            if journey.isPublishedSnapshot {
+                label.accessibilityIdentifier("post.bubble.legacy." + journey.id.uuidString)
+            } else {
+                label
+            }
         }
 
         private var label: some View {
@@ -1586,39 +1906,6 @@ struct CompactRealCard: View {
                 onTap: onTap.map { handler in { handler(journey) } }
             )
         }
-    }
-
-    private var avatarBadge: some View {
-        Group {
-            if let url = user?.avatarURL {
-                MapImage(url: url) { phase in
-                    switch phase {
-                    case let .success(image):
-                        image.resizable().scaledToFill()
-                    case .failure:
-                        Color.gray
-                    default:
-                        ProgressView()
-                    }
-                }
-            } else {
-                Text(user?.handle.prefix(2).uppercased() ?? "??")
-                    .font(.caption.bold())
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.gray)
-            }
-        }
-        .frame(width: 36, height: 36)
-        .clipShape(Circle())
-        .overlay {
-            Circle().stroke(Color.white.opacity(0.65), lineWidth: 1)
-        }
-        .background(
-            Circle()
-                .fill(Color.black.opacity(0.35))
-                .blur(radius: 0.5)
-        )
     }
 }
 

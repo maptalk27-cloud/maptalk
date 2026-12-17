@@ -20,8 +20,11 @@ struct RealStoriesRow: View {
         let ratedPOI: RatedPOI
         let sharers: [POISharer]
         let latestTimestamp: Date
+        /// Normal map rails identify a place. An authored Bubble can instead
+        /// include two distinct visits at this same place, in a chosen order.
+        var visitID: UUID? = nil
 
-        var id: UUID { ratedPOI.id }
+        var id: UUID { visitID ?? ratedPOI.id }
         var poiName: String { ratedPOI.poi.name }
         var category: POICategory { ratedPOI.poi.category }
         var primarySharers: [POISharer] { sharers }
@@ -82,6 +85,7 @@ struct RealStoriesRow: View {
     let isUnseen: (StoryItem) -> Bool
     let usesLightLabels: Bool
     let transitionNamespace: Namespace.ID?
+    var identifiesLinkedBubbleMembers = false
 
     init(
         items: [StoryItem],
@@ -95,7 +99,8 @@ struct RealStoriesRow: View {
         usesPostMediaCollage: Bool = false,
         isUnseen: @escaping (StoryItem) -> Bool = { _ in false },
         usesLightLabels: Bool = false,
-        transitionNamespace: Namespace.ID? = nil
+        transitionNamespace: Namespace.ID? = nil,
+        identifiesLinkedBubbleMembers: Bool = false
     ) {
         self.items = items
         self.selectedId = selectedId
@@ -109,6 +114,7 @@ struct RealStoriesRow: View {
         self.isUnseen = isUnseen
         self.usesLightLabels = usesLightLabels
         self.transitionNamespace = transitionNamespace
+        self.identifiesLinkedBubbleMembers = identifiesLinkedBubbleMembers
     }
 
     private let spacing: CGFloat = 16
@@ -119,6 +125,8 @@ struct RealStoriesRow: View {
                 LazyHStack(spacing: spacing) {
                     ForEach(items) { item in
                         storyButton(for: item, isSelected: selectedId == item.id)
+                            .accessibilityIdentifier("published-bubble.rail." + item.id.uuidString,
+                                                     isEnabled: identifiesLinkedBubbleMembers)
                             .id(item.id)
                     }
                 }

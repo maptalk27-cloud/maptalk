@@ -149,7 +149,7 @@ final class MapTalkViewModel: ObservableObject {
     @Published private(set) var friendStoryRecords: [BackendMemory]?
     @Published private(set) var activityPOIs: [RatedPOI] = []
     @Published private(set) var activityReels: [RealPost] = []
-    /// Historical Posts are independent of the 72-hour person/POI story rail.
+    /// Historical Posts are independent of the 24-hour person/POI story rail.
     @Published private(set) var postFeedRecords: [BackendMemory]?
     @Published private(set) var postFeedReels: [RealPost] = []
     @Published private(set) var hasMorePosts = false
@@ -244,6 +244,18 @@ final class MapTalkViewModel: ObservableObject {
         environment.backend?.publicContentChanges
             .sink { [weak self] ids in self?.withdrawPublicMemories(ids) }
             .store(in: &cancellables)
+        environment.backend?.restoredSharedPosts.sink { [weak self] ids in
+            self?.withdrawnPublicMemoryIDs.subtract(ids)
+        }.store(in: &cancellables)
+        environment.backend?.updatedPublicCheckIns
+            .sink { [weak self] ids in self?.withdrawPublicMemories(ids, replacingPublicCheckIns: true) }
+            .store(in: &cancellables)
+        if environment.backend == nil {
+            environment.myMapArchive.demoRemovedVisitIDs
+                .filter { !$0.isEmpty }
+                .sink { [weak self] ids in self?.withdrawPublicMemories(ids) }
+                .store(in: &cancellables)
+        }
         environment.backend?.mediaContentChanges
             .sink { [weak self] ids in self?.refreshVisibleMedia(for: ids) }
             .store(in: &cancellables)
@@ -289,10 +301,11 @@ final class MapTalkViewModel: ObservableObject {
         }
     }
 
-    private func withdrawPublicMemories(_ ids: Set<UUID>) {
+    private func withdrawPublicMemories(_ ids: Set<UUID>, replacingPublicCheckIns: Bool = false) {
         // Search-render records are separate from the feed. Remove the exact
         // withdrawn visits immediately, before fetching the current viewport.
-        withdrawnPublicMemoryIDs.formUnion(ids)
+        if replacingPublicCheckIns { withdrawnPublicMemoryIDs.subtract(ids) }
+        else { withdrawnPublicMemoryIDs.formUnion(ids) }
         repositoryStoryRecords?.removeAll { ids.contains($0.id) }
         postFeedRecords?.removeAll { ids.contains($0.id) }
         postFeedReels.removeAll { ids.contains($0.id) }
@@ -318,14 +331,13 @@ final class MapTalkViewModel: ObservableObject {
             activityReels = activeFeedReels
             activeFeedItems = MapStoryFeed.items(reals: activeFeedReels, ratedPOIs: activeFeedPOIs,
                 onlyRecentPOIStories: false, userProvider: self.user(for:), now: .now)
-            loadUserScope(for: user, updateRegion: false)
+            if environment.backend != nil { loadUserScope(for: user, updateRegion: false) }
         }
     }
 
     /// Prefetch before the last card, without blocking swiping or moving the map.
     func postFeedDidSelect(memoryID: UUID) {
-        guard let backend = environment.backend else { return }
-        Task { try? await backend.verifyPost(memoryID: memoryID) }
+        guard environment.backend != nil else { return } // The card verifies access before rendering.
         guard let records = postFeedRecords,
               let index = records.firstIndex(where: { $0.id == memoryID }),
               index >= max(0, records.count - 4), postFeedIssue == nil else { return }
@@ -474,7 +486,7 @@ final class MapTalkViewModel: ObservableObject {
     }
 
     /// Feed membership stays recent, but opening its original place card must
-    /// not replace public history with the feed's 72-hour slice. These sources
+    /// not replace public history with the feed's 24-hour slice. These sources
     /// are public projections only; private MyMap visits are never borrowed.
     func publicPlaceDetails(id: UUID, latestPublicPlace: RatedPOI? = nil) -> RatedPOI? {
         let sources = [
@@ -521,11 +533,11 @@ final class MapTalkViewModel: ObservableObject {
            !withdrawnPublicMemoryIDs.contains(selectedMapReel.id) {
             result = merge([selectedMapReel], with: result)
             // A selected, still-authorized Post is not general map discovery.
-            // The map's 72-hour absence must not hide its explicit destination.
-            if selectedMapReel.visibility == .publicAll, environment.backend?.isActive == true,
+            // The map's 24-hour absence must not hide its explicit destination.
+            if [.publicAll, .friendsOnly].contains(selectedMapReel.visibility), environment.backend?.isActive == true,
                postFeedRecords?.contains(where: {
                    $0.id == selectedID && $0.ownerId == selectedMapReel.userId
-                       && $0.kind == "reel" && $0.visibility == "public"
+                       && $0.kind == "reel" && ($0.visibility == "public" || $0.visibility == "friends")
                        && ($0.moderationStatus == nil || $0.moderationStatus == "approved")
                }) == true {
                 unavailableIDs.remove(selectedID)
@@ -718,7 +730,8 @@ final class MapTalkViewModel: ObservableObject {
             userId: environment.myMapArchive.currentUserID,
             endorsement: nil,
             media: draft.media.map { [$0] } ?? [],
-            tag: hasMedia ? .explore : nil
+            tag: hasMedia ? .explore : nil,
+            ownerOnly: audience == .privateMyMap
         )
 
         let privatePlace: RatedPOI
@@ -780,6 +793,7 @@ final class MapTalkViewModel: ObservableObject {
                 : nil
         }
 
+        environment.myMapArchive.rememberDemoCheckInOrigin(checkInID, coordinate: location.coordinate)
         return environment.myMapArchive.savePOI(
             privatePlace,
             publicVersion: publicPlace,
@@ -1181,7 +1195,7 @@ final class MapTalkViewModel: ObservableObject {
         freshnessDate = now
         let places = mergePOIs(
             preferred: publishedPOIOverlays,
-            fallback: repositoryPOIs
+            fallback: isUserScope ? repositoryPOIs : uneditedPublicSeeds(repositoryPOIs)
         )
         // receive(on:) may still deliver a pre-withdrawal publisher snapshot.
         // Never let that queued snapshot put a withdrawn record back on screen.
@@ -1193,7 +1207,7 @@ final class MapTalkViewModel: ObservableObject {
         guard case .global = scope else { return }
         // A place is either active or quiet, never both. Keep full public visit
         // history in the card; only its presentation changes when it ages out.
-        let historySources = mergePOIs(preferred: ratedPOIs, fallback: repositoryActivePOIs)
+        let historySources = mergePOIs(preferred: ratedPOIs, fallback: uneditedPublicSeeds(repositoryActivePOIs))
         let publicHistory = BackendStore.removingMemories(unavailableMapMemoryIDs, from: historySources)
         let retainedIDs = Set(activeFeedPOIs.filter { hasRecentVisit($0, asOf: now) }.map(\.id))
         let canonicalFootprints = publicHistory.compactMap { place -> MapTalkFriendFootprint? in
@@ -1218,7 +1232,7 @@ final class MapTalkViewModel: ObservableObject {
 
         let mergedPlaces = mergePOIs(
             preferred: publishedPOIOverlays,
-            fallback: repositoryActivePOIs
+            fallback: uneditedPublicSeeds(repositoryActivePOIs)
         )
         let feedPOIs = withdrawnPublicMemoryIDs.isEmpty ? mergedPlaces : BackendStore.removingMemories(withdrawnPublicMemoryIDs, from: mergedPlaces)
         let allFeedReels = merge(publishedReelOverlays, with: repositoryActiveReels)
@@ -1351,7 +1365,7 @@ final class MapTalkViewModel: ObservableObject {
         // Keep public social history separate from MyMap so a private check-in
         // can never be presented as friend activity.
         var publicSocialCandidates: [UUID: RatedPOI] = [:]
-        for source in nearbySocialPOIs + repositoryActivePOIs {
+        for source in uneditedPublicSeeds(nearbySocialPOIs + repositoryActivePOIs) {
             let place = canonicalized(source)
             if let existing = publicSocialCandidates[place.id] {
                 publicSocialCandidates[place.id] = mergedPOI(
@@ -1489,13 +1503,12 @@ final class MapTalkViewModel: ObservableObject {
     /// deliberately merges MyMap history for the picker, so its `place`
     /// cannot be reused as the base of a public projection.
     private func publicPOI(withID id: UUID) -> RatedPOI? {
-        let sources = [
+        let sources = uneditedPublicSeeds([
             nearbyDirectoryPOIs.first { $0.id == id },
             nearbySocialPOIs.first { $0.id == id },
             repositoryPOIs.first { $0.id == id },
-            repositoryActivePOIs.first { $0.id == id },
-            environment.myMapArchive.publicPOIOverlays.first { $0.id == id }
-        ].compactMap { $0 }
+            repositoryActivePOIs.first { $0.id == id }
+        ].compactMap { $0 }) + environment.myMapArchive.publicPOIOverlays.filter { $0.id == id }
 
         guard var result = sources.first else { return nil }
         for source in sources.dropFirst() {
@@ -1561,6 +1574,11 @@ final class MapTalkViewModel: ObservableObject {
     /// The same canonical place can arrive from the active server stream and
     /// an optimistic local publish. Keep one place while unioning check-ins;
     /// whole-object replacement would drop another person's active visit.
+    private func uneditedPublicSeeds(_ places: [RatedPOI]) -> [RatedPOI] {
+        guard !environment.myMapArchive.demoEditedVisitIDs.isEmpty else { return places }
+        return places.map { environment.myMapArchive.excludingEditedDemoSeeds($0) }
+    }
+
     private func mergePOIs(
         preferred: [RatedPOI],
         fallback: [RatedPOI]

@@ -13,6 +13,8 @@ struct POIPlaceOverviewStyle: ViewModifier {
     var isContributorUnseen: ([String]) -> Bool = { _ in true }
 
     @Environment(\.appEnv) private var environment
+    @Environment(\.isOwnerPlaceHistory) private var isOwnerPlaceHistory
+    @Environment(\.privateCheckInViewerID) private var privateCheckInViewerID
     @Environment(\.friendStoryChildPresentationChanged) private var childPresentationChanged
     @Environment(\.friendStoryPlaybackEnabled) private var parentPlaybackEnabled
     @Environment(\.scenePhase) private var scenePhase
@@ -48,7 +50,7 @@ struct POIPlaceOverviewStyle: ViewModifier {
                 .environment(\.experiencePOIPlaceHeader, { id in
                     guard id == place.id else { return nil }
                     return AnyView(POIStoryPlaceHeading(place: place,
-                        trailingAction: AnyView(POIStorySaveButton(place: place))))
+                        trailingAction: AnyView(POIPlaceOwnerActions(place: place))))
                 })
                 .environment(\.experiencePOIVisitorSummary, visitorSummary)
                 .environment(\.experiencePOIFootprintsVisible, false)
@@ -78,6 +80,7 @@ struct POIPlaceOverviewStyle: ViewModifier {
                     .environment(\.friendStoryPlaybackEnabled, true)
                     .environment(\.friendStoryChildPresentationChanged, nil)
                     .environment(\.postPlaceChromeIDs, [])
+                    .environment(\.allowsPersonalPOIPinning, false)
                     .navigationTransition(.zoom(sourceID: session.source, in: transition))
                 }
                 .onChangeCompat(of: playback != nil) { presented in
@@ -107,7 +110,7 @@ struct POIPlaceOverviewStyle: ViewModifier {
                 .onChangeCompat(of: scenePhase) { phase in
                     if phase != .active { preparation = nil }
                 }
-                .onReceive(environment.backend?.publicContentChanges.eraseToAnyPublisher()
+                .onReceive(environment.backend?.placeHistoryChanges.eraseToAnyPublisher()
                     ?? Empty<Set<UUID>, Never>().eraseToAnyPublisher()) { _ in
                     // The pending bytes and frozen viewer belong to one access
                     // revision; never present a result from a revoked scope.
@@ -131,7 +134,7 @@ struct POIPlaceOverviewStyle: ViewModifier {
 
     private var visitorSummary: AnyView {
         let people = place.checkInPeople()
-        if let backend = environment.backend {
+        if !isOwnerPlaceHistory, let backend = environment.backend {
             return AnyView(POIPlaceVisitCountObserver(backend: backend, placeID: place.id,
                 ownerIDs: people.map(\.userID)) { counts in
                 visitorSummary(visitCounts: counts)
@@ -213,7 +216,8 @@ struct POIPlaceOverviewStyle: ViewModifier {
         let playbackPlace = ExperienceDetailView.mergingMedia(into: scopedPlace,
             from: snapshot?.pois.first(where: { $0.id == scopedPlace.id }))
         let ready = POIPlaceHistoryPresentation.contributors(for: playbackPlace,
-            userProvider: userProvider).filter { readyUsers.contains($0.userId) }
+            privateViewerID: privateCheckInViewerID, userProvider: userProvider)
+            .filter { readyUsers.contains($0.userId) }
         guard let index = ready.firstIndex(where: { $0.userId == personID }) else { return }
         playback = Playback(contributors: ready, index: index,
             source: .init(placeID: scopedPlace.id, userID: personID),
@@ -264,7 +268,7 @@ private struct POIPlaceVisitCountObserver<Content: View>: View {
         content(counts)
             .onAppear { isVisible = true }
             .onDisappear { isVisible = false }
-            .onReceive(backend.publicContentChanges) { _ in contentRevision &+= 1 }
+            .onReceive(backend.placeHistoryChanges) { _ in contentRevision &+= 1 }
             .task(id: request) {
                 guard let request else { return }
                 await backend.ensurePOIVisitDayCounts(placeID: request.placeID, ownerIDs: request.ownerIDs)
@@ -276,16 +280,21 @@ enum POIPlaceHistoryPresentation {
     /// Only use the supplied visibility-scoped projection. No global/private
     /// lookup, age filter, or borrowed media is allowed here.
     static func contributors(for place: RatedPOI,
+                             privateViewerID: UUID? = nil,
                              userProvider: (UUID) -> User?) -> [ExperienceDetailView.POIStoryContributor] {
         place.checkInPeople().map { person in
             .init(id: person.userID, userId: person.userID, user: userProvider(person.userID),
-                  items: person.checkIns.flatMap { visit in
+                  items: person.checkIns.sorted {
+                      if $0.activityDate != $1.activityDate { return $0.activityDate > $1.activityDate }
+                      return $0.id.uuidString < $1.id.uuidString
+                  }.flatMap { visit in
                       if visit.media.isEmpty {
                           return [ExperienceDetailView.POIStoryContributor.Item(
                               id: visit.id, media: .init(id: visit.id, content: .emoji("📍")),
                               timestamp: visit.activityDate,
                               readKey: StoryReadKeys.poiVisit(poiId: place.id,
-                                  checkInId: visit.id, timestamp: visit.activityDate))]
+                                  checkInId: visit.id, timestamp: visit.activityDate),
+                              showsPrivateLock: visit.isPrivate(to: privateViewerID))]
                       }
                       return visit.media.map { media in
                           let content: ExperienceDetailView.MediaDisplayItem.Content
@@ -297,7 +306,8 @@ enum POIPlaceHistoryPresentation {
                               id: media.id, media: .init(id: media.id, content: content),
                               timestamp: visit.activityDate,
                               readKey: StoryReadKeys.poiStoryPage(poiId: place.id,
-                                  checkInId: visit.id, mediaId: media.id, timestamp: visit.activityDate))
+                                  checkInId: visit.id, mediaId: media.id, timestamp: visit.activityDate),
+                              showsPrivateLock: visit.isPrivate(to: privateViewerID))
                       }
                   }, mostRecent: person.latest.activityDate)
         }

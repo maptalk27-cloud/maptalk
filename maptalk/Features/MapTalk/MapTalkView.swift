@@ -9,6 +9,14 @@ enum ProfileMapBrowsingMode {
     case allMemories
 }
 
+/// Home map pins open place history. Personal maps and Bubble members retain
+/// their own existing browsing sequences, independent of a place's recency.
+enum MapTalkMapPOIEntry {
+    static func opensPlaceHistory(isUserScope: Bool, isInsideBubble: Bool) -> Bool {
+        !isUserScope && !isInsideBubble
+    }
+}
+
 struct MapTalkView: View {
     @StateObject private var viewModel: MapTalkViewModel
     @Environment(\.appEnv) private var environment
@@ -56,9 +64,27 @@ struct MapTalkView: View {
     @State private var didApplyInitialStorySelection: Bool = false
     @StateObject private var storyReadStore = StoryReadStore()
     @StateObject private var friendStoryNavigation = FriendStoryNavigation()
-    @State private var showsMapPlaceAuthors = false
     @State private var pendingViewedStoryKey: String?
     @State private var publishDestination: MapTalkPublishDestination?
+    @State private var mapPostProbe: MapPostProbeRequest?
+    @State private var mapPostPinName = ""
+    @StateObject private var mapPostPinCoverage = MapPostPinCoverageCache()
+    // The editor observes its live text; the map only observes marker/selection changes.
+    private var editablePostPreview: MapEditablePostPreviewStore { environment.mapPostNotebook }
+    @State private var editablePostMapSnapshot = MapEditablePostMapSnapshot.empty
+    @State private var didOpenEditablePostPreview = false
+    @State private var positionedEditablePostLocationID: UUID?
+    @State private var isEditablePostSheetPresented = false
+    @State private var isEditablePostSheetMounted = false
+    @State private var editablePostDetent: PresentationDetent = .fraction(ProfileCardPagingLayout.postFraction)
+    @State private var organizerBubble: JourneyPost?
+    @State private var postProbeAfterEditableSheet: MapPostProbeRequest?
+    @State private var editablePostDrag = MapEditablePostPinDrag()
+    private var editablePostFolderID: UUID? {
+        get { editablePostDrag.openFolderID }
+        nonmutating set { editablePostDrag.openFolderID = newValue }
+    }
+    @State private var pendingEditablePostFolderID: UUID?
     @State private var queuedPublishDestination: MapTalkPublishDestination?
     @State private var queuedPlaceFeedback: SavedPlaceFeedback?
     @State private var savedPlaceFeedback: SavedPlaceFeedback?
@@ -70,6 +96,10 @@ struct MapTalkView: View {
     @State private var isBrowsingPostPreview = false
     @State private var postPreviewResumePageID: String?
     @State private var postEntryPosition: CGPoint?
+    // Only the pointer subscribes to camera ticks, not the whole home screen.
+    @State private var recommendationCamera = MapFriendPointerCamera()
+    @StateObject private var postRecommendations = MapPostRecommendationStore()
+    @State private var recommendationIdleRevision = 0
     @State private var previewStoryResumePageIDs: [UUID: String] = [:]
     @Namespace private var heroNamespace
     @Namespace private var cardEntryTransitionNamespace
@@ -84,7 +114,28 @@ struct MapTalkView: View {
         let audience: MapPublishAudience
     }
 
+    private struct MapPostProbeRequest: Identifiable {
+        let id = UUID()
+        let accountID: UUID
+        let coordinate: CLLocationCoordinate2D
+    }
+
     private var mapWorkEnabled: Bool { isTabActive && scenePhase == .active }
+
+    private var showsRecordedRoad: Bool {
+        guard !viewModel.isUserScope, focusedJourneyHeader == nil else { return false }
+        if environment.backend != nil { return true }
+#if DEBUG && targetEnvironment(simulator)
+        return RecordedRoadStore.isPreviewEnabled
+#else
+        return false
+#endif
+    }
+    private var allowsRoadMemoryTap: Bool {
+        showsRecordedRoad && mapWorkEnabled && !cardPresentation.isMounted && !isEditingPostMap
+            && !isEditablePostSheetMounted && !hasEditablePostFolder && mapPostProbe == nil
+            && publishDestination == nil && !isActivityPresented
+    }
 
     init(viewModel: @autoclosure @escaping () -> MapTalkViewModel,
          initialStoryId: UUID? = nil, isTabActive: Bool = true,
@@ -102,6 +153,83 @@ struct MapTalkView: View {
                 .ignoresSafeArea(.keyboard)
                 .accessibilityHidden(savedPlaceFeedback != nil)
             feedbackOverlay
+        }
+        .overlay(alignment: .bottom) {
+            mapPostEditingOverlay
+        }
+        .overlay {
+            if usesHomePostMap {
+                postEditor.folder
+                    .environment(\.colorScheme, usesLightMapChrome ? .dark : .light)
+                    .ignoresSafeArea()
+            }
+        }
+        .onChange(of: environment.currentUser.id) { _, _ in
+            postEditor.finishEditing()
+            organizerBubble = nil
+        }
+        .toolbar(usesHomePostMap && editablePostFolderID != nil ? .hidden : .automatic, for: .tabBar)
+        .background {
+            if usesHomePostMap { postEditor.outsideTap }
+        }
+        .onReceive(editablePostPreview.mapObservation.$snapshot) { snapshot in
+            guard usesHomePostMap else { return }
+            editablePostMapSnapshot = snapshot
+        }
+        .sheet(isPresented: $isEditablePostSheetPresented, onDismiss: finishEditablePostSheet) {
+            MapEditablePostCard(store: editablePostPreview,
+                isExpanded: editablePostDetent == .large,
+                drag: editablePostDrag, includesOriginalPosts: true,
+                journeyProvider: organizerJourney(for:), userProvider: environment.user(for:),
+                onOpenBubble: { organizerBubble = $0 },
+                onExpand: { editablePostDetent = .large },
+                onClose: dismissMapPostProbe)
+                .inMapSheet(detent: $editablePostDetent)
+                .fullScreenCover(item: $organizerBubble) { bubble in
+                    if let authorized = organizerJourney(for: bubble.id) {
+                        let record = UserMapRecord(id: authorized.id, timestamp: authorized.createdAt,
+                                                   kind: .journey(authorized))
+                        MyMapMapDestination(records: [record], selectedRecord: record,
+                            entryRegion: MKCoordinateRegion(center: authorized.coordinate,
+                                latitudinalMeters: 4_500, longitudinalMeters: 4_500),
+                            journeyProvider: organizerJourney(for:), userProvider: environment.user(for:))
+                            .environment(\.allowsPostManagementMenu, false)
+                    }
+                }
+        }
+        .onChangeCompat(of: mapPostProbe?.id) { _ in updateMapActivity() }
+        .onChange(of: viewModel.postLocationLibrary.coverage.revision) { _, _ in
+            refreshMapPostPinCoverage()
+            initializeEditablePostPreview()
+        }
+        .onChange(of: viewModel.postLocationLibrary.revision) { _, _ in
+            if environment.backend == nil { configureEditablePostStore() }
+        }
+        .onChange(of: viewModel.publishableLiveLocation?.timestamp) { _, _ in refreshMapPostPinCoverage() }
+        .onChange(of: showsPostPlacementArea, initial: true) { _, visible in
+            if visible { refreshMapPostPinCoverage() }
+        }
+    }
+
+    @ViewBuilder
+    private var mapPostEditingOverlay: some View {
+        if usesHomePostMap, mapPostProbe != nil,
+           editablePostMapSnapshot.hasSelection || (usesNotebookPrototype && isEditablePostSheetMounted) {
+            EmptyView()
+        } else {
+            mapPostNamingOverlay
+        }
+    }
+
+    @ViewBuilder
+    private var mapPostNamingOverlay: some View {
+        if let probe = mapPostProbe, publishDestination == nil {
+            MapPostDroppedPinCard(isAllowed: isMapPostPinAllowed(probe),
+                hasLiveLocation: viewModel.publishableLiveLocation != nil,
+                asksForPlaceName: !usesNotebookPrototype, name: $mapPostPinName,
+                onRecord: { finishMapPostProbe() }, onCancel: dismissMapPostProbe)
+                .padding(.horizontal, 12).padding(.bottom, 12)
+                .transition(.opacity)
         }
     }
 
@@ -132,7 +260,10 @@ struct MapTalkView: View {
     }
 
     private var mapContent: some View {
-        GeometryReader { geometry in
+        GeometryReader { geometry in mapCanvas(geometry) }
+    }
+
+    private func mapCanvas(_ geometry: GeometryProxy) -> some View {
             let journeyNamespace = focusedJourneyHeader != nil ? heroNamespace : nil
             let journeyStoryItems: (JourneyPost) -> [RealStoriesRow.StoryItem] = { journey in
                 MapJourneyScope(
@@ -150,6 +281,15 @@ struct MapTalkView: View {
             let friendGroups = showsSocialFeedPreview
                 ? previewGroups(allFriendGroups, posts: false) : allFriendGroups
             let postGroups = showsSocialFeedPreview ? postFeedGroups : []
+            let recommendedPage = usesHomePostMap
+                ? postGroups.flatMap(\.pages).first {
+                    $0.id == postRecommendations.recommendedPageID &&
+                        !editablePostMapSnapshot.suppressedNotebookSourceIDs.contains($0.memoryID)
+                } : nil
+            let recommendedPost: RealPost? = {
+                guard let recommendedPage, case let .reel(post) = recommendedPage.content else { return nil }
+                return post
+            }()
             let previewPage = postPreviewPage(in: postGroups)
             let previewPost: RealPost? = {
                 guard let page = previewPage, case let .reel(post) = page.content else { return nil }
@@ -157,6 +297,10 @@ struct MapTalkView: View {
             }()
             let postSurfaceMounted = cardPresentation.mountedFlow == .posts
             let postSurfaceReturning = cardPresentation.closingContent?.flow == .posts
+            let canOfferMapRecommendation = usesHomePostMap && mapWorkEnabled
+                && !cardPresentation.isMounted && recommendedPage == nil
+                && focusedJourneyHeader == nil && publishDestination == nil && mapPostProbe == nil
+                && !isActivityPresented && !isActivityOverExperiencePresented
             let hasPostPreviewEntry = showsSocialFeedPreview && (postSurfaceMounted
                 || previewPage != nil || viewModel.postFeedIssue != nil || viewModel.isLoadingPosts)
             let showsPostPreviewEntry = hasPostPreviewEntry && mapWorkEnabled
@@ -193,22 +337,68 @@ struct MapTalkView: View {
                     group.posts.contains { $0.id == session.currentPage?.memoryID }
                 }
             }()
-            let mapRatedPOIs = viewModel.mapRenderPOIs(
+            let personalPins = homePinLayer(insideBubble: renderedJourney != nil)
+            let storyItemForPOI: (RatedPOI) -> RealStoriesRow.StoryItem? = { rated in
+                storyItems.first { item in
+                    if case let .poi(group) = item.source {
+                        return group.ratedPOI.id == rated.id
+                    }
+                    return false
+                }
+            }
+            let isStoryUnseen: (RealStoriesRow.StoryItem) -> Bool = { item in
+                if case let .poi(group) = item.source {
+                    return group.unreadCandidateKeys.contains { storyReadStore.isViewed($0) == false }
+                }
+                return item.isFresh && storyReadStore.isViewed(item.readKey) == false
+            }
+            let isPOIUnseen: (RatedPOI) -> Bool = { rated in
+                guard let item = storyItemForPOI(rated) else { return false }
+                return isStoryUnseen(item)
+            }
+            let visiblePlaces = viewModel.mapRenderPOIs(
                 retaining: selectedStoryId,
                 selectedMapPOI: selectedStandalonePOI
             )
+            let pinProjection = personalPins.project(recent: visiblePlaces, historical: viewModel.friendFootprints,
+                                                     isUnseen: isPOIUnseen)
+            let mapRatedPOIs = pinProjection.recent
+            let mapFootprints = pinProjection.historical
+            let selectedPinID = personalPins.selectedPinID(for: friendStoryMapSelection ?? selectedStoryId)
             // Home shows only the currently browsed Post stop. It never adds
             // the whole historical Posts feed to the map.
-            let mapReels = viewModel.isUserScope ? viewModel.mapRenderReels(
+            let browsedMapReels = viewModel.isUserScope ? viewModel.mapRenderReels(
                 retaining: selectedStoryId,
                 selectedMapReel: selectedStandaloneReel
             ) : currentPostPlaceGroup?.posts ?? []
+            let mapReels: [RealPost] = {
+                if mapPostProbe != nil { return [] }
+                guard usesHomePostMap else { return browsedMapReels }
+                let recentIDs = Set(postRecommendations.recentPostIDs)
+                let recent = postGroups.flatMap(\.pages).compactMap { page -> RealPost? in
+                    guard recentIDs.contains(page.memoryID), case let .reel(post) = page.content else { return nil }
+                    return post
+                }
+                let current: [RealPost]
+                if isBrowsingPostPreview, case let .reel(post)? = friendStoryNavigation.session?.currentPage?.content {
+                    current = [post]
+                } else { current = [] }
+                var ids = Set<UUID>()
+                return (recent + current + (recommendedPost.map { [$0] } ?? []))
+                    .filter { ids.insert($0.id).inserted }
+                    .filter { post in
+                        !usesHomePostMap || (!editablePostMapSnapshot.recordIDs.contains(post.id)
+                            && !editablePostMapSnapshot.suppressedNotebookSourceIDs.contains(post.id))
+                    }
+            }()
             let friendFootprintTopExclusion = MapTalkTopChromeLayout.height(
                 safeAreaTop: geometry.safeAreaInsets.top,
                 showsStories: usesFriendStories && focusedJourneyHeader == nil
                     ? !friendGroups.isEmpty : !storyItems.isEmpty
             )
-            let friendFootprintLayoutRevision = viewModel.friendFootprints.map { footprint in
+            // Pinned places are permanent primary markers. Only ordinary
+            // footprints compete for the map's available history slots.
+            let friendFootprintLayoutRevision = mapFootprints.map { footprint in
                 MapMarkerLayoutRevision(
                     id: footprint.id,
                     latitude: footprint.coordinate.latitude,
@@ -226,6 +416,9 @@ struct MapTalkView: View {
                     )
                 ]
             } ?? []
+            let primaryPins = personalPins.pins
+            let primaryPlaceCoordinates = mapRatedPOIs.map(\.poi.coordinate)
+                + primaryPins.map(\.coordinate) + [viewModel.userCoordinate].compactMap { $0 }
             let primaryMarkerLayoutRevision = mapReels.map { real in
                 MapMarkerLayoutRevision(
                     id: "reel-\(real.id)",
@@ -240,6 +433,9 @@ struct MapTalkView: View {
                     longitude: rated.poi.coordinate.longitude,
                     weight: 0
                 )
+            } + primaryPins.map { pin in
+                MapMarkerLayoutRevision(id: "pin-\(pin.id)", latitude: pin.latitude,
+                                        longitude: pin.longitude, weight: 0)
             } + currentLocationLayoutRevision
 
             let activityEvents = MapTalkActivityFeed.events(
@@ -315,25 +511,11 @@ struct MapTalkView: View {
                     return false
                 }
             }
-            let storyItemForPOI: (RatedPOI) -> RealStoriesRow.StoryItem? = { rated in
-                storyItems.first { item in
-                    if case let .poi(group) = item.source {
-                        return group.ratedPOI.id == rated.id
-                    }
-                    return false
-                }
-            }
             let storyItemForId: (UUID) -> RealStoriesRow.StoryItem? = { id in
                 if let match = storyItems.first(where: { $0.id == id }) {
                     return match
                 }
                 return nil
-            }
-            let isStoryUnseen: (RealStoriesRow.StoryItem) -> Bool = { item in
-                if case let .poi(group) = item.source {
-                    return group.unreadCandidateKeys.contains { storyReadStore.isViewed($0) == false }
-                }
-                return item.isFresh && storyReadStore.isViewed(item.readKey) == false
             }
             let markStoryReadKeyViewed: (String) -> Void = { key in
                 withAnimation(.easeOut(duration: 0.14)) {
@@ -369,10 +551,6 @@ struct MapTalkView: View {
             }
             let isRealUnseen: (RealPost) -> Bool = { real in
                 guard let item = storyItemForReal(real) else { return false }
-                return isStoryUnseen(item)
-            }
-            let isPOIUnseen: (RatedPOI) -> Bool = { rated in
-                guard let item = storyItemForPOI(rated) else { return false }
                 return isStoryUnseen(item)
             }
 
@@ -550,6 +728,7 @@ struct MapTalkView: View {
             }
 
             let ensureSelectionIfNeeded: () -> Void = {
+                if case .personalPin = activeExperience { return }
                 if viewModel.isUserScope, case .poi = activeExperience { return }
                 if storyItems.isEmpty {
                     selectedStoryId = nil
@@ -594,23 +773,25 @@ struct MapTalkView: View {
                 let shouldAnimateSelection = isExpanded == false
 
                 let content: AnyView = {
+                    @MainActor func makePlaceCard(_ place: RatedPOI) -> AnyView {
+                        AnyView(ExperienceDetailView(mode: .poi(place), isExpanded: isExpanded,
+                            usesUpdatedPOIStyle: true,
+                            poiBrowsingUserID: viewModel.scopedUser?.id,
+                            onCollapsedTap: presentation.expand,
+                            userProvider: viewModel.user(for:),
+                            onPOIContributorViewed: markStoryReadKeysViewed,
+                            isPOIContributorUnseen: isPOIContributorUnseen)
+                            .environment(\.allowsPersonalPOIPinning, personalPins.store != nil)
+                            .environment(\.personalPOIHistoryChronological,
+                                viewModel.isUserScope && focusedJourneyHeader == nil))
+                    }
                     @MainActor func placeCard(_ rated: RatedPOI) -> AnyView {
-                        let makeCard: (RatedPOI) -> AnyView = { place in
-                            AnyView(ExperienceDetailView(mode: .poi(place), isExpanded: isExpanded,
-                                usesUpdatedPOIStyle: true,
-                                poiBrowsingUserID: viewModel.scopedUser?.id,
-                                onCollapsedTap: presentation.expand,
-                                userProvider: viewModel.user(for:),
-                                onPOIContributorViewed: markStoryReadKeysViewed,
-                                isPOIContributorUnseen: isPOIContributorUnseen)
-                                .environment(\.personalPOIHistoryChronological,
-                                    viewModel.isUserScope && focusedJourneyHeader == nil))
-                        }
-                        if !viewModel.isUserScope && focusedJourneyHeader == nil {
+                        if MapTalkMapPOIEntry.opensPlaceHistory(isUserScope: viewModel.isUserScope,
+                                                               isInsideBubble: focusedJourneyHeader != nil) {
                             return AnyView(PublicPOIPlaceHistoryHost(place: rated, isExpanded: isExpanded,
-                                isActive: mapWorkEnabled && isCurrent(), content: makeCard))
+                                isActive: mapWorkEnabled && isCurrent(), content: makePlaceCard))
                         }
-                        return makeCard(rated)
+                        return makePlaceCard(rated)
                     }
                     if friendStoryNavigation.isActive {
                         return AnyView(FriendStoryFlow(
@@ -631,7 +812,14 @@ struct MapTalkView: View {
                                 guard isCurrent() else { return }
                                 focusFriendStoryContent(mode, geometry: geometry)
                             },
-                            onRead: { storyReadStore.markViewed($0) },
+                            onRead: { key in
+                                storyReadStore.markViewed(key)
+                                guard usesHomePostMap, flow == .posts, isCurrent(),
+                                      friendStoryNavigation.routes.isEmpty,
+                                      let page = friendStoryNavigation.session?.currentPage,
+                                      page.readKey == key else { return }
+                                postRecommendations.markViewed(pageID: page.id)
+                            },
                             onClose: {
                                 guard isCurrent() else { return }
                                 // Keep the current card mounted until native
@@ -640,7 +828,7 @@ struct MapTalkView: View {
                             },
                             allowsPlayback: mapWorkEnabled && isCurrent() && !isActivityOverExperiencePresented,
                             feedPresentation: flow,
-                            showsPlaceAuthors: showsMapPlaceAuthors,
+                            readDwellMilliseconds: usesHomePostMap && flow == .posts ? 1_200 : 400,
                             showsBubbleProgress: !viewModel.isUserScope,
                             hasMorePosts: viewModel.hasMorePosts,
                             isLoadingPosts: viewModel.isLoadingPosts,
@@ -741,6 +929,22 @@ struct MapTalkView: View {
                             placeCard(rated)
                             .id("\(rated.id)-\(nonce)")
                         )
+                    case let .personalPin(pin, publicPlace, ownerID, nonce):
+                        guard ownerID == environment.currentUser.id, !viewModel.isUserScope,
+                              focusedJourneyHeader == nil else { return AnyView(EmptyView()) }
+                        let canonicalID: (UUID) -> UUID = { environment.backend?.canonicalPlaceID(for: $0) ?? $0 }
+                        let placeID = canonicalID(pin.id)
+                        let local: () -> AnyView = {
+                            AnyView(PersonalPinLocalHistory(pin: pin, ownerID: ownerID,
+                                archive: environment.myMapArchive, canonicalID: canonicalID, content: makePlaceCard)
+                                .environment(\.privateCheckInViewerID, ownerID))
+                        }
+                        // A pin persists after its public marker has left the feed.
+                        // Fetch by place identity, never by an owner's private visits.
+                        let preview = environment.backend == nil ? viewModel.publicPlaceDetails(id: placeID) : publicPlace
+                        return AnyView(PublicPOIPlaceHistoryHost(placeID: placeID, preview: preview,
+                            isExpanded: isExpanded, isActive: mapWorkEnabled && isCurrent(),
+                            localPinFallback: local, content: makePlaceCard).id(nonce))
                     case let .real(real: real, nonce: nonce):
                         let pager = ExperienceDetailView.SequencePager(
                             items: [
@@ -780,6 +984,7 @@ struct MapTalkView: View {
                     .id(contentIdentity)
                     .environment(\.canControlCardMotion, isCurrent)
                     .environment(\.friendStoryPlaybackEnabled, mapWorkEnabled)
+                    .environment(\.snapshotPostAuthority, SharedPostAuthority(focusedJourneyHeader))
                     .environment(\.experienceLiveMediaHydrationEnabled, focusedJourneyHeader == nil)
                     .environment(\.backendSafetyMenuTrailingInset, profilePlacePreview == nil ? 16 : 66)
                     .modifier(MapTalkScopedSheetChrome(isProfile: viewModel.isUserScope,
@@ -839,8 +1044,29 @@ struct MapTalkView: View {
                 presentQueuedPublisherIfNeeded()
             }
 
-            ZStack(alignment: .top) {
-                MapReader { mapProxy in
+            let nativeCanvas = MapReader { mapProxy in
+                    let refreshFootprints: (MKCoordinateRegion) -> Void = { region in
+                        refreshFriendFootprintVisibility(using: mapProxy, canvasSize: geometry.size,
+                            topChromeBottom: friendFootprintTopExclusion, region: region,
+                            footprints: mapFootprints, primaryCoordinates: primaryPlaceCoordinates,
+                            selectedFootprintID: selectedFriendFootprintID)
+                    }
+                    let showsRecommendationPointer = usesHomePostMap && mapWorkEnabled
+                        && recommendedPage?.coordinate != nil && !cardPresentation.isMounted
+                        && focusedJourneyHeader == nil && publishDestination == nil && mapPostProbe == nil
+                        && !isActivityPresented
+                    let updateRecommendationCamera: (MapCamera, MKCoordinateRegion?, Bool) -> Void = { camera, region, force in
+                        guard usesHomePostMap else { return }
+                        recommendationCamera.observe(camera, region: region, force: force,
+                            projectsPointer: showsRecommendationPointer) {
+                            recommendedPage?.coordinate.flatMap {
+                                mapProxy.convert($0, to: .global) ?? mapProxy.convert($0, to: .local).map {
+                                    let origin = geometry.frame(in: .global).origin
+                                    return CGPoint(x: $0.x + origin.x, y: $0.y + origin.y)
+                                }
+                            }
+                        }
+                    }
                     let selectFriendFootprint: (MapTalkFriendFootprint) -> Void = { tapped in
                         cardPresentation.perform(in: .personStory) {
                             poiTransitionSourceID = .footprint(tapped.id)
@@ -849,9 +1075,9 @@ struct MapTalkView: View {
                             let nextID = FriendFootprintTapSelectionPolicy.nextID(
                                 tappedID: tapped.id,
                                 selectedID: selectedFriendFootprintID,
-                                visibleFootprints: viewModel.friendFootprints
+                                visibleFootprints: mapFootprints
                             )
-                            let footprint = viewModel.friendFootprints.first {
+                            let footprint = mapFootprints.first {
                                 $0.id == nextID
                             } ?? tapped
 
@@ -875,11 +1101,6 @@ struct MapTalkView: View {
                                 canvasSize: geometry.size,
                                 topChromeBottom: friendFootprintTopExclusion
                             )
-                            if openMapPlaceStory(footprint.ratedPOI,
-                                                 source: .footprint(tapped.id), geometry: geometry) {
-                                selectedFriendFootprintID = footprint.id
-                                return
-                            }
                             activeExperience = .friendPlace(
                                 rated: footprint.ratedPOI,
                                 sourceID: footprint.id,
@@ -889,20 +1110,40 @@ struct MapTalkView: View {
                         }
                     }
 
-                    Map(position: Binding(get: { cameraPosition }, set: { position in
+                    let position = Binding<MapCameraPosition>(get: { cameraPosition }, set: { position in
                         // A fresh native binding write identifies an actual
                         // map gesture. Reading positionedByUser later in camera
                         // callbacks can instead describe a much earlier pan.
                         if position.positionedByUser {
                             flightController.cancelActiveTransition()
+                            if editablePostFolderID != nil, !editablePostDrag.isActive {
+                                postEditor.closeFolder()
+                            }
                         }
                         cameraPositionStore.observeNativePosition(position)
-                    }), interactionModes: .all) {
+                    })
+                    let layers = makeMapLayers {
+                        if showsPostPlacementArea {
+                            ForEach(mapPostPinCoverage.polygons) { part in
+                                if usesNotebookPrototype {
+                                    // Keep the eligibility edge legible over both water and road labels.
+                                    MapPolygon(part.polygon)
+                                        .foregroundStyle(.clear)
+                                        .stroke(.white.opacity(0.9), lineWidth: 4)
+                                }
+                                MapPolygon(part.polygon)
+                                    .foregroundStyle(Color(red: 0.23, green: 0.70, blue: 0.55)
+                                        .opacity(usesNotebookPrototype ? 0.20 : 0.12))
+                                    .stroke(Color(red: 0.17, green: 0.49, blue: 0.38)
+                                        .opacity(usesNotebookPrototype ? 0.95 : 0.60),
+                                        lineWidth: usesNotebookPrototype ? 2 : 1)
+                            }
+                        }
                         if renderedJourney == nil,
                            viewModel.isUserScope == false,
                            let friendFootprintVisibility {
                             FriendFootprintOverlay(
-                                footprints: viewModel.friendFootprints,
+                                footprints: mapFootprints,
                                 selectedID: selectedFriendFootprintID,
                                 visibility: friendFootprintVisibility,
                                 allowsCompactActivation: {
@@ -926,6 +1167,12 @@ struct MapTalkView: View {
                             isRealUnseen: isRealUnseen,
                             isPOIUnseen: isPOIUnseen,
                             onTapReal: { real in
+                                dismissMapPostProbe()
+                                if usesHomePostMap,
+                                   let page = postGroups.flatMap(\.pages).first(where: { $0.memoryID == real.id }) {
+                                    openMapRecommendation(page, geometry: geometry)
+                                    return
+                                }
                                 if !viewModel.isUserScope, let currentPostPlaceGroup,
                                    currentPostPlaceGroup.posts.contains(where: { $0.id == real.id }) {
                                     experiencePresentation.collapseToCompact()
@@ -955,8 +1202,12 @@ struct MapTalkView: View {
                                 }
                             },
                             onTapPOI: { rated in
+                                dismissMapPostProbe()
                                 cardPresentation.perform(in: .personStory) {
-                                    if openMapPlaceStory(rated, source: .place(rated.id), geometry: geometry) {
+                                    if MapTalkMapPOIEntry.opensPlaceHistory(isUserScope: viewModel.isUserScope,
+                                                                           isInsideBubble: focusedJourneyHeader != nil) {
+                                        flushPendingViewedStory(nil)
+                                        openHomeMapPlaceHistory(rated)
                                         return
                                     }
                                     if isProfilePostBrowsing, focusedJourneyHeader == nil {
@@ -978,10 +1229,8 @@ struct MapTalkView: View {
                                         return
                                     }
 
-                                    // The map keeps older public places visible even
-                                    // after they leave the 24-hour story shelf. They
-                                    // still open as places; they just do not join the
-                                    // horizontal story sequence again.
+                                    // Personal/Bubble entries without a sequence item
+                                    // retain their existing standalone-place fallback.
                                     flushPendingViewedStory(nil)
                                     viewModel.releaseRetainedActiveFeedItem()
                                     pendingViewedStoryKey = nil
@@ -996,35 +1245,98 @@ struct MapTalkView: View {
                             showsSelectedReelRangeOnly: usesFriendStories && focusedJourneyHeader == nil,
                             poiTransitionNamespace: cardEntryTransitionNamespace,
                             postPlaceGroups: renderedJourney == nil
-                                ? (viewModel.isUserScope
+                                ? (viewModel.isUserScope || usesHomePostMap
                                     ? PostPlaceGrouping.groups(mapReels, mode: .aggregate)
                                     : currentPostPlaceGroup.map { [$0] }) : nil
                         )
+                        PersonalPOIPinAnnotations(pins: personalPins.pins,
+                            selection: selectedPinID,
+                            projection: pinProjection,
+                            privateOnlyPlaces: personalPins.pins.isEmpty ? [] :
+                                environment.myMapArchive.knownPrivateOnlyPOIIDs(canonicalID: personalPins.canonicalID),
+                            namespace: cardEntryTransitionNamespace) { pin in
+                                dismissMapPostProbe()
+                                cardPresentation.perform(in: .personStory) {
+                                    flushPendingViewedStory(nil)
+                                    openHomePin(pin)
+                                }
+                            }
+                        if usesHomePostMap {
+                            postEditor.annotations()
+                        }
+                        if let probe = mapPostProbe, !hasEditablePostSelection {
+                            MapPostPinAnnotations(coordinate: probe.coordinate, isAllowed: isMapPostPinAllowed(probe))
+                        }
                     }
-                    .mapStyle(mapLayer.mapStyle)
+                    let nativeMap = RecordedRoadCanvas(position: position, modes: isMovingEditablePost ? [] : .all,
+                        store: showsRecordedRoad ? environment.recordedRoads : nil, permitsTap: allowsRoadMemoryTap,
+                        layers: layers)
+                    nativeMap.mapStyle(mapLayer.mapStyle)
+                    .gesture(postEditor.hold(proxy: mapProxy, frame: geometry.frame(in: .global),
+                        top: geometry.frame(in: .global).minY
+                            + friendFootprintTopExclusion - geometry.safeAreaInsets.top))
+                    .modifier(RecordedRoadInteraction(store: environment.recordedRoads,
+                        visible: showsRecordedRoad, permitsTap: allowsRoadMemoryTap, proxy: mapProxy) { road in
+                        if environment.recordedRoads.mapPlaybackID == road.id {
+                            openMapRoad(road.id, geometry: geometry)
+                        } else if let place = FriendStoryFeed.roadStoryPlace(road) {
+                            focusFriendStoryContent(.poi(place), geometry: geometry)
+                        }
+                    })
+                    .overlay {
+                        if usesHomePostMap {
+                            postEditor.overlay(proxy: mapProxy, frame: geometry.frame(in: .global),
+                                top: geometry.frame(in: .global).minY
+                                    + friendFootprintTopExclusion - geometry.safeAreaInsets.top)
+                                .onChange(of: canBeginMapPostProbe) { _, allowed in
+                                    if !allowed { postEditor.finishEditing() }
+                                }
+                        }
+                    }
+                    .onChange(of: editablePostMapSnapshot.selectedID) { _, _ in
+                        keepEditablePostVisible(using: mapProxy, canvasSize: geometry.size,
+                            topChromeBottom: friendFootprintTopExclusion)
+                    }
                     .environment(\.colorScheme, mapColorScheme)
-                    .ignoresSafeArea()
                     .accessibilityIdentifier("maptalk.map-canvas")
+                    .accessibilityHint(usesNotebookPrototype ? "Touch and hold to write here" :
+                        (usesHomePostMap ? "Touch and hold an empty point to create a Post" : ""))
                     .accessibilityValue(currentCamera.map {
                         "\($0.centerCoordinate.latitude),\($0.centerCoordinate.longitude)"
                     } ?? "")
+                    .overlay {
+                        if let recommendedPage, let coordinate = recommendedPage.coordinate,
+                           let user = viewModel.user(for: recommendedPage.authorID),
+                           showsRecommendationPointer {
+                            GeometryReader { mapGeometry in
+                                MapFriendRecommendationPointer(user: user,
+                                    targetCoordinate: coordinate,
+                                    cameraStore: recommendationCamera,
+                                    canvasSize: mapGeometry.size,
+                                    canvasFrame: mapGeometry.frame(in: .global),
+                                    topExclusion: friendFootprintTopExclusion,
+                                    bottomExclusion: baseControlsPadding + 160) {
+                                        openMapRecommendation(recommendedPage, geometry: geometry)
+                                    }
+                            }
+                        }
+                    }
+                    .ignoresSafeArea()
+                    .onChange(of: showsRecommendationPointer) { _, visible in
+                        if visible, let camera = recommendationCamera.camera ?? currentCamera {
+                            updateRecommendationCamera(camera, recommendationCamera.region ?? currentRegion, true)
+                        }
+                    }
                     .onAppear {
-                        refreshFriendFootprintVisibility(
-                            using: mapProxy, canvasSize: geometry.size,
-                            topChromeBottom: friendFootprintTopExclusion,
-                            region: currentRegion ?? viewModel.region
-                        )
+                        refreshFootprints(currentRegion ?? viewModel.region)
                     }
                     .onChangeCompat(of: mapWorkEnabled) { active in
                         if active {
-                            refreshFriendFootprintVisibility(
-                                using: mapProxy, canvasSize: geometry.size,
-                                topChromeBottom: friendFootprintTopExclusion,
-                                region: currentRegion ?? viewModel.region
-                            )
+                            refreshFootprints(currentRegion ?? viewModel.region)
                         }
                     }
                     .onMapCameraChange(frequency: .continuous) { context in
+                        updateRecommendationCamera(context.camera, context.region, false)
                         guard mapWorkEnabled else { return }
                         flightController.observeCamera(region: context.region, camera: context.camera)
                         friendFootprintInteractionGate.noteCameraMotion()
@@ -1034,6 +1346,7 @@ struct MapTalkView: View {
                         }
                     }
                     .onMapCameraChange(frequency: .onEnd) { context in
+                        updateRecommendationCamera(context.camera, context.region, true)
                         guard mapWorkEnabled else { return }
                         flightController.observeCamera(region: context.region, camera: context.camera)
                         flightController.observeCameraEnd()
@@ -1041,6 +1354,10 @@ struct MapTalkView: View {
                         // A replaced flight can emit an old onEnd during the
                         // next flight. Do not rebuild around its temporary frame.
                         guard !flightController.isTransitionInProgress else { return }
+                        if usesHomePostMap {
+                            recommendationIdleRevision &+= 1
+                            postRecommendations.expireRecent()
+                        }
                         friendFootprintInteractionGate.noteCameraMotion()
                         // Browsing still tracks the visible camera for normal map
                         // behavior. Publishing deliberately ignores this value
@@ -1052,63 +1369,37 @@ struct MapTalkView: View {
                         if focusedJourneyHeader == nil {
                             viewModel.searchMap(in: context.region)
                         }
-                        refreshFriendFootprintVisibility(
-                            using: mapProxy,
-                            canvasSize: geometry.size,
-                            topChromeBottom: friendFootprintTopExclusion,
-                            region: context.region
-                        )
+                        refreshFootprints(context.region)
+                        keepEditablePostVisible(using: mapProxy, canvasSize: geometry.size,
+                            topChromeBottom: friendFootprintTopExclusion)
                     }
                     .onChangeCompat(of: friendFootprintTopExclusion) { _ in
-                        refreshFriendFootprintVisibility(
-                            using: mapProxy,
-                            canvasSize: geometry.size,
-                            topChromeBottom: friendFootprintTopExclusion,
-                            region: settledFriendFootprintRegion ?? currentRegion ?? viewModel.region
-                        )
+                        refreshFootprints(settledFriendFootprintRegion ?? currentRegion ?? viewModel.region)
+                    }
+                    .onChangeCompat(of: recommendedPage?.id) { _ in
+                        if let camera = recommendationCamera.camera {
+                            updateRecommendationCamera(camera, currentRegion, true)
+                        }
                     }
                     .onChangeCompat(of: geometry.size) { _ in
-                        refreshFriendFootprintVisibility(
-                            using: mapProxy,
-                            canvasSize: geometry.size,
-                            topChromeBottom: friendFootprintTopExclusion,
-                            region: settledFriendFootprintRegion ?? currentRegion ?? viewModel.region
-                        )
+                        refreshFootprints(settledFriendFootprintRegion ?? currentRegion ?? viewModel.region)
                     }
                     .onChangeCompat(of: mapControlsFrame) { _ in
-                        refreshFriendFootprintVisibility(
-                            using: mapProxy,
-                            canvasSize: geometry.size,
-                            topChromeBottom: friendFootprintTopExclusion,
-                            region: currentRegion ?? viewModel.region
-                        )
+                        refreshFootprints(currentRegion ?? viewModel.region)
                     }
                     .onChangeCompat(of: friendFootprintLayoutRevision) { _ in
-                        refreshFriendFootprintVisibility(
-                            using: mapProxy,
-                            canvasSize: geometry.size,
-                            topChromeBottom: friendFootprintTopExclusion,
-                            region: settledFriendFootprintRegion ?? currentRegion ?? viewModel.region
-                        )
+                        refreshFootprints(settledFriendFootprintRegion ?? currentRegion ?? viewModel.region)
                     }
                     .onChangeCompat(of: selectedFriendFootprintID) { _ in
-                        refreshFriendFootprintVisibility(
-                            using: mapProxy,
-                            canvasSize: geometry.size,
-                            topChromeBottom: friendFootprintTopExclusion,
-                            region: settledFriendFootprintRegion ?? currentRegion ?? viewModel.region
-                        )
+                        refreshFootprints(settledFriendFootprintRegion ?? currentRegion ?? viewModel.region)
                     }
                     .onChangeCompat(of: primaryMarkerLayoutRevision) { _ in
-                        refreshFriendFootprintVisibility(
-                            using: mapProxy,
-                            canvasSize: geometry.size,
-                            topChromeBottom: friendFootprintTopExclusion,
-                            region: settledFriendFootprintRegion ?? currentRegion ?? viewModel.region
-                        )
+                        refreshFootprints(settledFriendFootprintRegion ?? currentRegion ?? viewModel.region)
                     }
                 }
 
+            return ZStack(alignment: .top) {
+                nativeCanvas
                 VStack(spacing: MapTalkTopChromeLayout.storySpacing) {
                     if focusedJourneyHeader == nil {
                         ZStack {
@@ -1124,16 +1415,13 @@ struct MapTalkView: View {
 
                             if viewModel.scopedUser == nil {
                                 HStack {
-                                    PostPublishButton(action: {
-                                        requestPublish(.reel)
-                                    }, usesLightInk: usesLightMapChrome)
-                                    Spacer()
-                                    MapTalkActivityButton(
-                                        unreadCount: unreadActivityCount,
-                                        usesDarkMaterial: usesLightMapChrome
-                                    ) {
-                                        requestActivity()
+                                    if !usesHomePostMap {
+                                        PostPublishButton(action: {
+                                            requestPublish(.reel)
+                                        }, usesLightInk: usesLightMapChrome)
                                     }
+                                    Spacer()
+                                    mapActivityControl(unreadCount: unreadActivityCount)
                                 }
                                 .padding(.horizontal, 16)
                             }
@@ -1163,13 +1451,14 @@ struct MapTalkView: View {
                     if usesFriendStories && focusedJourneyHeader == nil {
                         if !friendGroups.isEmpty {
                             FriendStoriesRow(
-                                groups: isBrowsingPostPreview || friendStoryNavigation.isPlaceScoped ? friendGroups
+                                groups: isBrowsingPostPreview ? friendGroups
                                     : friendStoryNavigation.session?.groups ?? friendGroups,
-                                selectedAuthorID: isBrowsingPostPreview || friendStoryNavigation.isPlaceScoped ? nil
+                                selectedAuthorID: isBrowsingPostPreview ? nil
                                     : friendStoryNavigation.session?.currentGroup?.authorID,
                                 userProvider: viewModel.user(for:),
                                 isUnseen: { group in group.poiReadKeys.contains { !storyReadStore.isViewed($0) } },
                                 onSelect: { authorID in
+                                    dismissMapPostProbe()
                                     openFriendStory(authorID: authorID, groups: friendGroups, geometry: geometry)
                                 },
                                 usesLightLabels: usesLightMapChrome,
@@ -1235,13 +1524,13 @@ struct MapTalkView: View {
                 }
                 .environment(\.colorScheme, mapColorScheme)
                 .ignoresSafeArea(edges: .top)
-                .opacity(publishDestination == nil && !(friendStoryNavigation.isActive && experiencePresentation.isExpanded && !isBrowsingPostPreview) ? 1 : 0)
-                .allowsHitTesting(publishDestination == nil && !(friendStoryNavigation.isActive && experiencePresentation.isExpanded && !isBrowsingPostPreview))
+                .opacity(!previewingFolderPost && publishDestination == nil && !(friendStoryNavigation.isActive && experiencePresentation.isExpanded && !isBrowsingPostPreview) ? 1 : 0)
+                .allowsHitTesting(!previewingFolderPost && publishDestination == nil && !(friendStoryNavigation.isActive && experiencePresentation.isExpanded && !isBrowsingPostPreview))
                 .animation(.easeOut(duration: 0.16), value: publishDestination)
                 .animation(.easeOut(duration: 0.16), value: experiencePresentation.isExpanded)
 
                 // Keep the draggable entry's state while the sheet is open.
-                if hasPostPreviewEntry {
+                if hasPostPreviewEntry && !usesHomePostMap {
                     MapTalkPostCoverEntry(post: previewPost,
                         isResuming: postPreviewResumePageID != nil,
                         isVisible: showsPostPreviewEntry,
@@ -1272,7 +1561,7 @@ struct MapTalkView: View {
                     .zIndex(1)
                 }
 
-                if focusedJourneyHeader == nil {
+                if focusedJourneyHeader == nil && mapPostProbe == nil && !hasEditablePostFolder {
                     VStack {
                         Spacer()
                         HStack {
@@ -1325,6 +1614,7 @@ struct MapTalkView: View {
             }
             .environment(\.mapTalkCardSources, viewModel.isUserScope ? nil : cardPresentation.sources)
             .modifier(MapTalkExperienceSheetHost(isProfile: viewModel.isUserScope,
+                requiresExplicitExit: friendStoryNavigation.isBrowsingBubble,
                 presentation: cardPresentation,
                 compactFraction: activePreviewFraction,
                 expandedTopInset: friendStoryNavigation.isActive
@@ -1332,7 +1622,8 @@ struct MapTalkView: View {
                         || friendStoryNavigation.isBrowsingBubble)
                     ? FriendStoryLayout.floatingHeight : 0,
                 selectedSource: cardPresentation.activeFlow == .posts
-                    ? .posts : poiTransitionSourceID.map(MapTalkCardTransitionID.poi),
+                    ? (usesHomePostMap ? nil : .posts)
+                    : poiTransitionSourceID.map(MapTalkCardTransitionID.poi),
                 usesPostBackdrop: cardPresentation.activeFlow == .posts
                     && friendStoryNavigation.routes.isEmpty,
                 sheetContent: experienceSheet(cardPresentation.activeFlow, cardPresentation.current),
@@ -1354,6 +1645,27 @@ struct MapTalkView: View {
                 guard publishAcknowledgement != nil else { return }
                 do { try await Task.sleep(for: .seconds(4)) } catch { return }
                 publishAcknowledgement = nil
+            }
+            .task(id: "\(canOfferMapRecommendation):\(recommendationIdleRevision)") {
+                guard canOfferMapRecommendation else { return }
+                do { try await Task.sleep(for: .seconds(6)) } catch { return }
+                while !Task.isCancelled, mapWorkEnabled, !cardPresentation.isMounted {
+                    let remaining = recommendationCamera.timeUntilStill(for: 6)
+                    if remaining > 0 {
+                        // A late camera update need not change the task ID.
+                        // Await its remaining quiet time instead of losing the offer.
+                        do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+                        continue
+                    }
+                    if !friendFootprintInteractionGate.allowsCompactTap() {
+                        do {
+                            try await Task.sleep(for: .seconds(FriendFootprintMapInteractionGate.settleDelay))
+                        } catch { return }
+                        continue
+                    }
+                    postRecommendations.revealNext()
+                    return
+                }
             }
             .sheet(item: $publishDestination, onDismiss: {
                 viewModel.setPublishingLocationActive(false)
@@ -1392,7 +1704,8 @@ struct MapTalkView: View {
                         )
                     },
                     onSearchNearbyPlaces: searchNearbyPlaces,
-                    onRetryNearbyPlaces: { viewModel.refreshNearbyPlaces() }
+                    onRetryNearbyPlaces: { viewModel.refreshNearbyPlaces() },
+                    onRoadSaved: { memory, _ in environment.recordedRoads.focusSaved(memory.id) }
                 )
                 .presentationDetents([.fraction(0.84)])
                 .presentationDragIndicator(.hidden)
@@ -1411,6 +1724,13 @@ struct MapTalkView: View {
             }
             .onAppear {
                 updateMapActivity()
+                selectMapRecommendationIfNeeded(in: postGroups)
+                if usesHomePostMap {
+                    // Native projection may not exist on the very first frame;
+                    // the initial region still gives the arrow its true bearing.
+                    recommendationCamera.observe(currentCamera ?? MapCamera(
+                        centerCoordinate: viewModel.region.center, distance: 20_000), force: true)
+                }
                 storyReadStore.configure(
                     accountID: environment.currentUser.id,
                     server: environment.backend?.api.baseURL.absoluteString ?? "preview"
@@ -1428,9 +1748,10 @@ struct MapTalkView: View {
                     ensureSelectionIfNeeded()
                     applyInitialStorySelectionIfNeeded()
                 }
+                initializeEditablePostPreview()
             }
             .onReceive(viewModel.$region.dropFirst()) { newRegion in
-                guard mapWorkEnabled else { return }
+                guard mapWorkEnabled, mapPostProbe == nil else { return }
                 let cause = pendingRegionCause
                 pendingRegionCause = .other
                 if (cause == .initial || cause == .user),
@@ -1457,7 +1778,7 @@ struct MapTalkView: View {
                 // map-search preview has its own selected snapshot and must not
                 // lose that selection when the public feed refreshes or expires.
                 switch activeExperience {
-                case .real, .poi, .friendPlace:
+                case .real, .poi, .friendPlace, .personalPin:
                     return
                 default:
                     break
@@ -1493,22 +1814,33 @@ struct MapTalkView: View {
                 applyInitialStorySelectionIfNeeded()
             }
             .onChangeCompat(of: scenePhase) { phase in
+                if phase != .active {
+                    postEditor.finishEditing()
+                    if usesHomePostMap { editablePostPreview.commitPendingEdits() }
+                }
                 updateMapActivity()
                 if phase == .active && isTabActive {
+                    if usesHomePostMap { postRecommendations.expireRecent() }
+                    initializeEditablePostPreview()
+                    if usesHomePostMap { editablePostPreview.resumeSync() }
                     ensureSelectionIfNeeded()
                     applyInitialStorySelectionIfNeeded()
                     reconcileFriendStories(geometry: geometry)
                 }
             }
             .onChangeCompat(of: publishDestination) { destination in
-                viewModel.setPublishingLocationActive(destination != nil)
+                viewModel.setPublishingLocationActive(destination != nil || mapPostProbe != nil)
             }
             .onDisappear {
+                postEditor.finishEditing()
+                editablePostDrag.clearCardLiftActions()
+                if usesHomePostMap { editablePostPreview.commitPendingEdits() }
                 friendFootprintLayoutScheduler.cancel()
                 viewModel.setPublishingLocationActive(false)
                 viewModel.setMapActivity(false)
             }
             .onChangeCompat(of: isTabActive) { active in
+                if !active { dismissMapPostProbe() }
                 updateMapActivity()
                 if active && scenePhase == .active {
                     ensureSelectionIfNeeded()
@@ -1520,11 +1852,22 @@ struct MapTalkView: View {
                 guard mapWorkEnabled, !isBrowsingPostPreview else { return }
                 reconcileFriendStories(geometry: geometry)
             }
+            .onChange(of: environment.recordedRoads.mapPlaybackRevision) { _, _ in
+                if environment.recordedRoads.mapPlaybackID != nil { reconcileFriendStories(geometry: geometry) }
+            }
             .onChange(of: friendStoryRevision(postGroups)) { _, _ in
+                selectMapRecommendationIfNeeded(in: postGroups)
                 guard mapWorkEnabled, isBrowsingPostPreview else { return }
                 reconcileFriendStories(geometry: geometry)
             }
             .onChange(of: environment.currentUser.id) { _, accountID in
+                if case .personalPin = activeExperience { dismissWithdrawnPreview() }
+                postEditor.finishEditing()
+                if usesHomePostMap { editablePostPreview.close() }
+                configureEditablePostStore()
+                didOpenEditablePostPreview = false
+                mapPostProbe = nil
+                mapPostPinName = ""
                 profilePlacePreview = nil
                 if friendStoryNavigation.isActive {
                     finishFriendStory(restoreMap: false)
@@ -1533,25 +1876,13 @@ struct MapTalkView: View {
                 postPreviewResumePageID = nil
                 postEntryPosition = nil
                 previewStoryResumePageIDs = [:]
+                selectMapRecommendationIfNeeded(in: postGroups)
+                if usesHomePostMap { recommendationIdleRevision &+= 1 }
                 storyReadStore.configure(accountID: accountID,
                     server: environment.backend?.api.baseURL.absoluteString ?? "preview")
             }
             .onReceive(viewModel.$ratedPOIs) { places in
                 updateStandalonePlacePreview(from: places)
-            }
-            .onReceive(viewModel.$activeFeedPOIs) { _ in
-                // The existing expiry scheduler includes map-only visits.
-                // Its feed rebuild also expires a scoped visit absent from
-                // the global feed, without starting another timer.
-                if friendStoryNavigation.isPlaceScoped {
-                    reconcileFriendStories(geometry: geometry)
-                }
-            }
-            .onReceive(environment.backend?.mediaContentChanges.eraseToAnyPublisher()
-                ?? Empty<Set<UUID>, Never>().eraseToAnyPublisher()) { ids in
-                guard let session = friendStoryNavigation.session, session.scopedPlaceID != nil,
-                      session.pagesInStoryOrder.contains(where: { ids.contains($0.memoryID) }) else { return }
-                reconcileFriendStories(geometry: geometry)
             }
             .onReceive(viewModel.$friendFootprints) { footprints in
                 updateStandalonePlacePreview(from: footprints.map(\.ratedPOI))
@@ -1647,6 +1978,7 @@ struct MapTalkView: View {
                 }
             }
             .onChangeCompat(of: experiencePresentation.isPresented) { isActive in
+                if isActive { dismissMapPostProbe() }
                 if isActive == false {
                     flushPendingViewedStory(nil)
                 }
@@ -1696,8 +2028,9 @@ struct MapTalkView: View {
             .onChangeCompat(of: viewModel.mode) { _ in
                 collapseDetent()
             }
-        }
     }
+
+    private func makeMapLayers<Layers: MapContent>(@MapContentBuilder _ content: () -> Layers) -> Layers { content() }
 }
 
 private extension MapTalkView {
@@ -1784,7 +2117,8 @@ private extension MapTalkView {
 
     func updateMapActivity() {
         viewModel.setMapActivity(mapWorkEnabled)
-        viewModel.setPublishingLocationActive(mapWorkEnabled && publishDestination != nil)
+        viewModel.setPublishingLocationActive(mapWorkEnabled
+            && (publishDestination != nil || mapPostProbe != nil))
         guard !mapWorkEnabled else { return }
         friendFootprintLayoutScheduler.cancel()
         // Finish at the selected post while offscreen, without animating or
@@ -1815,6 +2149,389 @@ private extension MapTalkView {
         // The presentation works with the active environment's feed. Mock
         // data remains an explicit launch option, never a UI requirement.
         !viewModel.isUserScope
+    }
+
+    private var usesHomePostMap: Bool {
+        guard !viewModel.isUserScope else { return false }
+        if environment.backend != nil { return true }
+#if DEBUG && targetEnvironment(simulator)
+        // A normal mock home offers the same map flow as a signed-in home.
+        return !ProcessInfo.processInfo.arguments.contains("--legacy-stories")
+#elseif MAP_INLINE_POST_DEVICE_PREVIEW
+        return true
+#else
+        return false
+#endif
+    }
+
+    private var usesNotebookPrototype: Bool {
+        usesHomePostMap && editablePostPreview.supportsNotebookEditing
+    }
+
+    private func configureEditablePostStore() {
+        guard usesHomePostMap else { return }
+        if let backend = environment.backend {
+            editablePostPreview.configure(backend: backend)
+        } else {
+            editablePostPreview.configure(accountID: environment.currentUser.id)
+#if DEBUG && targetEnvironment(simulator)
+            if MapNotebookMergePreview.requested { return }
+#endif
+            editablePostPreview.reconcileOrganizerLibrary(viewModel.postLocationLibrary)
+        }
+    }
+
+    private func organizerJourney(for id: UUID) -> JourneyPost? {
+        if let backend = environment.backend { return backend.journey(for: id) }
+        let archive = environment.myMapArchive
+        return archive.privateBubbleCatalog.first { $0.id == id }
+            ?? archive.legacyJourneyCatalog.first { $0.id == id }
+    }
+
+    private var hasEditablePostSelection: Bool {
+        usesHomePostMap && editablePostMapSnapshot.hasSelection
+    }
+
+    private var canBeginMapPostProbe: Bool {
+        usesHomePostMap && mapWorkEnabled
+            && !cardPresentation.isMounted && publishDestination == nil
+            && queuedPublishDestination == nil && focusedJourneyHeader == nil
+            && !isActivityPresented && !isActivityOverExperiencePresented
+            && savedPlaceFeedback == nil && queuedPlaceFeedback == nil
+    }
+
+    private var isMovingEditablePost: Bool {
+        editablePostDrag.isActive
+    }
+
+    private var isEditingPostMap: Bool {
+        usesHomePostMap && editablePostDrag.isEditingMap
+    }
+
+    private var hasEditablePostFolder: Bool {
+        usesHomePostMap && editablePostFolderID != nil
+    }
+
+    private var previewingFolderPost: Bool {
+        hasEditablePostFolder && isEditablePostSheetMounted
+    }
+
+    /// This is the existing geographic permission area, not the dragged Post’s
+    /// path. Reveal it before pickup and keep it visible across the handoff from
+    /// the open collection to the map. Ordinary map browsing stays unshaded.
+    private var showsPostPlacementArea: Bool {
+        mapPostProbe != nil || isEditingPostMap
+            || (usesHomePostMap && editablePostFolderID != nil && !isEditablePostSheetMounted)
+    }
+
+    @ViewBuilder
+    private func mapActivityControl(unreadCount: Int) -> some View {
+        if isEditingPostMap {
+            Button("Done") { postEditor.finishEditing() }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .background(.regularMaterial, in: Capsule())
+                .buttonStyle(.plain)
+                .environment(\.colorScheme, usesLightMapChrome ? .dark : .light)
+                .disabled(editablePostDrag.isActive)
+                .accessibilityLabel("Finish editing map")
+                .accessibilityIdentifier("maptalk.editable-post.finish-map-edit")
+        } else {
+            MapTalkActivityButton(unreadCount: unreadCount, usesDarkMaterial: usesLightMapChrome,
+                action: requestActivity)
+        }
+    }
+
+
+
+    private func beginMapPostProbe(at coordinate: CLLocationCoordinate2D) {
+        guard canBeginMapPostProbe, CLLocationCoordinate2DIsValid(coordinate) else { return }
+        postEditor.closeFolder()
+        flightController.cancelActiveTransition()
+        viewModel.cancelPendingLocationFocus()
+        mapPostPinName = ""
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        // The same home Map owns the pin. Neither its viewport nor its identity changes.
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            mapPostProbe = .init(accountID: environment.currentUser.id, coordinate: coordinate)
+        }
+        configureEditablePostStore()
+        if viewModel.postLocationLibrary.coverage.contains(coordinate,
+            currentLocation: viewModel.publishableLiveLocation) {
+            editablePostPreview.openNew(at: coordinate)
+            presentEditablePostSheet()
+        } else if isEditablePostSheetMounted {
+            postProbeAfterEditableSheet = mapPostProbe
+            isEditablePostSheetPresented = false
+        } else {
+            editablePostPreview.close()
+        }
+        refreshMapPostPinCoverage()
+    }
+
+    private func dismissMapPostProbe() {
+        editablePostDrag.cancel()
+        if usesHomePostMap, mapPostProbe != nil || isEditablePostSheetMounted {
+            if isEditablePostSheetMounted {
+                // Retain the record and its parent folder until the native
+                // slide finishes. Close and swipe-down have the same return.
+                postProbeAfterEditableSheet = nil
+                isEditablePostSheetPresented = false
+                return
+            }
+            editablePostPreview.close()
+            positionedEditablePostLocationID = nil
+        }
+        postEditor.closeFolder()
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { mapPostProbe = nil; mapPostPinName = "" }
+    }
+
+    private func finishMapPostProbe() {
+        guard usesHomePostMap, let probe = mapPostProbe, isMapPostPinAllowed(probe) else { return }
+        configureEditablePostStore()
+        editablePostPreview.openNew(at: probe.coordinate)
+        if !usesNotebookPrototype, var record = editablePostPreview.selectedRecord {
+            record.placeName = mapPostPinName
+            editablePostPreview.update(record)
+        }
+        presentEditablePostSheet()
+    }
+
+    private func isMapPostPinAllowed(_ probe: MapPostProbeRequest) -> Bool {
+        guard probe.accountID == environment.currentUser.id else { return false }
+        return viewModel.postLocationLibrary.coverage.contains(probe.coordinate,
+            currentLocation: viewModel.publishableLiveLocation)
+    }
+
+    private func refreshMapPostPinCoverage() {
+        guard showsPostPlacementArea else { return }
+        mapPostPinCoverage.update(library: viewModel.postLocationLibrary, origin: viewModel.publishableLiveLocation)
+    }
+
+    // The home map supplies publication policy and sheet navigation. All pin and
+    // folder interactions are owned by the same editor as the profile map.
+    private var postEditor: MapPostEditor {
+        let owner = environment.currentUser.id
+        return MapPostEditor(drag: editablePostDrag, ownerID: owner, editingEnvironment: environment,
+            snapshot: { editablePostMapSnapshot }, store: { editablePostPreview },
+            enabled: { environment.currentUser.id == owner && canBeginMapPostProbe },
+            sheetVisible: { isEditablePostSheetMounted },
+            expanded: { isEditablePostSheetMounted && editablePostDetent == .large },
+            previewID: { editablePostPreview.selectedID },
+            preview: { openEditablePostRecord($0, exact: $1) }, dismissPreview: dismissMapPostProbe,
+            create: beginMapPostProbe,
+            permits: { viewModel.postLocationLibrary.coverage.contains($0, currentLocation: viewModel.publishableLiveLocation) },
+            beforeLift: {
+                flightController.cancelActiveTransition()
+                viewModel.cancelPendingLocationFocus()
+                mapPostPinCoverage.update(library: viewModel.postLocationLibrary, origin: viewModel.publishableLiveLocation)
+            },
+            beforeOpen: { id in
+                flightController.cancelActiveTransition()
+                viewModel.cancelPendingLocationFocus()
+                if isEditablePostSheetMounted {
+                    pendingEditablePostFolderID = id
+                    postProbeAfterEditableSheet = nil
+                    cardPresentation.discardPendingPresentation()
+                    isEditablePostSheetPresented = false
+                    return false
+                }
+                editablePostPreview.close()
+                positionedEditablePostLocationID = nil
+                mapPostProbe = nil
+                return true
+            },
+            didClose: { pendingEditablePostFolderID = nil },
+            didMoveSelection: { selected in
+                positionedEditablePostLocationID = selected.locationID
+                mapPostProbe = .init(accountID: owner, coordinate: selected.coordinate)
+            },
+            usesPlaceNames: environment.backend != nil)
+    }
+
+    private func initializeEditablePostPreview() {
+        configureEditablePostStore()
+        guard environment.backend == nil,
+              canBeginMapPostProbe, !didOpenEditablePostPreview else { return }
+#if DEBUG && targetEnvironment(simulator)
+        // An opt-in visual check on the real home map. It changes only the
+        // starting camera/mode, never GPS, visits, saved entries or eligibility.
+        let previewArguments = ProcessInfo.processInfo.arguments
+        // The road demo has its own starting camera. Don't let the unrelated notebook demo
+        // jump it back to a city view when its asynchronously loaded records arrive.
+        if previewArguments.contains("--road-memory-demo") { return }
+        if usesNotebookPrototype, MapNotebookMergePreview.requested
+            || previewArguments.contains("--preview-post-placement-area") {
+            let coverage = viewModel.postLocationLibrary.coverage
+            let snapshot = editablePostPreview.mapObservation.snapshot
+            let region: MKCoordinateRegion
+            if MapNotebookMergePreview.requested {
+                // The isolated notebook fixture also works on a fresh simulator
+                // before its synthetic check-in archive has been hydrated.
+                let anchor = coverage.areas.first?.coordinate ?? CLLocationCoordinate2D(latitude: 47.61, longitude: -122.33)
+                guard let framed = MapNotebookMergePreview.seed(editablePostPreview, near: anchor) else { return }
+                region = framed
+            } else {
+                guard let visited = coverage.areas.first else { return }
+                let pin = snapshot.places.lazy.map(\.cover.coordinate).first { coverage.contains($0, currentLocation: nil) }
+                region = MKCoordinateRegion(center: pin ?? visited.coordinate,
+                                            latitudinalMeters: 16_000, longitudinalMeters: 16_000)
+            }
+            didOpenEditablePostPreview = true
+            cameraPosition = .region(region)
+            currentRegion = region
+            if editablePostPreview.previewsPublication,
+               let example = editablePostPreview.records.first(where: { $0.title == MapNotebookMergePreview.openingTitle }) {
+                openEditablePostRecord(example.id, exact: true)
+                return
+            }
+            editablePostDrag.startEditing()
+            return
+        }
+#endif
+        let places = editablePostPreview.mapObservation.snapshot.places
+        guard let first = places.first else { return }
+        didOpenEditablePostPreview = true
+        let exampleID = (usesNotebookPrototype ? places.first(where: { $0.count > 1 }) ?? first : first).cover.id
+        if !usesNotebookPrototype { openEditablePostRecord(exampleID) }
+        // Frame the notebook example but let a real tap open it. Before the
+        // launch camera settles there is no reliable on-screen folder anchor.
+        let example = usesNotebookPrototype
+            ? editablePostPreview.records.first(where: { $0.id == exampleID }) : editablePostPreview.selectedRecord
+        if let record = example {
+            // Frame this launch-only mock example above the card. Normal POI
+            // flights and subsequent manual map movement are not changed.
+            let region = MKCoordinateRegion(center: .init(
+                latitude: max(-85, record.latitude - 0.016), longitude: record.longitude),
+                span: .init(latitudeDelta: 0.08, longitudeDelta: 0.08))
+            cameraPosition = .region(region)
+            currentRegion = region
+            positionedEditablePostLocationID = record.locationID
+        }
+    }
+
+    private func openEditablePostRecord(_ id: UUID, exact: Bool = false) {
+        // A sibling tap changes the existing pager, not the native sheet,
+        // pending map probe or map camera.
+        if exact, previewingFolderPost {
+            guard isEditablePostSheetPresented, editablePostDetent != .large,
+                  !editablePostDrag.isActive, let folder = editablePostFolderID,
+                  editablePostPreview.records.contains(where: { $0.id == id && $0.locationID == folder })
+            else { return }
+            editablePostPreview.select(id)
+            return
+        }
+        guard canBeginMapPostProbe,
+              let record = editablePostPreview.records.first(where: { $0.id == id }) else { return }
+        flightController.cancelActiveTransition()
+        viewModel.cancelPendingLocationFocus()
+        // A tile opens a child preview, not a new map destination. Keep its
+        // folder/anchor behind the sheet so either close gesture returns here.
+        let openedFromFolder = exact && editablePostFolderID == record.locationID
+        if !openedFromFolder { postEditor.closeFolder() }
+        if exact { editablePostPreview.select(id) }
+        else if usesNotebookPrototype { editablePostPreview.openNotebookAtPlace(containing: id) }
+        else { editablePostPreview.openLatestRecordAtPlace(containing: id) }
+        if openedFromFolder {
+            positionedEditablePostLocationID = record.locationID
+        }
+        mapPostProbe = .init(accountID: environment.currentUser.id, coordinate: record.coordinate)
+        refreshMapPostPinCoverage()
+        presentEditablePostSheet()
+    }
+
+    private func presentEditablePostSheet() {
+        guard usesHomePostMap, editablePostPreview.selectedRecord != nil,
+              !isEditablePostSheetMounted else { return }
+        editablePostDetent = .fraction(ProfileCardPagingLayout.postFraction)
+        postProbeAfterEditableSheet = nil
+        isEditablePostSheetMounted = true
+        // Existing feed selections wait for this native sheet's actual dismissal,
+        // rather than trying to present a second controller over the editor.
+        cardPresentation.nativePresentationBegan()
+        isEditablePostSheetPresented = true
+    }
+
+    private func finishEditablePostSheet() {
+        organizerBubble = nil
+        editablePostDrag.cancel()
+        editablePostDrag.sheetFrame = .zero
+        isEditablePostSheetMounted = false
+        editablePostPreview.close()
+        positionedEditablePostLocationID = nil
+        mapPostProbe = postProbeAfterEditableSheet
+        postProbeAfterEditableSheet = nil
+        mapPostPinName = ""
+        cardPresentation.nativeTransitionEnded()
+        if let locationID = pendingEditablePostFolderID {
+            pendingEditablePostFolderID = nil
+            editablePostFolderID = locationID
+            editablePostDrag.folderFrame = .zero
+            cardPresentation.discardPendingPresentation()
+            return
+        }
+        if let locationID = editablePostFolderID,
+           !editablePostPreview.mapObservation.snapshot.places.contains(where: { $0.id == locationID && $0.count > 1 }) {
+            postEditor.closeFolder()
+        }
+        _ = cardPresentation.resumePendingPresentation()
+    }
+
+    private func keepEditablePostVisible(using mapProxy: MapProxy, canvasSize: CGSize,
+                                         topChromeBottom: CGFloat) {
+        guard mapWorkEnabled, usesHomePostMap, !editablePostDrag.isActive, mapPostProbe != nil,
+              let record = editablePostPreview.selectedRecord,
+              positionedEditablePostLocationID != record.locationID,
+              let camera = currentCamera,
+              let projected = mapProxy.convert(record.coordinate, to: .local) else { return }
+        // Reveal a place once; paging/adding its Posts must not recenter the map.
+        // Subsequent map gestures remain entirely the user's.
+        positionedEditablePostLocationID = record.locationID
+        guard let target = FriendFootprintSelectionCameraPolicy.targetPoint(
+            projectedPoint: projected, canvasSize: canvasSize,
+            topChromeBottom: topChromeBottom,
+            compactSheetFraction: min(0.65, 416 / max(1, canvasSize.height))),
+              let targetCoordinate = mapProxy.convert(target, from: .local) else { return }
+        let center = FriendFootprintSelectionCameraPolicy.adjustedCenter(
+            selectedCoordinate: record.coordinate, coordinateAtTargetPoint: targetCoordinate,
+            currentCenter: camera.centerCoordinate)
+        flightController.cancelActiveTransition()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            cameraPosition = .camera(.init(centerCoordinate: center, distance: camera.distance,
+                heading: camera.heading, pitch: camera.pitch))
+        }
+    }
+
+    private func selectMapRecommendationIfNeeded(in groups: [FriendStoryGroup]) {
+        guard usesHomePostMap else { return }
+        postRecommendations.configure(accountID: environment.currentUser.id,
+            pages: groups.flatMap(\.pages).filter { viewModel.user(for: $0.authorID) != nil },
+            authorizedFriendIDs: Set((viewModel.postFeedRecords ?? []).filter { $0.visibility == "friends" }.map(\.id)),
+            usesDemoGeography: environment.backend == nil)
+    }
+
+    private func openMapRecommendation(_ page: FriendStoryPage, geometry: GeometryProxy) {
+        guard usesHomePostMap,
+              let current = postFeedGroups.flatMap(\.pages).first(where: {
+                  $0.id == page.id && $0.authorID == page.authorID
+              }) else { return }
+        let order = postRecommendations.beginBrowsing(pageID: current.id)
+        guard !order.isEmpty else { return }
+        let ids = Set(order)
+        let groups = postFeedGroups.compactMap { group -> FriendStoryGroup? in
+            let pages = group.pages.filter { ids.contains($0.id) }
+            guard !pages.isEmpty else { return nil }
+            return FriendStoryGroup(authorID: group.authorID, user: group.user,
+                pages: pages, viewedKeys: storyReadStore.viewedKeys)
+        }
+        openFriendStory(authorID: current.authorID, groups: groups,
+            geometry: geometry, postPreviewPageID: current.id, postRecommendationOrder: order)
     }
 
     // Split the existing feed for presentation without changing membership
@@ -1863,7 +2580,7 @@ private extension MapTalkView {
     }
 
     func rememberPreviewCursor() {
-        guard showsSocialFeedPreview, !friendStoryNavigation.isPlaceScoped,
+        guard showsSocialFeedPreview, environment.recordedRoads.mapPlaybackID == nil,
               let session = friendStoryNavigation.session else { return }
         if isBrowsingPostPreview {
             postPreviewResumePageID = session.currentPage?.id ?? postPreviewResumePageID
@@ -1873,10 +2590,21 @@ private extension MapTalkView {
     }
 
     var friendStoryGroups: [FriendStoryGroup] {
-        FriendStoryFeed.groups(
+        let roadPlaces: [RatedPOI]
+        if showsRecordedRoad {
+            let recent = environment.recordedRoads.records.filter { StoryReadKeys.isFresh($0.createdAt, asOf: .now) }
+            roadPlaces = FriendStoryFeed.roadStoryPlaces(recent)
+        } else { roadPlaces = [] }
+        let ownRoads: FriendStoryFeed.OwnRoads? = environment.backend.flatMap { store in
+            guard showsRecordedRoad, store.isActive, store.user.id == environment.currentUser.id else { return nil }
+            return .init(viewerID: store.user.id, records: store.roadRecords.value)
+        }
+        return FriendStoryFeed.groups(
             reals: viewModel.activityReels,
             ratedPOIs: viewModel.activityPOIs,
+            roadPlaces: roadPlaces,
             backendRecords: viewModel.friendStoryRecords,
+            ownRoads: ownRoads,
             viewedKeys: storyReadStore.viewedKeys,
             userProvider: viewModel.user(for:)
         )
@@ -2010,71 +2738,93 @@ private extension MapTalkView {
         return true
     }
 
-    /// Recent map entries own a frozen place/author scope. Historical map
-    /// entries retain their independent place card, never the home queue.
-    @discardableResult
-    func openMapPlaceStory(_ rated: RatedPOI, source transitionSource: MapTalkPOITransitionID,
-                           geometry: GeometryProxy) -> Bool {
-        guard usesFriendStories, !viewModel.isUserScope, focusedJourneyHeader == nil,
-              mapWorkEnabled, publishDestination == nil, queuedPublishDestination == nil else { return false }
-        let groups: [FriendStoryGroup]
-        if let backend = environment.backend {
-            let ids = rated.checkIns.map(\.id)
-            let records = backend.cachedRecords(for: ids, publicOnly: true)
-            let cached = backend.cachedSnapshot(for: ids, publicOnly: true).pois.first { $0.id == rated.id }
-            groups = FriendStoryFeed.mapPlaceGroups(for: cached ?? rated, backendRecords: records,
-                viewedKeys: storyReadStore.viewedKeys, userProvider: viewModel.user(for:))
-        } else {
-            groups = FriendStoryFeed.mapPlaceGroups(for: rated,
-                viewedKeys: storyReadStore.viewedKeys, userProvider: viewModel.user(for:))
-        }
-        guard let entry = FriendStoryPageSelection.latestPlacePage(placeID: rated.id, in: groups) else {
-            return false
-        }
-        let origin = friendStoryMapSnapshot()
+    /// All home POI pins use the same standalone place history as older
+    /// footprints. Opening a place neither creates nor consumes a people feed.
+    func openHomeMapPlaceHistory(_ rated: RatedPOI) {
+        openHomePlace(id: rated.id, experience: .poi(rated: rated, nonce: UUID()))
+    }
+
+    private func homePinLayer(insideBubble: Bool = false) -> HomeMapPersonalPOILayer {
+        let store = !viewModel.isUserScope && !insideBubble
+            && environment.myMapArchive.currentUserID == environment.currentUser.id
+            ? environment.personalPOIPins : nil
+        return HomeMapPersonalPOILayer(store: store, canonicalID: {
+            environment.backend?.canonicalPlaceID(for: $0) ?? $0
+        })
+    }
+
+    private func openHomePin(_ pin: PersonalPOIPin) {
+        guard MapTalkMapPOIEntry.opensPlaceHistory(isUserScope: viewModel.isUserScope, isInsideBubble: focusedJourneyHeader != nil),
+              environment.personalPOIPins.ownerID == environment.currentUser.id,
+              environment.myMapArchive.currentUserID == environment.currentUser.id,
+              environment.personalPOIPins.pins[pin.id] != nil else { return }
+        let publicID = environment.backend?.canonicalPlaceID(for: pin.id) ?? pin.id
+        openHomePlace(id: pin.id, experience: .personalPin(pin: pin,
+            publicPlace: viewModel.publicPlaceDetails(id: publicID),
+            ownerID: environment.currentUser.id, nonce: UUID()))
+    }
+
+    private func openHomePlace(id: UUID, experience: ActiveExperience) {
+        guard mapWorkEnabled, publishDestination == nil, queuedPublishDestination == nil else { return }
         finishFriendStory(restoreMap: false)
         viewModel.cancelPendingLocationFocus()
         flightController.cancelActiveTransition()
-        guard friendStoryNavigation.beginPlace(groups: groups, placeID: rated.id,
-            entryPageID: entry.id, origin: origin),
-              let page = friendStoryNavigation.session?.currentPage else { return false }
-        showsMapPlaceAuthors = true
-        poiTransitionSourceID = transitionSource
-        isBrowsingPostPreview = false
         pendingViewedStoryKey = nil
+        poiTransitionSourceID = .place(id)
+        isBrowsingPostPreview = false
         poiOverviewID = nil
-        activeExperience = nil
         selectedFriendFootprintID = nil
-        selectedStoryId = rated.id
+        selectedStoryId = id
         selectedRealId = nil
         viewModel.releaseRetainedActiveFeedItem()
+        activeExperience = experience
         experiencePresentation.presentNewContent()
-        // The tapped marker is already visible. Suppress only this initial
-        // focus; later pages go through the unchanged selection/focus chain.
-        friendStoryNavigation.lastLocationKey = page.locationKey
-        friendStoryNavigation.lastViewportSize = geometry.size
-        friendStoryNavigation.lastFocusedAuthorID = page.authorID
-        focusFriendStoryPage(page, geometry: geometry)
-        return true
+    }
+
+    private func mapRoadGroup(_ id: UUID) -> FriendStoryGroup? {
+        guard let road = environment.recordedRoads.road(id: id) else { return nil }
+        let backend = environment.backend
+        let owner = environment.currentUser.id
+        let record = backend?.roadRecords.value.first { $0.id == id }
+        guard backend == nil || (backend?.isActive == true && backend?.user.id == owner && record != nil) else { return nil }
+        return FriendStoryFeed.mapRoadGroup(for: road, record: record, viewerID: owner, user: viewModel.user(for: road.ownerID))
+    }
+
+    private func openMapRoad(_ id: UUID, geometry: GeometryProxy) {
+        guard allowsRoadMemoryTap else {
+            environment.recordedRoads.clearMapSelection()
+            return
+        }
+        cardPresentation.perform(in: .personStory) {
+            guard environment.recordedRoads.mapPlaybackID == id else { return }
+            guard allowsRoadMemoryTap, let group = mapRoadGroup(id) else {
+                environment.recordedRoads.clearMapSelection()
+                return
+            }
+            poiTransitionSourceID = nil // A line is not an avatar or a place annotation.
+            showFriendStory(authorID: group.authorID, groups: [group], geometry: geometry,
+                            postPreviewPageID: nil, fromMapRoad: true)
+        }
     }
 
     func openFriendStory(authorID: UUID, groups: [FriendStoryGroup], geometry: GeometryProxy,
-                         postPreviewPageID: String? = nil) {
+                         postPreviewPageID: String? = nil, postRecommendationOrder: [String]? = nil) {
         let flow: MapTalkFeedPresentation = showsSocialFeedPreview && postPreviewPageID != nil
             ? .posts : .personStory
         cardPresentation.perform(in: flow) {
             guard mapWorkEnabled, publishDestination == nil, queuedPublishDestination == nil else { return }
             if flow == .personStory { poiTransitionSourceID = .author(authorID) }
             showFriendStory(authorID: authorID, groups: groups, geometry: geometry,
-                            postPreviewPageID: postPreviewPageID)
+                            postPreviewPageID: postPreviewPageID, postRecommendationOrder: postRecommendationOrder)
         }
     }
 
     /// A root selection replaces content inside the existing card surface.
     func showFriendStory(authorID: UUID, groups: [FriendStoryGroup], geometry: GeometryProxy,
-                         postPreviewPageID: String?) {
+                         postPreviewPageID: String?, postRecommendationOrder: [String]? = nil, fromMapRoad: Bool = false) {
         rememberPreviewCursor()
-        showsMapPlaceAuthors = false
+        if !fromMapRoad { environment.recordedRoads.clearMapSelection() }
+        if usesHomePostMap && postPreviewPageID == nil { postRecommendations.endBrowsing() }
         isBrowsingPostPreview = showsSocialFeedPreview && postPreviewPageID != nil
         viewModel.cancelPendingLocationFocus()
         pendingViewedStoryKey = nil
@@ -2087,7 +2837,12 @@ private extension MapTalkView {
         }
         friendStoryNavigation.begin(groups: groups, authorID: authorID,
             viewedKeys: storyReadStore.viewedKeys, origin: friendStoryMapSnapshot())
-        if showsSocialFeedPreview,
+        if let postRecommendationOrder {
+            friendStoryNavigation.session?.applyPostRecommendationOrder(postRecommendationOrder)
+            // Ranking may start with a different author than a revisited pin.
+            _ = friendStoryNavigation.session?.selectAuthor(id: authorID)
+        }
+        if showsSocialFeedPreview, !fromMapRoad,
            let pageID = postPreviewPageID ?? previewStoryResumePageIDs[authorID] {
             friendStoryNavigation.session?.selectPage(id: pageID)
         }
@@ -2105,9 +2860,11 @@ private extension MapTalkView {
     }
 
     func finishFriendStory(restoreMap: Bool) {
-        showsMapPlaceAuthors = false
+        if showsRecordedRoad { environment.recordedRoads.setStoryRoad(nil) }
         guard friendStoryNavigation.isActive || friendStoryNavigation.origin != nil else { return }
         rememberPreviewCursor()
+        environment.recordedRoads.clearMapSelection()
+        if usesHomePostMap { postRecommendations.endBrowsing() }
         isBrowsingPostPreview = false
         flightController.cancelActiveTransition()
         if restoreMap, let origin = friendStoryNavigation.origin { restoreFriendStoryCamera(origin) }
@@ -2123,22 +2880,20 @@ private extension MapTalkView {
     func reconcileFriendStories(geometry: GeometryProxy) {
         guard friendStoryNavigation.isActive else { return }
         let previousPage = friendStoryNavigation.session?.currentPage?.id
-        friendStoryNavigation.session?.invalidate(memoryIDs: viewModel.withdrawnPublicMemoryIDs,
+        var unavailable = viewModel.withdrawnPublicMemoryIDs
+        if !isBrowsingPostPreview, !unavailable.isEmpty, let store = environment.backend,
+           store.isActive, store.user.id == environment.currentUser.id {
+            // Withdrawing one's road removes public access, not one's own copy.
+            for road in store.roadRecords.value where road.ownerId == store.user.id { unavailable.remove(road.id) }
+        }
+        friendStoryNavigation.session?.invalidate(memoryIDs: unavailable,
             chronologicalPosts: isBrowsingPostPreview)
         if isBrowsingPostPreview {
             friendStoryNavigation.session?.reconcilePosts(with: postFeedGroups)
-        } else if let session = friendStoryNavigation.session, session.scopedPlaceID != nil,
-                  let backend = environment.backend {
-            // Only refresh surviving IDs from the frozen map queue. An absent
-            // feed record is not a revocation, but an unauthorized cached
-            // record is removed by cachedRecords(publicOnly: true).
-            let ids = Array(Set(session.pagesInStoryOrder.map(\.memoryID)))
-            let records = backend.cachedRecords(for: ids, publicOnly: true)
-            let snapshot = backend.cachedSnapshot(for: ids, publicOnly: true)
-            let refreshed = FriendStoryFeed.groups(reals: [], ratedPOIs: snapshot.pois,
-                backendRecords: records, viewedKeys: storyReadStore.viewedKeys,
-                userProvider: viewModel.user(for:))
-            friendStoryNavigation.session?.reconcile(with: refreshed)
+        } else if let id = environment.recordedRoads.mapPlaybackID {
+            // The source of a line tap is the authorized map snapshot, not the
+            // 24-hour avatar rail. A withdrawal/deletion still closes the card.
+            friendStoryNavigation.session?.reconcile(with: mapRoadGroup(id).map { [$0] } ?? [])
         } else {
             let refreshedGroups = showsSocialFeedPreview
                 ? previewGroups(friendStoryGroups, posts: false) : friendStoryGroups
@@ -2190,6 +2945,9 @@ private extension MapTalkView {
 
     func focusFriendStoryPage(_ page: FriendStoryPage, geometry: GeometryProxy) {
         guard mapWorkEnabled else { return }
+        let road = showsRecordedRoad && !isBrowsingPostPreview
+            ? environment.recordedRoads.records.first { $0.id == page.memoryID } : nil
+        if showsRecordedRoad { environment.recordedRoads.setStoryRoad(road?.id) }
         let previousStoryID = selectedStoryId
         if showsSocialFeedPreview && isBrowsingPostPreview && friendStoryNavigation.routes.isEmpty {
             postPreviewResumePageID = page.id
@@ -2335,7 +3093,11 @@ private extension MapTalkView {
     var selectedStandalonePOI: RatedPOI? {
         if case let .place(place)? = friendStoryNavigation.routes.last?.content { return place }
         if friendStoryNavigation.routes.isEmpty,
-           case let .poi(place, _, _)? = friendStoryNavigation.session?.currentPage?.content { return place }
+           case let .poi(place, _, _)? = friendStoryNavigation.session?.currentPage?.content {
+            // Only the story pager uses a synthetic POI wrapper. Never retain its category pin on the map.
+            if showsRecordedRoad, environment.recordedRoads.road(id: place.id) != nil { return nil }
+            return place
+        }
         guard case let .poi(rated, _)? = activeExperience else { return nil }
         return rated
     }
@@ -2367,7 +3129,10 @@ private extension MapTalkView {
         using mapProxy: MapProxy,
         canvasSize: CGSize,
         topChromeBottom: CGFloat,
-        region: MKCoordinateRegion
+        region: MKCoordinateRegion,
+        footprints: [MapTalkFriendFootprint],
+        primaryCoordinates: [CLLocationCoordinate2D],
+        selectedFootprintID: String?
     ) {
         guard mapWorkEnabled else { return }
         guard focusedJourneyHeader == nil, viewModel.isUserScope == false else {
@@ -2386,7 +3151,10 @@ private extension MapTalkView {
                 using: mapProxy, canvasSize: canvasSize,
                 topChromeBottom: topChromeBottom,
                 region: friendFootprintLayoutScheduler.visibleRegion
-                    ?? settledFriendFootprintRegion ?? region
+                    ?? settledFriendFootprintRegion ?? region,
+                footprints: footprints,
+                primaryCoordinates: primaryCoordinates,
+                selectedFootprintID: selectedFootprintID
             )
         }
     }
@@ -2395,7 +3163,10 @@ private extension MapTalkView {
         using mapProxy: MapProxy,
         canvasSize: CGSize,
         topChromeBottom: CGFloat,
-        region: MKCoordinateRegion
+        region: MKCoordinateRegion,
+        footprints: [MapTalkFriendFootprint],
+        primaryCoordinates: [CLLocationCoordinate2D],
+        selectedFootprintID: String?
     ) {
         guard mapWorkEnabled, focusedJourneyHeader == nil, !viewModel.isUserScope else { return }
         // A data refresh at the same zoom keeps existing representatives.
@@ -2404,9 +3175,9 @@ private extension MapTalkView {
             .shouldPreserveRepresentatives(from: friendFootprintLayoutRegion, to: region)
 
         let layout = FriendFootprintViewportPolicy.layout(
-            footprints: viewModel.friendFootprints,
+            footprints: footprints,
             in: region,
-            retaining: selectedFriendFootprintID
+            retaining: selectedFootprintID
         )
         let projectedPlaces = layout.places.compactMap { footprint in
             guard let point = mapProxy.convert(footprint.coordinate, to: .local),
@@ -2420,12 +3191,6 @@ private extension MapTalkView {
                 friendCount: footprint.friendIDs.count
             )
         }
-        // Hidden home Post markers must not reserve space or suppress nearby POIs.
-        let primaryCoordinates = viewModel.mapRenderPOIs(
-            retaining: selectedStoryId,
-            selectedMapPOI: selectedStandalonePOI
-        ).map(\.poi.coordinate)
-            + [viewModel.userCoordinate].compactMap { $0 }
         let reservedPoints = Array(
             primaryCoordinates.lazy.filter { coordinate in
                 FriendFootprintViewportPolicy.contains(
@@ -2442,7 +3207,7 @@ private extension MapTalkView {
             reservedPoints: reservedPoints,
             canvasSize: canvasSize,
             topChromeBottom: topChromeBottom,
-            selectedID: selectedFriendFootprintID,
+            selectedID: selectedFootprintID,
             previouslyVisibleIDs: preserveVisibleRepresentatives
                 ? friendFootprintVisibility?.placeIDs ?? []
                 : [],
@@ -2615,9 +3380,9 @@ private extension MapTalkView {
         if environment.backend?.pendingPublications[requestID] != nil {
             publishAcknowledgement = "Saved · syncing in background"
         } else if audience == .privateMyMap {
-            publishAcknowledgement = "Saved to MyMap"
+            publishAcknowledgement = "Saved privately"
         } else {
-            publishAcknowledgement = visiblePublicly ? "Posted" : "Saved to MyMap"
+            publishAcknowledgement = visiblePublicly ? "Posted" : "Saved to your profile"
         }
         publishAcknowledgementID = UUID()
         pendingRegionCause = .other
@@ -2637,6 +3402,7 @@ private extension MapTalkView {
 
     func requestPublish(_ destination: MapTalkPublishDestination) {
         guard publishDestination == nil, queuedPlaceFeedback == nil, savedPlaceFeedback == nil else { return }
+        dismissMapPostProbe()
         if !cardPresentation.isMounted { finishFriendStory(restoreMap: false) }
         flightController.cancelActiveTransition()
 
@@ -2668,6 +3434,7 @@ private extension MapTalkView {
               publishDestination == nil else {
             return
         }
+        dismissMapPostProbe()
 
         if experiencePresentation.isPresented {
             // Present from the existing capsule so its selection and detent
@@ -2781,30 +3548,6 @@ private extension MapTalkView {
 private struct MapTalkHandwrittenBadge: View {
     let usesLightInk: Bool
 
-    private func handwritingFont(scale: CGFloat = 1) -> Font {
-        if UIFont(name: "SavoyeLetPlain", size: 44) != nil {
-            return .custom("SavoyeLetPlain", size: 44 * scale)
-        }
-        if UIFont(name: "SnellRoundhand-Bold", size: 42) != nil {
-            return .custom("SnellRoundhand-Bold", size: 42 * scale)
-        }
-        if UIFont(name: "MarkerFelt-Wide", size: 38) != nil {
-            return .custom("MarkerFelt-Wide", size: 38 * scale)
-        }
-        return .system(size: 38 * scale, weight: .regular, design: .serif).italic()
-    }
-
-    private var signature: AttributedString {
-        var text = AttributedString(AppBrand.wordmark)
-        text.font = handwritingFont().weight(.bold)
-        if let tallLetters = text.range(of: "fl") {
-            // One shaped line and one baseline: soften the tall central pair
-            // without compressing the rest of the signature or its descenders.
-            text[tallLetters].font = handwritingFont(scale: 0.92).weight(.bold)
-        }
-        return text
-    }
-
     private var inkGradient: LinearGradient {
         LinearGradient(
             colors: usesLightInk ? [.white, .white.opacity(0.97), .white] : [
@@ -2818,8 +3561,7 @@ private struct MapTalkHandwrittenBadge: View {
     }
 
     var body: some View {
-        Text(signature)
-            .kerning(-0.15)
+        MapFlickWordmark()
             .foregroundStyle(inkGradient)
             .shadow(color: .black.opacity(usesLightInk ? 0.7 : 0), radius: 3, y: 1)
             .accessibilityLabel(AppBrand.name)
@@ -2875,17 +3617,24 @@ private struct MapTalkActivityButton: View {
     }
 }
 
-private struct ProfileMapIdentityBadge: View {
+struct ProfileMapIdentityBadge: View {
     let user: User
+    var title: String? = nil
+    var accessorySymbol: String? = nil
 
     var body: some View {
         HStack(spacing: 8) {
             avatar
 
-            Text("@\(user.handle)")
+            Text(PostCaption.visibleText(title) ?? "@\(user.handle)")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+            if let accessorySymbol {
+                Image(systemName: accessorySymbol)
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.leading, 6)
         .padding(.trailing, 12)
@@ -2988,6 +3737,7 @@ private struct MapTalkScopedSheetChrome: ViewModifier {
 
 private struct MapTalkExperienceSheetHost: ViewModifier {
     let isProfile: Bool
+    let requiresExplicitExit: Bool
     @ObservedObject var presentation: MapTalkCardPresentation
     let compactFraction: CGFloat
     let expandedTopInset: CGFloat
@@ -3001,11 +3751,14 @@ private struct MapTalkExperienceSheetHost: ViewModifier {
     func body(content: Content) -> some View {
         if isProfile {
             content.sheet(isPresented: Binding(get: { presentation.isPresented },
-                set: presentation.nativePresentationChanged), onDismiss: onDismiss) { sheetContent }
+                set: presentation.nativePresentationChanged), onDismiss: onDismiss) {
+                    sheetContent.interactiveDismissDisabled(requiresExplicitExit || presentation.current.isExpanded)
+                }
         } else {
             content.background(HomeCardNativePresenter(presentation: presentation,
                 compactFraction: compactFraction, expandedTopInset: expandedTopInset,
                 selectedSource: selectedSource,
+                requiresExplicitExit: requiresExplicitExit,
                 backgroundColor: usesPostBackdrop ? UIColor(palette.background) : .clear,
                 content: sheetContent, onDismiss: onDismiss)
                 .allowsHitTesting(false))
@@ -3040,6 +3793,7 @@ private enum ActiveExperience: Identifiable {
     case journey(journey: JourneyPost, nonce: UUID)
     case real(real: RealPost, nonce: UUID)
     case poi(rated: RatedPOI, nonce: UUID)
+    case personalPin(pin: PersonalPOIPin, publicPlace: RatedPOI?, ownerID: UUID, nonce: UUID)
     case friendPlace(rated: RatedPOI, sourceID: String, nonce: UUID)
 
     var id: UUID {
@@ -3051,6 +3805,8 @@ private enum ActiveExperience: Identifiable {
         case let .real(_, nonce):
             return nonce
         case let .poi(_, nonce):
+            return nonce
+        case let .personalPin(_, _, _, nonce):
             return nonce
         case let .friendPlace(_, _, nonce):
             return nonce
@@ -3104,7 +3860,7 @@ private enum ControlsLayout {
     static let previewGap: CGFloat = 1
     static let previewFraction: CGFloat = 0.35
     // Leave a separate fixed footer without squeezing the photo grid.
-    static let postPreviewFraction: CGFloat = 0.48
+    static let postPreviewFraction: CGFloat = ProfileCardPagingLayout.postFraction
     static let controlButtonSize: CGFloat = 54
 
     static func basePadding(for geometry: GeometryProxy) -> CGFloat {

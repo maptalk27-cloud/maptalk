@@ -181,6 +181,29 @@ struct BackendClusterTests {
     }
 
     @Test
+    func frozenMapReplayKeepsBothVisitsInAuthoredOrderAndClosesWithItsParent() async throws {
+        let context = ClusterContext()
+        defer { context.finish() }
+        let store = context.makeStore()
+        let place = context.fixture.place()
+        let first = context.fixture.memory(place: place, age: 200)
+        let middle = context.fixture.memory(caption: "Frozen memory", age: 100)
+        let last = context.fixture.memory(place: place, age: 10)
+        var parent = context.fixture.memory(caption: "Parent", visibility: "public")
+        parent.cluster = .init(id: parent.id, title: "Trip", members: [first, middle, last])
+        context.fixture.seed([parent]) // no independently readable source rows
+        try await store.refresh()
+        let scope = try #require(store.publishedFrozenReplayScope(parent.id, owner: parent.ownerId))
+        #expect(scope.journey.isPublishedSnapshot)
+        #expect(scope.storyItems.map(\.id) == [first.id, middle.id, last.id])
+        #expect(HomeBubblePage.pages(in: scope).map(\.memberID) == [first.id, middle.id, last.id])
+        #expect(store.publishedFrozenReplayScope(parent.id, owner: UUID()) == nil)
+        #expect(store.ownedMemories[first.id] == nil)
+        try await store.makePrivate(memoryID: parent.id)
+        #expect(store.publishedFrozenReplayScope(parent.id, owner: parent.ownerId) == nil)
+    }
+
+    @Test
     func sourceDeletionKeepsIndependentSnapshotAndItsCachedMedia() async throws {
         let context = ClusterContext()
         defer { context.finish() }

@@ -90,7 +90,7 @@ final class StoryReadStore: ObservableObject {
     private var scopedStorageKey: String?
     private var viewedAt: [String: Date] = [:]
     /// The small grace period retains reads across offline refreshes. It does
-    /// not extend the publication's eligibility in the 72-hour feed.
+    /// not extend the publication's eligibility in the 24-hour feed.
     static let retentionInterval: TimeInterval = 7 * 24 * 60 * 60
     static let maximumEntryCount = 4_096
 

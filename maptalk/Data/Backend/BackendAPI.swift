@@ -13,7 +13,7 @@ enum BackendClientError: LocalizedError {
         case .unauthorized: return "Your session has expired. Sign out and sign in again."
         case let .http(_, message, _): return message
         case let .publishPending(message):
-            return "\(message) Your draft is locked because this save isn't confirmed. Retry the same save, or close and check MyMap."
+            return "\(message) Your draft is locked because this save isn't confirmed. Retry the same save, or close and check your profile."
         }
     }
 
@@ -28,11 +28,15 @@ enum BackendClientError: LocalizedError {
     }
 }
 
-nonisolated struct BackendUser: Codable, Sendable {
+nonisolated struct BackendUser: Codable, Sendable, Equatable {
     let id: UUID
     let handle: String
     var avatar: BackendMedia? = nil
     @MainActor var user: User { User(id: id, handle: handle, avatarURL: nil) }
+}
+
+nonisolated enum BackendFriendshipState: String, Decodable, Sendable, Equatable {
+    case none, incoming, outgoing, friends
 }
 
 nonisolated struct BackendAuth: Codable, Sendable {
@@ -68,12 +72,14 @@ nonisolated struct BackendBetaAccess: Decodable, Sendable, Equatable {
     var isActive: Bool { !required || status == "active" }
 }
 
-nonisolated struct BackendCoordinate: Codable, Sendable {
+nonisolated struct BackendCoordinate: Codable, Sendable, Hashable {
     let latitude: Double
     let longitude: Double
 }
 
-nonisolated struct BackendMedia: Codable, Sendable {
+typealias BackendRoadPoint = BackendCoordinate
+
+nonisolated struct BackendMedia: Codable, Sendable, Equatable {
     let id: UUID
     let mimeType: String
     let byteCount: Int
@@ -104,7 +110,7 @@ nonisolated struct BackendMemory: Codable, Sendable {
     var owner: BackendUser
     let kind: String
     let visibility: String
-    let location: BackendCoordinate
+    var location: BackendCoordinate
     let caption: String
     var place: BackendPlace?
     let media: [BackendMedia]
@@ -118,6 +124,15 @@ nonisolated struct BackendMemory: Codable, Sendable {
     var locationId: UUID? = nil
     var feedback: BackendPOIFeedback? = nil
     var visitDay: String? = nil
+    // Legacy responses/caches predate private-map CAS editing and mean revision zero.
+    var editRevision: Int? = nil
+    var roadTrace: [BackendRoadPoint]? = nil
+    /// Scoped to the viewer that fetched this record. Snapshots/older servers can omit it.
+    var postLike: PostLikeSummary? = nil
+    var title: String? = nil
+    var inlineBubbles: [MapPostInlineBubble]? = nil
+    var inlinePlaceCategories: [String: String]? = nil
+    var postCompleted: Bool? = nil
 
     /// One clock for archive, feed and history; transport completion is not a publication.
     var activityDate: Date { publishedAt ?? createdAt }
@@ -178,6 +193,16 @@ nonisolated struct BackendPlaceInput: Codable, Sendable {
     var directoryKind: String? = nil
 }
 
+nonisolated struct BackendCheckInEdit: Encodable, Sendable {
+    let expectedRevision: Int
+    var visibility: String?
+    var placeId: UUID?
+    var place: BackendPlaceInput?
+    // nil omits the field; an empty string explicitly removes the feeling.
+    var feeling: String?
+    var expectedFeeling: String?
+}
+
 nonisolated struct BackendMemoryInput: Codable, Sendable {
     let id: UUID
     let kind: String
@@ -196,6 +221,7 @@ nonisolated struct BackendMemoryInput: Codable, Sendable {
     var placeVisit: BackendPlaceVisitInput? = nil
     var photoVisit: BackendPhotoVisitInput? = nil
     var videoVisit: BackendPhotoVisitInput? = nil
+    var roadTrace: [BackendRoadPoint]? = nil
 }
 
 /// Legacy outbox shape only; not used to authorize new check-ins.
@@ -253,6 +279,16 @@ nonisolated struct BackendMediaLike: Decodable, Sendable {
     let count: Int
 }
 
+nonisolated struct PostLikeSummary: Codable, Equatable, Hashable, Sendable {
+    let liked: Bool
+    let count: Int
+}
+
+nonisolated struct PostLikersPage: Decodable, Sendable {
+    let items: [BackendUser]
+    let nextCursor: String?
+}
+
 nonisolated struct BackendPlaceSaved: Decodable, Sendable {
     let saved: Bool
 }
@@ -262,7 +298,7 @@ nonisolated struct BackendMessageContext: Codable, Hashable, Sendable {
     let mediaId: UUID
 }
 
-nonisolated struct BackendDirectMessage: Codable, Identifiable, Sendable {
+nonisolated struct BackendDirectMessage: Codable, Identifiable, Sendable, Equatable {
     let id: UUID
     let senderId: UUID
     let recipientId: UUID
@@ -276,7 +312,7 @@ nonisolated struct BackendMessagePage: Decodable, Sendable {
     let nextCursor: String?
 }
 
-nonisolated struct BackendConversation: Decodable, Identifiable, Sendable {
+nonisolated struct BackendConversation: Decodable, Identifiable, Sendable, Equatable {
     let peer: BackendUser
     let lastMessage: BackendDirectMessage
     let updatedAt: Date
@@ -362,6 +398,18 @@ final class BackendAPI {
         struct Features: Decodable, Sendable {
             let poiFeedback: Bool?
             let poiCustomFeelings: Bool?
+            var privatePostEditing: Bool? = nil
+            var postLocationOrganizing: Bool? = nil
+            var postPublication: Bool? = nil
+            var postCompletion: Bool? = nil
+            var postFriendsAudience: Bool? = nil
+            var postLikes: Bool? = nil
+            var postTitles: Bool? = nil
+            var bubblePostWithdrawal: Bool? = nil
+            var legacyBubbleEditing: Bool? = nil
+            var inlinePostBubbles: Bool? = nil
+            var mutualFriends: Bool? = nil
+            var roadVideos: Bool? = nil
         }
         let supportsPostLocationNames: Bool?
         let supportsPostLocationIdentity: Bool?
@@ -428,6 +476,42 @@ final class BackendAPI {
     func block(userID: UUID) async throws {
         struct Input: Encodable { let userId: UUID }
         _ = try await request("/v1/blocks", method: "POST", body: JSONEncoder().encode(Input(userId: userID)))
+    }
+
+    func friends() async throws -> [BackendUser] {
+        nonisolated struct Page: Decodable, Sendable { let items: [BackendUser] }
+        let page: Page = try await json("/v1/friends")
+        return page.items
+    }
+
+    func incomingFriendRequests() async throws -> [BackendUser] {
+        nonisolated struct Page: Decodable, Sendable { let incoming: [BackendUser] }
+        let page: Page = try await json("/v1/friend-requests")
+        return page.incoming
+    }
+
+    func friendship(_ peerID: UUID) async throws -> BackendFriendshipState {
+        nonisolated struct Result: Decodable, Sendable { let state: BackendFriendshipState }
+        let result: Result = try await json("/v1/friends/\(peerID.uuidString.lowercased())")
+        return result.state
+    }
+
+    func requestFriend(handle: String) async throws {
+        _ = try await request("/v1/friend-requests", method: "POST",
+            body: JSONEncoder().encode(["handle": handle]), expectedStatus: 202)
+    }
+
+    func requestFriend(peerID: UUID) async throws {
+        _ = try await request("/v1/friend-requests", method: "POST",
+            body: JSONEncoder().encode(["peerId": peerID.uuidString.lowercased()]), expectedStatus: 202)
+    }
+
+    func acceptFriend(_ peerID: UUID) async throws {
+        _ = try await request("/v1/friend-requests/\(peerID.uuidString.lowercased())/accept", method: "PUT", expectedStatus: 204)
+    }
+
+    func removeFriend(_ peerID: UUID) async throws {
+        _ = try await request("/v1/friends/\(peerID.uuidString.lowercased())", method: "DELETE", expectedStatus: 204)
     }
 
     func allMemories(path: String) async throws -> [BackendMemory] {
@@ -504,6 +588,20 @@ final class BackendAPI {
 
     func mediaLike(_ key: BackendMediaLikeKey) async throws -> BackendMediaLike {
         try await json("/v1/memories/\(key.memoryID)/media/\(key.mediaID)/like")
+    }
+
+    func postLike(_ id: UUID) async throws -> PostLikeSummary {
+        try await json("/v1/memories/\(id.uuidString)/like")
+    }
+
+    func setPostLike(_ id: UUID, liked: Bool) async throws -> PostLikeSummary {
+        struct Input: Encodable { let liked: Bool }
+        return try await json("/v1/memories/\(id.uuidString)/like", method: "PUT",
+                              body: JSONEncoder().encode(Input(liked: liked)))
+    }
+
+    func postLikers(_ id: UUID, cursor: String?) async throws -> PostLikersPage {
+        try await json(Self.socialPagePath("/v1/memories/\(id.uuidString)/likes", cursor: cursor))
     }
 
     func setMediaLike(_ key: BackendMediaLikeKey, liked: Bool) async throws -> BackendMediaLike {
@@ -681,6 +779,35 @@ final class BackendAPI {
                               body: JSONEncoder().encode(Input(caption: caption)))
     }
 
+    func changePostPublication(id: UUID, expectedRevision: Int, visibility: String) async throws -> BackendMemory {
+        struct Input: Encodable { let expectedRevision: Int; let visibility: String }
+        return try await json("/v1/memories/\(id.uuidString)/publication", method: "PATCH",
+                              body: JSONEncoder().encode(Input(expectedRevision: expectedRevision, visibility: visibility)))
+    }
+
+    func editCheckIn(id: UUID, changes: BackendCheckInEdit) async throws -> BackendMemory {
+        try await json("/v1/memories/\(id.uuidString)/check-in", method: "PATCH",
+                       body: JSONEncoder().encode(changes))
+    }
+
+    func applyPrivateMapEdits(mutationID: UUID, posts: [BackendPrivatePostEdit],
+                              expectedSourceGroups: [BackendPrivatePostSourceGroup] = []) async throws -> [BackendMemory] {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let body = try encoder.encode(BackendPrivatePostEditsRequest(mutationId: mutationID, posts: posts,
+                                                                    expectedSourceGroups: expectedSourceGroups))
+        let response: BackendPrivatePostEditsResponse = try await json("/v1/private-posts", method: "PUT", body: body)
+        return response.posts
+    }
+
+    func applyMapSpatialEdits(_ input: BackendPostSpatialEditsRequest) async throws -> [BackendMemory] {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let response: BackendPrivatePostEditsResponse = try await json("/v1/post-locations", method: "PUT",
+            body: encoder.encode(input))
+        return response.posts
+    }
+
     func updatePOIFeedback(id: UUID, feedback: BackendPOIFeedback,
                            includeCustomEmoji: Bool = true) async throws -> BackendMemory {
         let body: Data
@@ -724,6 +851,11 @@ final class BackendAPI {
         _ = try await request("/v1/memories/\(id.uuidString)\(cancelPending ? "?cancelPending=true" : "")", method: "DELETE")
     }
 
+    func deletePrivateMapPost(id: UUID, revision: Int) async throws {
+        _ = try await request("/v1/memories/\(id.uuidString)?expectedPrivateEditRevision=\(revision)",
+                              method: "DELETE", expectedStatus: 204)
+    }
+
     func deleteMedia(id: UUID) async throws {
         _ = try await request("/v1/media/\(id.uuidString)", method: "DELETE")
     }
@@ -745,7 +877,8 @@ final class BackendAPI {
 
     private func request(_ path: String, method: String = "GET", body: Data? = nil,
                          contentType: String = "application/json", idempotencyKey: UUID? = nil,
-                         timeout: TimeInterval = 30, additionalHeaders: [String: String] = [:]) async throws -> Data {
+                         timeout: TimeInterval = 30, additionalHeaders: [String: String] = [:],
+                         expectedStatus: Int? = nil) async throws -> Data {
         // Capability discovery is the single non-versioned endpoint. Keep the
         // exception exact and read-only, with all same-origin checks intact.
         guard (path.hasPrefix("/v1/") || (path == "/health" && method == "GET")), !path.hasPrefix("//"),
@@ -757,7 +890,12 @@ final class BackendAPI {
         request.httpMethod = method
         request.httpBody = body
         if body != nil { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
-        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            if path.hasPrefix("/v1/") {
+                request.setValue("1", forHTTPHeaderField: "X-MapTalk-Road-Videos")
+            }
+        }
         if let idempotencyKey { request.setValue(idempotencyKey.uuidString, forHTTPHeaderField: "Idempotency-Key") }
         for (name, value) in additionalHeaders { request.setValue(value, forHTTPHeaderField: name) }
         let data: Data
@@ -785,6 +923,9 @@ final class BackendAPI {
             throw BackendClientError.http(status: http.statusCode,
                                           message: detail?.error.message ?? "Could not save. Please retry.",
                                           code: detail?.error.code)
+        }
+        if let expectedStatus, http.statusCode != expectedStatus {
+            throw BackendClientError.message("The server didn't confirm the change. Please retry.")
         }
         return data
     }

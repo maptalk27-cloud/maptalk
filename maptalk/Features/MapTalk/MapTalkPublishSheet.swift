@@ -152,9 +152,26 @@ struct MapTalkPublishComposer: View {
     let onPublish: (MapTalkPublishDraft, MapPublishAudience, UUID) async throws -> Void
     let onSearchNearbyPlaces: (String) async -> MapTalkNearbyPlaceSearchResult
     let onRetryNearbyPlaces: () -> Void
+    var onRoadSaved: ((BackendMemory, MapPublishAudience) -> Void)? = nil
 
     @State private var mediaPickerItem: PhotosPickerItem?
     @State private var selectedMedia: ComposerMediaAsset?
+    @State private var supportsRoadVideos = false
+    @State private var capturedVideoID: UUID?
+    @State private var pendingCameraTrace: [CLLocationCoordinate2D] = []
+    @State private var capturedVideoTrace: [CLLocationCoordinate2D] = []
+    @State private var selectsRoad = false
+    @State private var roadAudience: MapPublishAudience = .privateMyMap
+    private var capturedRoadVideo: (url: URL, poster: URL?)? {
+        guard destination == .place, !isRetakingPlace, !isLoadingMedia, !hasUnconfirmedSubmission,
+              case let .video(id, _, _) = selectedMedia, id == capturedVideoID,
+              case let .video(_, url, preview) = editedPlaceMedia ?? selectedMedia else { return nil }
+#if DEBUG && targetEnvironment(simulator)
+        if !isConnected, RecordedRoadStore.isPreviewEnabled { return (url, preview?.url) }
+#endif
+        guard supportsRoadVideos, capturedVideoTrace.count >= 2 else { return nil }
+        return (url, preview?.url)
+    }
     @State private var placeMediaText = PhotoTextOverlay()
     @State private var editedPlaceMedia: ComposerMediaAsset?
     @State private var isShowingMediaTextEditor = false
@@ -284,6 +301,7 @@ struct MapTalkPublishComposer: View {
               draggedReelAssetID == nil else { return false }
         switch destination {
         case .place:
+            if selectsRoad { return capturedRoadVideo != nil }
             return selectedNearbyPOI != nil || (isCreatingLandmark && trimmedLandmarkName.isEmpty == false)
         case .reel:
             return trimmedReelText.isEmpty == false || reelAssets.isEmpty == false
@@ -343,12 +361,20 @@ struct MapTalkPublishComposer: View {
         .task {
             await appEnvironment.backend?.prepareNamedPostLocations()
         }
+        .task {
+            guard destination == .place, let backend = appEnvironment.backend else { return }
+            supportsRoadVideos = backend.supportsRoadVideos
+            if !supportsRoadVideos {
+                await backend.prepareRoadVideoCapability()
+                if !Task.isCancelled { supportsRoadVideos = backend.supportsRoadVideos }
+            }
+        }
         .accessibilityIdentifier("maptalk.publish-composer")
         .disabled(isSubmitting)
         .allowsHitTesting(isSubmitting == false)
         .interactiveDismissDisabled(isSubmitting || isApplyingMediaText)
         .onAppear {
-            configureInitialSelection()
+            if destination == .place { synchronizeNearbySelection() }
         }
         .onDisappear {
             placeVideoPlayer?.pause()
@@ -469,11 +495,39 @@ struct MapTalkPublishComposer: View {
 
     private var placePublishingControls: some View {
         VStack(spacing: 8) {
-            placeLandmarkSection
-                .disabled(hasUnconfirmedSubmission)
-            HStack(spacing: 12) {
-                placeAudienceSelector
+            HStack(spacing: 8) {
+                placeLandmarkSection
                     .disabled(hasUnconfirmedSubmission)
+                if capturedRoadVideo != nil {
+                    Button {
+                        selectsRoad.toggle()
+                        if selectsRoad { roadAudience = .privateMyMap }
+                        submissionIssue = nil
+                    } label: {
+                        Label("记录这段路", systemImage: selectsRoad ? "checkmark" : "point.topleft.down.to.point.bottomright.curvepath")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(selectsRoad ? Color.white : Color.primary)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 46)
+                            .background(selectsRoad ? Color.black : Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(ComposerPressStyle())
+                    .accessibilityAddTraits(selectsRoad ? .isSelected : [])
+                    .accessibilityIdentifier("maptalk.place.record-road")
+                }
+            }
+            HStack(spacing: 12) {
+#if DEBUG && targetEnvironment(simulator)
+                if selectsRoad, !isConnected {
+                    Label("Only me", systemImage: "lock")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                } else {
+                    placeAudienceSelector.disabled(hasUnconfirmedSubmission)
+                }
+#else
+                placeAudienceSelector.disabled(hasUnconfirmedSubmission)
+#endif
                 Spacer(minLength: 0)
                 placeSubmitButton
             }
@@ -1475,14 +1529,14 @@ struct MapTalkPublishComposer: View {
     }
 
     private var placeLandmarkSection: some View {
-        Button(action: toggleNearbyPlaceChoices) {
+        let name = selectsRoad ? nil : (selectedNearbyPOI?.poi.name ?? (isCreatingLandmark ? trimmedLandmarkName : nil))
+        let symbol = selectsRoad ? nil : (selectedNearbyPOI?.poi.category.symbolName ?? (isCreatingLandmark ? landmarkCategory.symbolName : nil))
+        return Button(action: toggleNearbyPlaceChoices) {
             HStack(spacing: 10) {
-                Image(systemName: selectedNearbyPOI?.poi.category.symbolName
-                      ?? (isCreatingLandmark ? landmarkCategory.symbolName : "mappin.and.ellipse"))
+                Image(systemName: symbol ?? "mappin.and.ellipse")
                     .font(.system(size: 17, weight: .medium))
                     .frame(width: 24)
-                Text(selectedNearbyPOI?.poi.name
-                     ?? (isCreatingLandmark ? trimmedLandmarkName : "Choose a place"))
+                Text(name ?? "Choose a place")
                     .font(.system(size: 15, weight: .medium))
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -1498,8 +1552,7 @@ struct MapTalkPublishComposer: View {
         }
         .buttonStyle(ComposerPressStyle())
         .accessibilityLabel("Place")
-        .accessibilityValue(selectedNearbyPOI?.poi.name
-            ?? (isCreatingLandmark ? trimmedLandmarkName : "Not selected"))
+        .accessibilityValue(name ?? "Not selected")
         .accessibilityHint("Choose a nearby landmark. Publishing uses your current location.")
         .accessibilityIdentifier("maptalk.place.choose-landmark")
     }
@@ -1639,19 +1692,20 @@ struct MapTalkPublishComposer: View {
     }
 
     private func placeAudienceChoice(_ audience: MapPublishAudience, title: String) -> some View {
-        Button {
-            placeAudience = audience
+        let selected = (selectsRoad ? roadAudience : placeAudience) == audience
+        return Button {
+            if selectsRoad { roadAudience = audience } else { placeAudience = audience }
         } label: {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(placeAudience == audience ? Color.black : Color.secondary)
+                .foregroundStyle(selected ? Color.black : Color.secondary)
                 .padding(.horizontal, 11)
                 .frame(minHeight: 46)
-                .background(placeAudience == audience ? Color.white : .clear, in: Capsule())
+                .background(selected ? Color.white : .clear, in: Capsule())
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityValue(placeAudience == audience ? "Selected" : "")
+        .accessibilityValue(selected ? "Selected" : "")
         .accessibilityIdentifier(audience == .livePublic ? "maptalk.place.audience.public" : "maptalk.place.audience.private")
     }
 
@@ -1660,15 +1714,16 @@ struct MapTalkPublishComposer: View {
     }
 
     private var placeSubmitButton: some View {
-        Button {
-            submit(placeAudience)
+        let audience = selectsRoad ? roadAudience : placeAudience
+        return Button {
+            submit(audience)
         } label: {
             Group {
                 if isSubmitting {
                     ProgressView()
                         .tint(.white)
                 } else {
-                    Text(placeAudience == .livePublic ? "Post" : "Save")
+                    Text(audience == .livePublic ? "Post" : "Save")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(canSubmit ? .white : Color.black.opacity(0.4))
                 }
@@ -1679,7 +1734,7 @@ struct MapTalkPublishComposer: View {
         }
         .buttonStyle(ComposerPressStyle())
         .disabled(canSubmit == false)
-        .accessibilityLabel(placeAudience == .livePublic ? "Post" : "Add to MyMap")
+        .accessibilityLabel(audience == .livePublic ? "Post" : "Save privately")
         .accessibilityIdentifier("maptalk.place.publish")
         .accessibilityHint(selectedMedia == nil ? "Save a check-in without a photo or video" : "")
     }
@@ -1937,7 +1992,7 @@ struct MapTalkPublishComposer: View {
                 .font(.system(size: 16, weight: .regular))
                 .foregroundStyle(Color.black.opacity(0.38))
 
-            TextField("Search MyMap", text: $bubbleSearchText)
+            TextField("Search your memories", text: $bubbleSearchText)
                 .font(.system(size: 16, weight: .regular))
                 .foregroundStyle(.black)
                 .textInputAutocapitalization(.never)
@@ -1967,7 +2022,7 @@ struct MapTalkPublishComposer: View {
         let sections = groupedBubbleRecords
         if sections.isEmpty {
             bubbleEmptyState(
-                title: bubbleSearchText.isEmpty ? "Your MyMap is empty" : "No memories found",
+                title: bubbleSearchText.isEmpty ? "No memories yet" : "No memories found",
                 subtitle: bubbleSearchText.isEmpty ? "Save a Place or Reel first." : "Try another search."
             )
         } else {
@@ -2004,7 +2059,7 @@ struct MapTalkPublishComposer: View {
         if folders.isEmpty {
             bubbleEmptyState(
                 title: "No folders yet",
-                subtitle: "Create one in MyMap, then choose it here."
+                subtitle: "To create a folder, go to your profile, open the map, and choose Organize map."
             )
         } else {
             LazyVStack(spacing: 0) {
@@ -2337,11 +2392,6 @@ struct MapTalkPublishComposer: View {
         }
     }
 
-    private func configureInitialSelection() {
-        guard destination == .place else { return }
-        synchronizeNearbySelection()
-    }
-
     private func toggleNearbyPlaceChoices() {
         placeVideoPlayer?.pause()
         isTextFocused = false
@@ -2366,6 +2416,7 @@ struct MapTalkPublishComposer: View {
     }
 
     private func selectNearbyPlace(_ option: MapTalkNearbyPlaceOption) {
+        selectsRoad = false
         UISelectionFeedbackGenerator().selectionChanged()
         isTextFocused = false
         isPlaceSearchFocused = false
@@ -2407,6 +2458,7 @@ struct MapTalkPublishComposer: View {
 
     private func useNewPlace() {
         guard trimmedNewLandmarkNameDraft.isEmpty == false else { return }
+        selectsRoad = false
         UISelectionFeedbackGenerator().selectionChanged()
         isTextFocused = false
         selectedNearbyPlaceOption = nil
@@ -2494,8 +2546,9 @@ struct MapTalkPublishComposer: View {
                 isLoadingMedia = false
             }
 
-        case let .video(url):
+        case let .video(url, trace):
             clearPendingMedia()
+            pendingCameraTrace = trace
             pendingVideoURL = url
             pendingVideoPlayer = AVPlayer(url: url)
             startPlaceImport()
@@ -2504,6 +2557,40 @@ struct MapTalkPublishComposer: View {
 
     private func submit(_ audience: MapPublishAudience) {
         guard canSubmit else { return }
+        if selectsRoad {
+            guard let video = capturedRoadVideo else { return }
+#if DEBUG && targetEnvironment(simulator)
+            if !isConnected, RecordedRoadStore.isPreviewEnabled {
+                do {
+                    try appEnvironment.recordedRoads.addCapturedVideo(video.url)
+                    discardComposer()
+                } catch {
+                    submissionIssue = "Couldn't save this stretch. Your video is still here."
+                }
+                return
+            }
+#endif
+            guard let backend = appEnvironment.backend else { return }
+            let trace = capturedVideoTrace
+            let requestID = submissionRequestID
+            isSubmitting = true
+            submissionIssue = nil
+            Task { @MainActor in
+                do {
+                    let record = try await backend.enqueueRoadVideo(videoURL: video.url, posterURL: video.poster,
+                        trace: trace, audience: audience, requestID: requestID)
+                    // Only release the original and its edited version after
+                    // the durable queue has copied the exact exported clip.
+                    isSubmitting = false
+                    discardComposer()
+                    onRoadSaved?(record, audience)
+                } catch {
+                    isSubmitting = false
+                    submissionIssue = error.localizedDescription
+                }
+            }
+            return
+        }
 
         if destination == .place, !hasLiveLocation {
             withAnimation(.easeOut(duration: 0.15)) {
@@ -2622,6 +2709,12 @@ struct MapTalkPublishComposer: View {
     }
 
     private func replacePlaceMedia(with asset: ComposerMediaAsset) {
+        selectsRoad = false
+        let fromCamera = asset.isVideo && pendingMediaItem == nil && pendingVideoURL != nil
+        capturedVideoID = fromCamera ? asset.id : nil
+        // A clipped selection no longer has the full recorded timeline. Never
+        // attach the original full trace to a different portion of the movie.
+        capturedVideoTrace = fromCamera && pendingClipRange == nil ? pendingCameraTrace : []
         pendingCameraPhoto = nil
         placeVideoPlayer?.pause()
         if let selectedMedia, selectedMedia.id != asset.id {
@@ -2767,6 +2860,7 @@ struct MapTalkPublishComposer: View {
         pendingVideoPlayer?.pause()
         pendingVideoPlayer = nil
         pendingVideoURL = nil
+        pendingCameraTrace = []
         pendingMediaItem = nil
         pendingCameraPhoto = nil
         mediaImportIssue = nil

@@ -167,6 +167,7 @@ private struct PostStationaryChromePart<Content: View>: View {
     @Environment(\.postPlaceChromeIDs) private var groupedIDs
     @Environment(\.postCardPalette) private var palette
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.mapNotebookAuthorLift) private var notebookAuthorLift
 
     var body: some View {
         if groupedIDs.contains(postID) {
@@ -179,6 +180,8 @@ private struct PostStationaryChromePart<Content: View>: View {
                         .init(anchor: anchor, content: AnyView(content), isOverMedia: isOverMedia,
                               palette: palette, colorScheme: colorScheme)])
                 }
+        } else if let notebookAuthorLift, role == .avatar || role == .header {
+            content.gesture(notebookAuthorLift)
         } else {
             content
         }
@@ -222,6 +225,7 @@ private struct FixedPostPlaceChrome: ViewModifier {
                     }
                 }
                 .clipped()
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("post.place.fixed-chrome")
             }
     }

@@ -18,7 +18,19 @@ final class AppEnvironment {
     let realRepo: any RealRepository
     /// Shared local ownership for the current person's MyMap memories.
     let myMapArchive: MyMapArchiveStore
+    var personalPOIPins: PersonalPOIPinStore { myMapArchive.personalPOIPins }
     let backend: BackendStore?
+    @ObservationIgnored private lazy var demoPostReactions = PostReactionStore(backend: nil)
+    var postReactions: PostReactionStore { backend?.postReactions ?? demoPostReactions }
+    @ObservationIgnored lazy var recordedRoads = RecordedRoadStore(ownerID: currentUser.id, backend: backend)
+    // Home pins and the owner's profile are two entrances to the same notebook.
+    // Only the card observes in-progress typing; the environment stays stable.
+    @ObservationIgnored lazy var mapPostNotebook: MapEditablePostPreviewStore = {
+#if DEBUG && targetEnvironment(simulator)
+        if MapNotebookMergePreview.requested { return MapNotebookMergePreview.store() }
+#endif
+        return MapEditablePostPreviewStore()
+    }()
 
     var currentUser: User { backend?.user ?? PreviewData.currentUser }
     func user(for id: UUID) -> User? {

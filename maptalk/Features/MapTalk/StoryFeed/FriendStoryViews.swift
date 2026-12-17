@@ -139,13 +139,13 @@ struct FriendStoryContentView: View {
     let userProvider: (UUID) -> User?
     let placeProvider: (UUID) -> RatedPOI?
     var feedPresentation: MapTalkFeedPresentation = .personStory
+    var readDwellMilliseconds: Int = 400
     var showsFloatingHeader = true
     var showsVisitExpression = false
     var showsPersonalVisitCount = false
     var personalVisitCountLabel: String? = nil
     var allowsLoadedVisitCountFallback = true
     var showsHeaderTimestamp = true
-    var placeAuthors: [User] = []
     var allowsPOIMediaLightbox = true
     var mediaExpression: AnyView? = nil
     var mediaDecoration: ((RatedPOI.Media) -> AnyView)? = nil
@@ -160,6 +160,7 @@ struct FriendStoryContentView: View {
     @Environment(\.poiVisitCountPreviewStyle) private var visitCountPreviewStyle
 #endif
     @State private var readyPageIDs: Set<String> = []
+    @State private var openedSharedPostID: UUID?
     @State private var selectedProfile: UserMapViewModel.Context?
     @State private var isKeyboardVisible = false
     @State private var activeChildPresentations: Set<UUID> = []
@@ -175,7 +176,15 @@ struct FriendStoryContentView: View {
             && !isKeyboardVisible && activeChildPresentations.isEmpty
     }
 
-    private var mediaRequestID: UUID? { playbackEnabled ? page.memoryID : nil }
+    // Road video resolves through its authenticated route, not POI hydration.
+    private var sharedPostIsReady: Bool {
+        guard case let .reel(post) = page.content, let backend = environment.backend,
+              post.userId != backend.user.id else { return true }
+        return openedSharedPostID == post.id
+    }
+    private var mediaRequestID: UUID? {
+        playbackEnabled && sharedPostIsReady && page.kind != .roadVideo ? page.memoryID : nil
+    }
 
     private var showsFullBleedPOIPreview: Bool {
         if case .poi = page.content { return true }
@@ -230,6 +239,10 @@ struct FriendStoryContentView: View {
         })
         .onChangeCompat(of: page.id) { _ in
             activeChildPresentations.removeAll()
+            if openedSharedPostID != page.memoryID { openedSharedPostID = nil }
+        }
+        .onChangeCompat(of: scenePhase) { phase in
+            if phase != .active { openedSharedPostID = nil }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
             isKeyboardVisible = true
@@ -251,7 +264,7 @@ struct FriendStoryContentView: View {
             guard canMarkViewed else { return }
             // A canceled page switch or an offscreen parent must not clear its
             // unread ring merely because an image happened to finish loading.
-            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(readDwellMilliseconds)) } catch { return }
             guard !Task.isCancelled, canMarkViewed else { return }
             onReadReady(page.readKey)
         }
@@ -281,8 +294,7 @@ struct FriendStoryContentView: View {
             showsPersonalVisitCount: showsPersonalVisitCount,
             personalVisitCountLabel: personalVisitCountLabel,
             allowsLoadedVisitCountFallback: allowsLoadedVisitCountFallback,
-            showsTimestamp: showsHeaderTimestamp,
-            placeAuthors: placeAuthors)
+            showsTimestamp: showsHeaderTimestamp)
 #if DEBUG
             .environment(\.poiVisitCountPreviewStyle, visitCountPreviewStyle)
 #endif
@@ -436,33 +448,44 @@ struct FriendStoryContentView: View {
 
     private func preparedPage(_ candidate: FriendStoryPage, mediaOnly: Bool,
                               chromeRun: FriendStoryPOIChromeRun? = nil) -> some View {
-        Group {
-            if mediaOnly { mediaPage(for: candidate, chromeRun: chromeRun) }
-            else { content(for: candidate) }
-        }
-                    .environment(\.poiMediaLightboxEnabled, allowsPOIMediaLightbox)
-                    // The selected visit owns one fixed footer outside this
-                    // pager. Adjacent mounted pages must not repeat its time
-                    // or directions while a swipe is still settling.
-                    .environment(\.experiencePOIPlaybackActions,
-                                 feedPresentation == .personStory ? nil : playbackActions)
-                    .background(ExperiencePagerVerticalBounceGuard())
-                    // Native paging keeps adjacent cards mounted. Only the
-                    // selected card may play, mark read or present a child.
-                    .environment(\.friendStoryPlaybackEnabled, playbackEnabled && candidate.id == page.id)
-                    .environment(\.friendStoryExpectedMedia, candidate.expectedMedia)
-                    .environment(\.friendStoryOnMediaReady, { noteReady(for: candidate.id) })
-                    .environment(\.friendStoryChildPresentationChanged, { id, presented in
-                        guard candidate.id == page.id else { return }
-                        if presented { activeChildPresentations.insert(id) }
-                        else { activeChildPresentations.remove(id) }
-                    })
-                    .accessibilityHidden(!isPlaybackActive || candidate.id != page.id)
+        standardPage(candidate, mediaOnly: mediaOnly, chromeRun: chromeRun)
+            .environment(\.poiMediaLightboxEnabled, allowsPOIMediaLightbox)
+            // The selected visit owns one fixed footer outside this pager.
+            .environment(\.experiencePOIPlaybackActions,
+                         feedPresentation == .personStory ? nil : playbackActions)
+            .background(ExperiencePagerVerticalBounceGuard())
+            // Adjacent cards stay mounted, but only the selected card may play
+            // or present a child.
+            .environment(\.friendStoryPlaybackEnabled, playbackEnabled && candidate.id == page.id)
+            .environment(\.sharedPostPageSelected, isPlaybackActive && candidate.id == page.id)
+            .environment(\.sharedPostDidOpen, { id in
+                if candidate.id == page.id { openedSharedPostID = id }
+            })
+            .environment(\.friendStoryExpectedMedia, candidate.expectedMedia)
+            .environment(\.friendStoryOnMediaReady, { noteReady(for: candidate.id) })
+            .environment(\.friendStoryChildPresentationChanged, { id, presented in
+                guard candidate.id == page.id else { return }
+                if presented { activeChildPresentations.insert(id) }
+                else { activeChildPresentations.remove(id) }
+            })
+            .accessibilityHidden(!isPlaybackActive || candidate.id != page.id)
+    }
+
+    @ViewBuilder
+    private func standardPage(_ candidate: FriendStoryPage, mediaOnly: Bool,
+                              chromeRun: FriendStoryPOIChromeRun?) -> some View {
+        if mediaOnly || candidate.kind == .roadVideo { mediaPage(for: candidate, chromeRun: chromeRun) }
+        else { content(for: candidate) }
     }
 
     @ViewBuilder
     private func mediaPage(for candidate: FriendStoryPage, chromeRun: FriendStoryPOIChromeRun?) -> some View {
-        if case let .poi(place, _, media) = candidate.content, let media {
+        if candidate.kind == .roadVideo, case let .poi(place, _, _) = candidate.content {
+            FriendStoryRoadMediaFace(place: place, road: environment.recordedRoads.road(id: candidate.memoryID),
+                isActive: playbackEnabled && candidate.id == page.id,
+                showsPlaceChrome: chromeRun?.contains(candidate.id) != true, chromePageID: candidate.id,
+                onMediaTap: isExpanded ? nil : onExpand)
+        } else if case let .poi(place, _, media) = candidate.content, let media {
             Group {
                 FriendStoryPOIPreview(place: place, media: media,
                     isPlaybackActive: playbackEnabled && candidate.id == page.id,
@@ -521,16 +544,9 @@ struct FriendStoryContentView: View {
     private func content(for candidate: FriendStoryPage) -> some View {
         switch candidate.content {
         case let .reel(real):
-            ExperienceDetailView(
-                mode: .real(displayedReel(real), pagerUserProvider(candidate.authorID)),
-                isExpanded: isExpanded,
-                usesClassicPostPreview: feedPresentation == .posts,
-                recordsActiveCompactViewportOnly: feedPresentation == .posts,
-                onCollapsedTap: onExpand,
-                onJourneyAvatarStackTap: { onJourney($0, candidate) },
-                journeyProvider: journeyProvider,
-                userProvider: userProvider
-            )
+            ExperienceDetailView.postPreview(displayedReel(real), author: pagerUserProvider(candidate.authorID),
+                isExpanded: isExpanded, classic: feedPresentation == .posts, onExpand: onExpand,
+                onJourney: { onJourney($0, candidate) }, journeyProvider: journeyProvider, userProvider: userProvider)
             .overlay(alignment: .bottomTrailing) {
                 if !candidate.isMediaReady {
                     ProgressView()
@@ -584,11 +600,24 @@ struct FriendStoryContentView: View {
     }
 
     private func displayedReel(_ source: RealPost) -> RealPost {
-        // Another entry point (for example the author's profile) can edit the
-        // same post while this story stays mounted behind it.
-        guard let caption = environment.backend?.ownedMemories[source.id]?.caption else { return source }
+        guard let backend = environment.backend, backend.isActive, source.userId == backend.user.id,
+              let row = backend.ownedMemories[source.id] else { return source }
+        return Self.refreshOwnerDocument(source, from: row, viewer: backend.user.id)
+    }
+
+    /// Another surface may update this Post while the pager stays mounted.
+    /// Its body and anchored Bubble groups are one document; never splice the
+    /// new text into old groups, or use the author's row for another viewer.
+    static func refreshOwnerDocument(_ source: RealPost, from row: BackendMemory, viewer: UUID) -> RealPost {
+        guard source.userId == viewer, row.id == source.id, row.ownerId == viewer, row.owner.id == viewer,
+              row.kind == "reel", row.visibility == MapEditablePostAudience(source.visibility).rawValue,
+              row.visibility == "friends" || row.visibility == "public" else { return source }
         var real = source
-        real.message = PostCaption.visibleText(caption)
+        real.message = RealPost.readerMessage(title: row.title, body: row.caption)
+        real.albumTitle = row.title
+        real.albumBody = row.caption
+        real.inlineBubbles = row.inlineBubbles
+        real.inlineBubbleBody = row.inlineBubbles?.isEmpty == false ? row.caption : nil
         return real
     }
 
@@ -611,7 +640,7 @@ struct FriendStoryContentView: View {
     }
 
     private var canMarkViewed: Bool {
-        playbackEnabled && (readyPageIDs.contains(page.id) || hasReadableText)
+        sharedPostIsReady && playbackEnabled && (readyPageIDs.contains(page.id) || hasReadableText)
     }
 
     private var readinessTaskID: String {
@@ -638,7 +667,6 @@ struct FriendStoryNavigationHeader: View {
     var personalVisitCountLabel: String? = nil
     var allowsLoadedVisitCountFallback = true
     var showsTimestamp = true
-    var placeAuthors: [User] = []
     var showsProgress = true
 #if DEBUG
     @Environment(\.poiVisitCountPreviewStyle) private var visitCountPreviewStyle
@@ -714,11 +742,7 @@ struct FriendStoryNavigationHeader: View {
     private var authorIdentity: some View {
         Button(action: onAuthor) {
             HStack(spacing: showsPersonalVisitCount ? 10 : 8) {
-                if placeAuthors.count > 1, let author {
-                    FriendStoryPlaceAuthors(author: author, people: placeAuthors)
-                } else {
-                    FriendStoryAvatar(user: author, diameter: 32)
-                }
+                FriendStoryAvatar(user: author, diameter: 32)
                 if showsPersonalVisitCount {
                     friendVisitIdentity
                 } else {
@@ -852,7 +876,7 @@ struct FriendStoryNavigationHeader: View {
 
     @ViewBuilder
     private var personalVisitCount: some View {
-        if showsPersonalVisitCount,
+        if page.kind != .roadVideo, showsPersonalVisitCount,
            let label = personalVisitCountLabel ?? (allowsLoadedVisitCountFallback
                 ? personalVisitTotal.map({ $0 == 1 ? "1 visit" : "\($0) visits" }) : nil) {
             Group {
@@ -886,18 +910,31 @@ struct FriendStoryNavigationHeader: View {
     }
 
     private func currentVisitCountMark(_ number: String) -> some View {
+        POIVisitCountMark(number: number)
+            .frame(height: 40)
+    }
+}
+
+/// The same footprint tally in a story and in the owner's archive.
+struct POIVisitCountMark: View {
+    let number: String
+    var iconSize: CGFloat = 16
+    var numberSize: CGFloat = 18
+    var iconColor: Color = .white.opacity(0.72)
+    var numberColor: Color = .white.opacity(0.88)
+
+    var body: some View {
         HStack(alignment: .center, spacing: 4) {
             Image(systemName: "shoeprints.fill")
-                .font(.system(size: 16, weight: .regular))
-                .foregroundStyle(.white.opacity(0.72))
-            Text(number)
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(.white.opacity(0.88))
+                .font(.system(size: iconSize, weight: .regular))
+                .foregroundStyle(iconColor)
+            Text(verbatim: number)
+                .font(.system(size: numberSize, weight: .medium))
+                .foregroundStyle(numberColor)
         }
         .monospacedDigit()
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
-        .frame(height: 40)
     }
 }
 
@@ -1024,8 +1061,52 @@ private struct FriendStoryCompactPOICanvas<Content: View>: View {
     }
 }
 
-/// Only the person's compact POI preview changes. Native sheet expansion,
-/// the original place details and the outer post pager keep their ownership.
+/// One edge-to-edge media face at either detent. Road videos use a different
+/// authenticated player, but not a different card or place-control anchor.
+private struct FriendStoryPOIMediaFace<Content: View>: View {
+    let place: RatedPOI
+    let showsPlaceChrome: Bool
+    let chromePageID: String?
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ZStack {
+            content()
+            if showsPlaceChrome { FriendStoryPOIChrome(place: place) }
+        }
+        .poiChromePageAnchor(id: chromePageID)
+        .ignoresSafeArea(.container, edges: .bottom)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("friend-story.poi.preview")
+    }
+}
+
+/// Use the same POI video face for a story and for a direct archive tap. The
+/// caller supplies its authorized road, including a still-local recording.
+struct FriendStoryRoadMediaFace: View {
+    let place: RatedPOI
+    let road: RecordedRoad?
+    let isActive: Bool
+    var showsPlaceChrome = true
+    var chromePageID: String?
+    var onMediaTap: (() -> Void)?
+
+    var body: some View {
+        FriendStoryPOIMediaFace(place: place, showsPlaceChrome: showsPlaceChrome, chromePageID: chromePageID) {
+            if let road {
+                RecordedRoadVideo(road: road, isActive: isActive, onMediaTap: onMediaTap)
+                    .clipped()
+                    .accessibilityIdentifier("friend-story.road-video." + road.id.uuidString)
+            } else {
+                Color.black.overlay { Text("Video unavailable").foregroundStyle(.white.opacity(0.65)) }
+            }
+        }
+        .environment(\.experiencePOIPlaceHeader, { _ in
+            AnyView(POIStoryPlaceHeading(place: place, isRecordedRoad: true).allowsHitTesting(false))
+        })
+    }
+}
+
 struct FriendStoryPOIPreview: View {
     let place: RatedPOI
     let media: RatedPOI.Media
@@ -1048,7 +1129,7 @@ struct FriendStoryPOIPreview: View {
     }
 
     var body: some View {
-        ZStack {
+        FriendStoryPOIMediaFace(place: place, showsPlaceChrome: showsPlaceChrome, chromePageID: chromePageID) {
             Group {
                 if onMediaTap != nil || lightboxEnabled {
                     Button {
@@ -1067,16 +1148,7 @@ struct FriendStoryPOIPreview: View {
                 }
             }
             .accessibilityIdentifier("friend-story.poi.media.\(media.id.uuidString)")
-            // A same-place media run draws one fixed layer outside its pager.
-            // Standalone and neighboring places still own their own chrome.
-            if showsPlaceChrome { FriendStoryPOIChrome(place: place) }
         }
-        // Measure the full-bleed canvas, not its safe-area-constrained wrapper.
-        // The fixed place controls must reach the same bottom edge as the media.
-        .poiChromePageAnchor(id: chromePageID)
-        .ignoresSafeArea(.container, edges: .bottom)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("friend-story.poi.preview")
         .onChangeCompat(of: isLightboxPresented) { presented in
             childPresentationChanged?(childPresentationID, presented)
         }
@@ -1207,39 +1279,6 @@ struct StorySequenceProgressBar: View {
                         .frame(width: geometry.size.width * min(1, max(0, fraction)))
                 }
         }
-    }
-}
-
-/// Map-entry browsing keeps the current friend in front of the next people.
-/// Only this small stack animates; the bar and card keep their existing geometry.
-private struct FriendStoryPlaceAuthors: View {
-    let author: User
-    let people: [User]
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var queue: [User] {
-        guard let currentIndex = people.firstIndex(where: { $0.id == author.id }) else {
-            return [author] + Array(people.prefix(2))
-        }
-        return Array((people[currentIndex...] + people[..<currentIndex]).prefix(3))
-    }
-
-    var body: some View {
-        let visible = queue
-        ZStack(alignment: .leading) {
-            ForEach(Array(visible.enumerated()), id: \.element.id) { index, person in
-                FriendStoryAvatar(user: person, diameter: 32)
-                    .overlay(Circle().strokeBorder(Color(white: 0.12), lineWidth: 1.5))
-                    .scaleEffect(1 - CGFloat(index) * 0.12)
-                    .opacity(index == 0 ? 1 : 0.85)
-                    .offset(x: CGFloat(index) * 10, y: -CGFloat(index) * 2)
-                    .zIndex(Double(visible.count - index))
-                    .transition(.opacity)
-            }
-        }
-        .frame(width: 32 + CGFloat(max(0, visible.count - 1)) * 10, height: 40, alignment: .leading)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: author.id)
-        .accessibilityHidden(true)
     }
 }
 

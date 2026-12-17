@@ -1,22 +1,26 @@
 import SwiftUI
 
-/// Refined is the adopted Post layout. Earlier directions remain available in
-/// the debug comparison screen; POI and single-video cards keep their own UI.
+#if DEBUG
+/// Only the layout comparison screen overrides the shipping album presentation.
 enum PostSheetDesign: String, CaseIterable {
-    case original, refined, editorial, notebook
-}
-
-private struct PostSheetDesignKey: EnvironmentKey {
-    static let defaultValue: PostSheetDesign = .refined
+    case original, refined, editorial, notebook, album
 }
 
 extension EnvironmentValues {
-    var postSheetDesign: PostSheetDesign {
-        get { self[PostSheetDesignKey.self] }
-        set { self[PostSheetDesignKey.self] = newValue }
-    }
+    @Entry var postSheetDesign: PostSheetDesign = .album
+}
+#endif
+
+extension EnvironmentValues {
+    /// Extra media canvas below the normal Post content bounds, measured by its host.
+    @Entry var postAlbumBottomBleed: CGFloat = 0
+
+    /// Only the owner's selected published original uses the notebook's reading
+    /// column. Other pages, even when presented from here, keep their own layout.
+    @Entry var classicOwnerPostReader: UUID? = nil
 }
 
+#if DEBUG
 nonisolated enum PostEditorialRole {
     case author, caption, photos, actions
 }
@@ -282,3 +286,4 @@ struct PostNotebookPhotoLayout: Layout {
         return max(0, value)
     }
 }
+#endif

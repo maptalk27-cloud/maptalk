@@ -96,7 +96,7 @@ final class PublishComposerUITests: XCTestCase {
         field.typeText(name)
         app.buttons["Use this place"].tap()
         waitUntilGone(app.keyboards.firstMatch)
-        let save = app.buttons["Add to MyMap"]
+        let save = app.buttons["Save privately"]
         waitUntilHittable(save)
         save.tap()
         waitUntilHittable(app.buttons["maptalk.poi-feedback.skip"])
@@ -203,7 +203,7 @@ final class PublishComposerUITests: XCTestCase {
         XCTAssertEqual(landmark.value as? String, "Quiet garden corner")
         XCTAssertTrue(app.buttons["maptalk.place.add-media"].exists)
         XCTAssertTrue(library.isHittable)
-        XCTAssertTrue(app.buttons["Add to MyMap"].isEnabled,
+        XCTAssertTrue(app.buttons["Save privately"].isEnabled,
                       "A selected place can still be checked in without a photo or video")
         XCTAssertFalse(app.buttons["Retake"].exists,
                        "Cancelling the library must not leave a phantom imported attachment")
@@ -441,7 +441,7 @@ final class PublishComposerUITests: XCTestCase {
         XCTAssertFalse(publicChoice.frame.intersects(privateChoice.frame),
                        "Adjacent audience targets must not overlap")
         XCTAssertEqual(privateChoice.value as? String, "Selected")
-        XCTAssertTrue(app.buttons["Add to MyMap"].exists)
+        XCTAssertTrue(app.buttons["Save privately"].exists)
         publicChoice.tap()
         XCTAssertEqual(publicChoice.value as? String, "Selected")
         XCTAssertNotEqual(privateChoice.value as? String, "Selected")
@@ -450,7 +450,7 @@ final class PublishComposerUITests: XCTestCase {
                       "Both audience choices must remain visible after a selection")
         privateChoice.tap()
         XCTAssertEqual(privateChoice.value as? String, "Selected")
-        XCTAssertTrue(app.buttons["Add to MyMap"].exists)
+        XCTAssertTrue(app.buttons["Save privately"].exists)
         attachScreenshot(app, name: "POI audience is one directly tappable choice")
     }
 

@@ -4,7 +4,7 @@ import SwiftUI
 /// the native sheet edge follows the horizontal scroll position.
 enum ProfileCardPagingLayout {
     nonisolated static let poiFraction: CGFloat = 0.35
-    nonisolated static let postFraction: CGFloat = 0.48
+    nonisolated static let postFraction: CGFloat = 0.52
 
     static func fraction(for mode: ExperienceDetailView.Mode) -> CGFloat {
         if case .real = mode { return postFraction }

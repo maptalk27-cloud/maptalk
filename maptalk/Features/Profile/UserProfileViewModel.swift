@@ -5,7 +5,6 @@ import MapKit
 @MainActor
 final class UserProfileViewModel: ObservableObject {
     struct ProfileStats {
-        let following: Int
         let poi: Int
         let reels: Int
     }
@@ -85,7 +84,6 @@ final class UserProfileViewModel: ObservableObject {
 
     var stats: ProfileStats {
         ProfileStats(
-            following: environment.backend != nil ? 0 : (isCurrentUser ? min(PreviewData.sampleFriends.count, 88) : mockCount(seed: 41, base: 12, range: 72)),
             poi: footprints.count,
             reels: reels.count
         )
@@ -184,8 +182,12 @@ final class UserProfileViewModel: ObservableObject {
     var canEditProfile: Bool { isCurrentUser }
     var hasConnectedAccount: Bool { environment.backend != nil }
 
-    func explainUnavailableSocialActions() {
-        issue = "Chat and following aren't connected yet. You can view this person's public posts and map."
+    var messageRecipient: User? {
+        guard case let .friend(profile) = context, profile.id == user.id,
+              let backend = environment.backend else { return nil }
+        // Never treat the owner's Friend view, or an unverified display
+        // identity from a preview, as a real message recipient.
+        return backend.messageRecipient(for: profile.id)
     }
 
     func refreshFromBackend(force: Bool = true) async {
@@ -285,12 +287,6 @@ final class UserProfileViewModel: ObservableObject {
         return String(format: "Lat %.3f, Lon %.3f", coordinate.latitude, coordinate.longitude)
     }
 
-    private func mockCount(seed: Int, base: Int, range: Int) -> Int {
-        let total = user.id.uuidString.unicodeScalars.reduce(seed) { partial, scalar in
-            partial &+ Int(scalar.value)
-        }
-        return base + abs(total % max(range, 1))
-    }
 }
 
 extension UserMapViewModel.Context {

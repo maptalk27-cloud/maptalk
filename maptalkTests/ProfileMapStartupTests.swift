@@ -8,6 +8,40 @@ import Testing
 @Suite(.serialized)
 struct ProfileMapStartupTests {
     @Test
+    func onlyAConfirmedOtherAccountHasAProfileChatDestination() async {
+        let peer = User(id: UUID(), handle: "another-member", avatarURL: nil)
+        let owner = User(id: UUID(), handle: "owner", avatarURL: nil)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ProfileMapStartupURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let api = BackendAPI(baseURL: URL(string: "https://profile-chat-test.invalid")!, session: session)
+        let store = BackendStore(user: owner, api: api, storageDirectory: directory,
+                                 automaticallySync: false, observesConnectivity: false)
+        defer {
+            store.clearLocalMedia()
+            session.invalidateAndCancel()
+            ProfileMapStartupURLProtocol.install(nil)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let identity = Data("""
+        {"user":{"id":"\(peer.id)","handle":"confirmed-peer"}}
+        """.utf8)
+        let emptyPage = Data(#"{"items":[],"nextCursor":null}"#.utf8)
+        ProfileMapStartupURLProtocol.install { request in
+            request.respond(request.request.url?.path.hasSuffix("/memories") == true ? emptyPage : identity)
+        }
+        let env = AppEnvironment.connected(to: store)
+        let otherProfile = UserProfileViewModel(environment: env, context: .friend(peer))
+        #expect(otherProfile.messageRecipient == nil)
+        #expect(UserProfileViewModel(environment: env, context: .me).messageRecipient == nil)
+        #expect(UserProfileViewModel(environment: env, context: .friend(owner)).messageRecipient == nil)
+        await otherProfile.refreshFromBackend()
+        #expect(otherProfile.messageRecipient?.id == peer.id)
+        #expect(otherProfile.messageRecipient?.handle == "confirmed-peer")
+    }
+
+    @Test
     func ownMapStartsWithTheVisiblePublicProfileBeforeAnyNetworkResponse() throws {
         let context = makeContext()
         defer { context.finish() }

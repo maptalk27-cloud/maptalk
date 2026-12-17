@@ -9,6 +9,179 @@ import Testing
 @Suite(.serialized)
 struct BackendMapCacheTests {
     @Test(.timeLimit(.minutes(1)))
+    func correctingAPublicVisitReplacesOnlyThatMapEntryAndSurvivesAStaleRead() async throws {
+        let fixture = try MapCacheFixture()
+        defer { fixture.finish() }
+        var visit = fixture.poiMemory(publishedAt: Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970)))
+        visit.editRevision = 0
+        var sibling = fixture.poiMemory()
+        sibling.place = visit.place
+        try await fixture.seed(mine: [visit, sibling], feed: [visit, sibling])
+        let before = try #require(visit.place)
+        let directoryPin = POI(id: UUID(), name: "Next door",
+            coordinate: .init(latitude: 37.001, longitude: -122), category: .coffee)
+        var saved = visit
+        saved.place = .init(id: UUID(), sourceId: directoryPin.id, name: directoryPin.name, category: "coffee",
+                            coordinate: .init(latitude: 37.001, longitude: -122))
+        saved.feedback = .init(endorsement: "solid", comment: "")
+        saved.editRevision = 1
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let response = try encoder.encode(saved)
+        let path = "/v1/memories/\(visit.id.uuidString)/check-in"
+        MapCacheProtocol.install { op in
+            #expect(op.request.httpMethod == "PATCH")
+            #expect(op.request.url?.path == path)
+            op.respond(response)
+        }
+        var withdrawals: Set<UUID> = [], updates: Set<UUID> = []
+        let a = fixture.store.publicContentChanges.sink { withdrawals.formUnion($0) }
+        let b = fixture.store.updatedPublicCheckIns.sink { updates.formUnion($0) }
+        defer { a.cancel(); b.cancel() }
+        try await fixture.store.editCheckIn(visit, newPlace: directoryPin, visibility: "public", feeling: "solid")
+        #expect(withdrawals.isEmpty && updates == [visit.id])
+        fixture.replyMap([visit, sibling])
+        let result = try await fixture.store.loadMap(fixture.region)
+        #expect(result.pois.first { $0.id == before.id }?.checkIns.map(\.id) == [sibling.id])
+        #expect(result.pois.first { $0.id == saved.place?.id }?.checkIns.map(\.id) == [visit.id])
+        let reopened = fixture.makeStore()
+        #expect(await reopened.restoreCachedState())
+        #expect(reopened.ownedMemories[visit.id]?.place?.id == saved.place?.id)
+        #expect(reopened.ownedMemories[visit.id]?.feedback?.endorsement == "solid")
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func publicMapPreviewUsesOnlySuppliedAuthorizedVisitsAndPreparedMediaWithoutNetwork() async throws {
+        let fixture = try MapCacheFixture()
+        defer { fixture.finish() }
+        let mediaID = UUID()
+        let media = BackendMedia(id: mediaID, mimeType: "image/jpeg", byteCount: 3,
+            path: "/v1/media/\(mediaID.uuidString.lowercased())")
+        let visible = fixture.poiMemory(media: [media])
+        let place = try #require(visible.place)
+        var hidden = fixture.poiMemory(visibility: "private")
+        var pending = fixture.poiMemory(moderation: "local_pending")
+        var deleted = fixture.poiMemory()
+        let blockedOwner = BackendUser(id: UUID(), handle: "blocked_preview")
+        var blocked = fixture.poiMemory(owner: blockedOwner)
+        var unsupplied = fixture.poiMemory()
+        hidden.place = place
+        pending.place = place
+        deleted.place = place
+        blocked.place = place
+        unsupplied.place = place
+        let otherPlace = fixture.poiMemory()
+        let nonPOI = fixture.memory(latitude: 37)
+        let all = [visible, hidden, pending, deleted, blocked, unsupplied, otherPlace, nonPOI]
+        let state = BackendLocalState(ownerID: fixture.owner.id, server: fixture.api.baseURL.absoluteString,
+            user: fixture.owner, mine: all.filter { $0.ownerId == fixture.owner.id }, feed: all,
+            deleted: [deleted.id], blocked: [blockedOwner.id])
+        try await BackendLocalStateDisk(directory: fixture.directory).save(state, revision: 0)
+        #expect(await fixture.store.restoreCachedState())
+        MapCacheProtocol.install { operation in
+            #expect(operation.request.url?.path == media.path)
+            operation.respond(Data([1, 2, 3]))
+        }
+        let prepared = try await fixture.store.ensureMedia(for: [visible.id])
+        let expectedMedia = try #require(prepared.pois.first?.checkIns.first?.media.first)
+        var supplied = fixture.mapPlace(all.filter { $0.id != unsupplied.id } + [visible], at: place)
+        supplied.checkIns.append(.init(id: UUID(), userId: fixture.owner.id, createdAt: .now))
+        MapCacheProtocol.install { _ in Issue.record("Immediate map preview must not request any metadata or media") }
+
+        let preview = try #require(fixture.store.publicMapPlacePreview(supplied))
+        #expect(preview.checkIns.map(\.id) == [visible.id])
+        #expect(preview.checkIns.first?.media == [expectedMedia])
+        #expect(preview.poi.name == place.name)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func publicMapPreviewIsNewestTwelveAndNeverBecomesAnAuthoritativeHistoryPage() async throws {
+        let fixture = try MapCacheFixture()
+        defer { fixture.finish() }
+        let place = try #require(fixture.poiMemory().place)
+        let now = Date.now
+        let records = (0..<16).map { index in
+            var record = fixture.poiMemory(publishedAt: now.addingTimeInterval(-Double(index + 1) * 3_600))
+            record.place = place
+            return record
+        }
+        var unsupplied = fixture.poiMemory()
+        unsupplied.place = place
+        try await fixture.seed(mine: records + [unsupplied], feed: records + [unsupplied])
+        let supplied = fixture.mapPlace(Array(records.reversed()), at: place)
+        MapCacheProtocol.install { _ in Issue.record("Preview must be synchronous and network-free") }
+        let preview = try #require(fixture.store.publicMapPlacePreview(supplied))
+        #expect(preview.checkIns.map(\.id) == records.prefix(12).map(\.id))
+        #expect(!preview.checkIns.contains { $0.id == unsupplied.id })
+
+        let authoritative = fixture.page([unsupplied], nextCursor: "earlier")
+        MapCacheProtocol.install { operation in
+            #expect(operation.request.url?.path == "/v1/places/\(place.id.uuidString)/memories")
+            let query = URLComponents(url: operation.request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            #expect(query?.first { $0.name == "cursor" } == nil)
+            #expect(query?.first { $0.name == "limit" }?.value == "12")
+            operation.respond(authoritative)
+        }
+        let history = try await fixture.store.loadPlaceHistory(placeID: place.id, includeVideos: false)
+        #expect(history.place?.checkIns.map(\.id) == [unsupplied.id])
+        #expect(history.nextCursor == "earlier", "A partial map preview must not claim complete place history")
+        #expect(fixture.store.feedRecords.value.count == 17)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func coldHomePinCanLoadAVisitorsHistoryWithoutPublishingItsOwnersPrivateVisit() async throws {
+        let fixture = try MapCacheFixture()
+        defer { fixture.finish() }
+        let mine = fixture.poiMemory(visibility: "private")
+        let place = try #require(mine.place)
+        var other = fixture.poiMemory(owner: .init(id: UUID(), handle: "visitor"))
+        other.place = place
+        try await fixture.seed(mine: [mine], feed: [])
+        let local = try #require(fixture.store.archive.privatePOIs.first { $0.id == place.id })
+        #expect(fixture.store.publicMapPlacePreview(local) == nil)
+
+        // Even if the server includes the owner's private visit alongside a
+        // public visitor, the public card must not use it as a public memory.
+        let result = fixture.page([other, mine])
+        MapCacheProtocol.install { operation in
+            #expect(operation.request.httpMethod == "GET")
+            #expect(operation.request.url?.path == "/v1/places/\(place.id.uuidString)/memories")
+            operation.respond(result)
+        }
+        let history = try await fixture.store.loadPlaceHistory(placeID: place.id, includeVideos: false)
+        #expect(history.place?.checkIns.map(\.id) == [other.id])
+        #expect(fixture.store.archive.privatePOIs.flatMap(\.checkIns).map(\.id) == [mine.id])
+        #expect(fixture.store.feedRecords.value.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func publicMapPreviewRejectsRevokedRecordsAndInactiveAccount() async throws {
+        let fixture = try MapCacheFixture()
+        defer { fixture.finish() }
+        let visible = fixture.poiMemory()
+        var survivor = fixture.poiMemory()
+        survivor.place = visible.place
+        try await fixture.seed(mine: [visible, survivor], feed: [visible, survivor])
+        let supplied = fixture.mapPlace([visible, survivor], at: try #require(visible.place))
+        #expect(fixture.store.publicMapPlacePreview(supplied)?.checkIns.count == 2)
+        MapCacheProtocol.install { operation in
+            #expect(operation.request.httpMethod == "DELETE")
+            operation.respond(Data("{}".utf8))
+        }
+        try await fixture.store.deletePost(memoryID: visible.id, refreshAfterward: false)
+        MapCacheProtocol.install { _ in Issue.record("Revalidating a preview must not fetch") }
+        #expect(fixture.store.publicMapPlacePreview(supplied)?.checkIns.map(\.id) == [survivor.id])
+        fixture.replyMap([])
+        _ = try await fixture.store.loadMap(fixture.region)
+        #expect(fixture.store.excludedMapMemoryIDs.contains(survivor.id))
+        MapCacheProtocol.install { _ in Issue.record("A stale tapped map source must not refetch or revive excluded records") }
+        #expect(fixture.store.publicMapPlacePreview(supplied) == nil)
+        fixture.store.clearLocalMedia()
+        #expect(!fixture.store.isActive)
+        #expect(fixture.store.publicMapPlacePreview(supplied) == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
     func selectedAuthorizedHistoricalPostKeepsItsMarkerButNeverRestoresUnselectedOrWithdrawnPosts() async throws {
         let fixture = try MapCacheFixture()
         defer { fixture.finish() }
@@ -161,6 +334,72 @@ struct BackendMapCacheTests {
         }
         try await fixture.store.loadMorePosts()
         #expect(fixture.store.postFeedRecords.value.count == 3)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func readerRechecksOnEachOpeningAndDoesNotRestoreForeignPostsFromDisk() async throws {
+        let fixture = try MapCacheFixture()
+        defer { fixture.finish() }
+        let author = BackendUser(id: UUID(), handle: "friend")
+        let own = fixture.memory(latitude: 37)
+        let post = fixture.memory(latitude: 37, visibility: "friends", author: author)
+        try await fixture.seed(mine: [own], feed: [post, own])
+        #expect(fixture.store.cachedRecords(for: [post.id]).isEmpty)
+        #expect(fixture.store.cachedRecords(for: [own.id]).count == 1)
+        let page = fixture.page([post])
+        MapCacheProtocol.install { $0.respond(page) }
+        try await fixture.store.refreshPosts()
+        #expect(fixture.store.postFeedRecords.value.map(\.id) == [post.id])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let encoded = try encoder.encode(post)
+        MapCacheProtocol.install { $0.respond(encoded) }
+        #expect(try await fixture.store.authorizeSharedPost(post.id, ownerID: author.id))
+        MapCacheProtocol.install { $0.respond(Data(), status: 404) }
+        #expect(try await !fixture.store.authorizeSharedPost(post.id, ownerID: author.id))
+        #expect(fixture.store.cachedRecords(for: [post.id]).isEmpty)
+        #expect(fixture.store.postFeedRecords.value.isEmpty)
+        #expect(try await fixture.store.authorizeSharedPost(own.id, ownerID: fixture.owner.id))
+        MapCacheProtocol.install { $0.respond(encoded) }
+        #expect(try await fixture.store.authorizeSharedPost(post.id, ownerID: author.id))
+        #expect(fixture.store.cachedRecords(for: [post.id]).count == 1)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func publishedBubbleUsesConfirmedOwnerOrThisViewersOpeningNotTheFeedHint() async throws {
+        let fixture = try MapCacheFixture()
+        defer { fixture.finish() }
+        var own = fixture.memory(latitude: 37)
+        let mine = MapPostInlineBubble(offset: 0, memberIds: [UUID()])
+        own.inlineBubbles = [mine]
+        try await fixture.seed(mine: [own], feed: [])
+        var myCard = try #require(fixture.store.cachedSnapshot(for: [own.id]).reels.first)
+        myCard.inlineBubbles = nil  // an older list/compact projection
+        #expect(PublishedPostBubbleAccess.parent(for: myCard, backend: fixture.store, grant: nil, snapshot: nil)?.inlineBubbles == [mine])
+        #expect(PublishedPostBubbleAccess.parent(for: myCard, backend: nil, grant: nil, snapshot: nil) == nil)
+        #expect(PublishedPostBubbleAccess.parent(for: myCard, backend: fixture.store, grant: nil,
+                                                 snapshot: .init(id: UUID(), owner: own.ownerId)) == nil)
+
+        let friend = BackendUser(id: UUID(), handle: "friend")
+        var authorized = fixture.memory(latitude: 37, visibility: "friends", author: friend)
+        let visible = MapPostInlineBubble(offset: 1, memberIds: [UUID()])
+        authorized.inlineBubbles = [visible]
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(authorized)
+        MapCacheProtocol.install { $0.respond(data) }
+        let row = try #require(try await fixture.store.readSharedPostForOpening(authorized.id, ownerID: friend.id))
+        let grant = PublishedPostReadGrant(backend: fixture.store, row: row)
+        var friendCard = try #require(fixture.store.cachedSnapshot(for: [row.id], publicOnly: true).reels.first)
+        friendCard.inlineBubbles = nil
+        #expect(PublishedPostBubbleAccess.parent(for: friendCard, backend: fixture.store, grant: grant, snapshot: nil)?.inlineBubbles == [visible])
+        friendCard.inlineBubbles = [mine] // stale author or feed summary is never an access grant
+        #expect(PublishedPostBubbleAccess.parent(for: friendCard, backend: fixture.store, grant: nil, snapshot: nil) == nil)
+        #expect(PublishedPostBubbleAccess.parent(for: friendCard, backend: fixture.makeStore(), grant: grant, snapshot: nil) == nil)
+        var hidden = row
+        hidden.inlineBubbles = nil
+        #expect(PublishedPostBubbleAccess.parent(for: friendCard, backend: fixture.store,
+                                                 grant: .init(backend: fixture.store, row: hidden), snapshot: nil) == nil)
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -592,19 +831,59 @@ struct BackendMapCacheTests {
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func legacyCachedExpiryUsesPublicationBased72HoursWithoutDeletingHistory() async throws {
+    func legacySeventyTwoHourCacheExpiresAtOneDayWithoutDeletingHistory() async throws {
         let fixture = try MapCacheFixture()
         defer { fixture.finish() }
-        let recent = fixture.memory(latitude: 37, publishedAt: .now.addingTimeInterval(-48 * 3_600))
-        let expired = fixture.memory(latitude: 37, publishedAt: .now.addingTimeInterval(-80 * 3_600))
-        try await fixture.seed(mine: [recent, expired], feed: [recent, expired])
+        let now = Date.now
+        let recent = fixture.memory(latitude: 37, publishedAt: now.addingTimeInterval(-12 * 3_600), lifetime: 72 * 3_600)
+        let boundary = fixture.memory(latitude: 37, publishedAt: now.addingTimeInterval(-24 * 3_600), lifetime: 72 * 3_600)
+        let expired = fixture.memory(latitude: 37, publishedAt: now.addingTimeInterval(-48 * 3_600), lifetime: 72 * 3_600)
+        try await fixture.seed(mine: [recent, boundary, expired], feed: [recent, boundary, expired])
         let projected = try #require(fixture.store.archive.privateReels.first { $0.id == recent.id })
-        #expect(StoryReadKeys.freshWindow == 72 * 3_600)
+        let boundaryProjection = try #require(fixture.store.archive.privateReels.first { $0.id == boundary.id })
+        #expect(StoryReadKeys.freshWindow == 24 * 3_600)
         #expect(projected.expiresAt == recent.publishedAt!.addingTimeInterval(StoryReadKeys.freshWindow))
-        #expect(recent.expiresAt < .now, "Fixture must contain the legacy 24-hour expiry")
+        #expect(boundary.expiresAt > now && expired.expiresAt > now,
+                "The old cached 72-hour server deadline must not keep yesterday's stories alive")
+        #expect(!StoryReadKeys.isActive(boundaryProjection, asOf: now))
         fixture.failMap()
         #expect(try await fixture.store.loadMap(fixture.region).reels.map(\.id) == [recent.id])
-        #expect(fixture.store.archive.privateReels.count == 2)
+        #expect(fixture.store.archive.privateReels.count == 3)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func serverSeventyTwoHourExpiryCannotExtendRecentStoriesButDurablePostsRemain() async throws {
+        let fixture = try MapCacheFixture()
+        defer { fixture.finish() }
+        let now = Date(timeIntervalSince1970: Date.now.timeIntervalSince1970.rounded(.down))
+        let recent = fixture.poiMemory(publishedAt: now.addingTimeInterval(-24 * 3_600 + 1), lifetime: 72 * 3_600)
+        let boundary = fixture.poiMemory(publishedAt: now.addingTimeInterval(-24 * 3_600), lifetime: 72 * 3_600)
+        let yesterday = fixture.poiMemory(publishedAt: now.addingTimeInterval(-48 * 3_600), lifetime: 72 * 3_600)
+        let oldPost = fixture.memory(latitude: 37, publishedAt: now.addingTimeInterval(-48 * 3_600), lifetime: 72 * 3_600)
+        let records = [recent, boundary, yesterday, oldPost]
+        fixture.replyRefresh(records)
+        try await fixture.store.refresh()
+
+        let stories = FriendStoryFeed.groups(reals: fixture.store.feedReels.value,
+            ratedPOIs: fixture.store.feedPOIs.value, backendRecords: fixture.store.feedRecords.value,
+            userProvider: { _ in nil }, now: now)
+        #expect(stories.flatMap(\.pages).map(\.memoryID) == [recent.id])
+        #expect(stories.first?.pages.first?.expiresAt == recent.activityDate.addingTimeInterval(24 * 3_600))
+        #expect(boundary.expiresAt > now && yesterday.expiresAt > now)
+        #expect(!StoryReadKeys.isFresh(boundary.activityDate, asOf: now))
+        #expect(Set(fixture.store.archive.privatePOIs.flatMap(\.checkIns).map(\.id)) == [recent.id, boundary.id, yesterday.id])
+
+        let posts = fixture.page([oldPost])
+        MapCacheProtocol.install { operation in
+            #expect(operation.request.url?.path == "/v1/posts")
+            operation.respond(posts)
+        }
+        try await fixture.store.refreshPosts()
+        #expect(fixture.store.postFeedRecords.value.map(\.id) == [oldPost.id])
+        #expect(fixture.store.postFeedReels.value.map(\.id) == [oldPost.id])
+        #expect(FriendStoryFeed.postGroups(reals: fixture.store.postFeedReels.value,
+            backendRecords: fixture.store.postFeedRecords.value, userProvider: { _ in nil }, now: now)
+            .flatMap(\.pages).map(\.memoryID) == [oldPost.id])
     }
 }
 
@@ -639,19 +918,31 @@ private final class MapCacheFixture {
     }
 
     func memory(latitude: Double, publishedAt: Date = .now, visibility: String = "public",
-                moderation: String = "approved") -> BackendMemory {
-        BackendMemory(id: UUID(), ownerId: owner.id, owner: owner, kind: "reel", visibility: visibility,
+                moderation: String = "approved", lifetime: TimeInterval = 86_400, author: BackendUser? = nil) -> BackendMemory {
+        let author = author ?? owner
+        return BackendMemory(id: UUID(), ownerId: author.id, owner: author, kind: "reel", visibility: visibility,
                       location: .init(latitude: latitude, longitude: -122), caption: "Cached post", place: nil,
                       media: [], createdAt: publishedAt.addingTimeInterval(-86_400), publishedAt: publishedAt,
-                      expiresAt: publishedAt.addingTimeInterval(86_400), moderationStatus: moderation)
+                      expiresAt: publishedAt.addingTimeInterval(lifetime), moderationStatus: moderation)
     }
 
-    func poiMemory(publishedAt: Date = .now, media: [BackendMedia] = []) -> BackendMemory {
+    func poiMemory(publishedAt: Date = .now, media: [BackendMedia] = [], lifetime: TimeInterval = 86_400,
+                   visibility: String = "public", moderation: String = "approved", owner: BackendUser? = nil) -> BackendMemory {
         let coordinate = BackendCoordinate(latitude: 37, longitude: -122)
-        return BackendMemory(id: UUID(), ownerId: owner.id, owner: owner, kind: "poi", visibility: "public",
+        let author = owner ?? self.owner
+        return BackendMemory(id: UUID(), ownerId: author.id, owner: author, kind: "poi", visibility: visibility,
             location: coordinate, caption: "", place: .init(id: UUID(), sourceId: nil, name: "Cached café",
                 category: "coffee", coordinate: coordinate), media: media, createdAt: publishedAt,
-            publishedAt: publishedAt, expiresAt: publishedAt.addingTimeInterval(86_400), moderationStatus: "approved")
+            publishedAt: publishedAt, expiresAt: publishedAt.addingTimeInterval(lifetime), moderationStatus: moderation)
+    }
+
+    func mapPlace(_ records: [BackendMemory], at place: BackendPlace) -> RatedPOI {
+        RatedPOI(poi: .init(id: place.id, name: "Supplied map label",
+            coordinate: .init(latitude: place.coordinate.latitude, longitude: place.coordinate.longitude), category: .coffee),
+            highlight: nil, secondary: nil, media: [], checkIns: records.map {
+                .init(id: $0.id, userId: $0.ownerId, createdAt: $0.createdAt, publishedAt: $0.publishedAt)
+            }, comments: [], endorsements: .init(hype: 0, solid: 0, meh: 0, questionable: 0),
+            tags: [], isFavoritedByCurrentUser: false, favoritesCount: 0)
     }
 
     func page(_ items: [BackendMemory], nextCursor: String? = nil) -> Data {

@@ -940,7 +940,7 @@ final class BackendAccountController: ObservableObject {
             let store = environment?.backend ?? pendingStore
             signOutIssue = store?.pendingPublications.isEmpty == true
                 ? "A deletion is waiting to sync. Connect to the internet before signing out."
-                : "Some memories are waiting to upload. Upload them or delete them from MyMap before signing out."
+                : "Some memories are waiting to upload. Upload them or delete them from your profile before signing out."
             return
         }
         do {

@@ -9,11 +9,9 @@ final class ExperienceSheetGestureUITests: XCTestCase {
 
     @MainActor
     func testVideoMiddlePullCollapsesMapCardAndHorizontalPagingStillWorks() throws {
-        let app = launchDemo()
+        let app = launchDemo(archiveComponent: true)
         defer { app.terminate() }
-        let myMap = app.tabBars.buttons["MyMap"]
-        XCTAssertTrue(myMap.waitForExistence(timeout: 8))
-        myMap.tap()
+        app.enterArchiveComponentHarness()
 
         let record = app.buttons["mymap.list-record.00000000-0000-0000-0000-000000009118"]
         XCTAssertTrue(record.waitForExistence(timeout: 5))
@@ -56,11 +54,9 @@ final class ExperienceSheetGestureUITests: XCTestCase {
 
     @MainActor
     func testPhotoMiddlePullCollapsesMapCard() throws {
-        let app = launchDemo()
+        let app = launchDemo(archiveComponent: true)
         defer { app.terminate() }
-        let myMap = app.tabBars.buttons["MyMap"]
-        XCTAssertTrue(myMap.waitForExistence(timeout: 8))
-        myMap.tap()
+        app.enterArchiveComponentHarness()
         let record = app.buttons["mymap.list-record.00000000-0000-0000-0000-000000009122"]
         XCTAssertTrue(record.waitForExistence(timeout: 5))
         for _ in 0..<3 where !record.isHittable { app.swipeUp() }
@@ -161,10 +157,10 @@ final class ExperienceSheetGestureUITests: XCTestCase {
     }
 
     @MainActor
-    private func launchDemo() -> XCUIApplication {
+    private func launchDemo(archiveComponent: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        app.launch()
+        if archiveComponent { app.launchArchiveComponentHarness() } else { app.launch() }
         return app
     }
 

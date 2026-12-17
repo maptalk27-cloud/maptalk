@@ -404,6 +404,34 @@ private struct JourneyMapMarker: View {
 }
 
 
+/// Geometry belongs to the POI's activity, not its glyph or unread state.
+enum HomePOIMarkerMetrics: Equatable {
+    case recent(isSelected: Bool)
+    case footprint(isExpanded: Bool, isSelected: Bool)
+
+    var bodySize: CGFloat {
+        switch self {
+        case let .recent(selected): selected ? 48 : 44
+        case let .footprint(expanded, selected): selected ? 32 : (expanded ? 28 : 12)
+        }
+    }
+
+    var ringSize: CGFloat {
+        switch self {
+        case .recent: bodySize + 12
+        case let .footprint(expanded, selected): expanded || selected ? bodySize + 5 : bodySize
+        }
+    }
+
+    func peopleBadge(_ count: Int) -> String? {
+        guard count > 1 else { return nil }
+        switch self {
+        case .recent: return String(count)
+        case .footprint: return count > 9 ? "9+" : String(count)
+        }
+    }
+}
+
 private struct POICategoryMarker: View {
     let category: POICategory
     let count: Int
@@ -437,8 +465,8 @@ private struct POICategoryMarker: View {
             }
             .frame(width: ringSize + 8, height: ringSize + 8)
 
-            if showsCount, count > 1 {
-                Text("\(count)")
+            if showsCount, let badge = metrics.peopleBadge(count) {
+                Text(verbatim: badge)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 6)
@@ -463,12 +491,11 @@ private struct POICategoryMarker: View {
         isSelected ? 2.8 : 2.4
     }
 
-    private var markerSize: CGFloat {
-        isSelected ? 48 : 44
-    }
+    private var metrics: HomePOIMarkerMetrics { .recent(isSelected: isSelected) }
+    private var markerSize: CGFloat { metrics.bodySize }
 
     private var ringSize: CGFloat {
-        markerSize + 12
+        metrics.ringSize
     }
 }
 

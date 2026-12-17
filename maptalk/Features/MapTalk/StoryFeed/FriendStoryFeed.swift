@@ -11,7 +11,7 @@ struct FriendStoryMediaDescriptor: Identifiable, Hashable {
 /// One original Reel card or one exact POI visit slice. Identity never depends on
 /// a download completing, a caption edit, or the viewer's current map viewport.
 struct FriendStoryPage: Identifiable {
-    enum Kind { case reelCard, poiMedia, poiLocationOnly }
+    enum Kind { case reelCard, poiMedia, poiLocationOnly, roadVideo }
     enum Content {
         case reel(RealPost)
         case poi(RatedPOI, RatedPOI.CheckIn, RatedPOI.Media?)
@@ -33,21 +33,6 @@ struct FriendStoryPage: Identifiable {
         if lhs.publishedAt != rhs.publishedAt { return lhs.publishedAt > rhs.publishedAt }
         if lhs.memoryID != rhs.memoryID { return lhs.memoryID.uuidString > rhs.memoryID.uuidString }
         return lhs.id > rhs.id
-    }
-
-    /// Map-place browsing runs from the latest visit toward older visits.
-    /// The source order inside one visit is publication order, not a media-ID
-    /// sort and not a reversed photo/video sequence.
-    static func newestVisitOrder(_ pages: [Self]) -> [Self] {
-        pages.enumerated().sorted { lhs, rhs in
-            if lhs.element.publishedAt != rhs.element.publishedAt {
-                return lhs.element.publishedAt > rhs.element.publishedAt
-            }
-            if lhs.element.memoryID != rhs.element.memoryID {
-                return lhs.element.memoryID.uuidString > rhs.element.memoryID.uuidString
-            }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
     }
 
     /// Availability is not proof of viewing. The UI marks read only after the
@@ -84,6 +69,7 @@ struct FriendStoryPage: Identifiable {
     }
 
     var discussionTarget: BackendCommentTarget {
+        if kind == .roadVideo { return .memory(memoryID) }
         switch content {
         case .reel: return .memory(memoryID)
         case let .poi(rated, _, _): return .place(rated.id)
@@ -158,61 +144,84 @@ struct FriendStoryGroup: Identifiable {
     }
 }
 
-/// The people feed uses feed membership; a map entry uses its exact authorized
-/// place scope. Cached media never adds records outside either source.
+/// The people feed uses feed membership. Cached media never adds records
+/// outside that source; place history belongs to its separate public window.
 @MainActor
 enum FriendStoryFeed {
-    /// The tapped map projection is an independent, exact visible scope. The
-    /// global feed can lag behind it; neither unread ranking nor unrelated
-    /// cached records may choose this place's three displayed authors.
-    static func mapPlaceGroups(for place: RatedPOI, backendRecords: [BackendMemory]? = nil,
-                               viewedKeys: Set<String> = [], userProvider: (UUID) -> User?,
-                               now: Date = .now) -> [FriendStoryGroup] {
-        let visibleIDs = Set(place.checkIns.map(\.id))
-        let records = backendRecords?.filter {
-            visibleIDs.contains($0.id) && $0.kind == "poi" && $0.place?.id == place.id
-        }
-        let candidates = groups(reals: [], ratedPOIs: [place], backendRecords: records,
-            viewedKeys: viewedKeys, userProvider: userProvider, now: now).sorted {
-                if $0.latestTimestamp != $1.latestTimestamp { return $0.latestTimestamp > $1.latestTimestamp }
-                return $0.authorID.uuidString < $1.authorID.uuidString
-            }
-        guard let first = candidates.first else { return [] }
-        return placeGroups(in: candidates, placeID: place.id, entryAuthorID: first.authorID, now: now)
+    /// The only archive supplement allowed in the home people rail. This
+    /// never changes the server feed or the audience of the source record.
+    struct OwnRoads {
+        let viewerID: UUID
+        let records: [BackendMemory]
+    }
+    /// In-memory adapter for the people pager only. These are never directory
+    /// POIs, map pins, visits in someone's archive, or network publications.
+    static func roadStoryPlaces(_ roads: [RecordedRoad]) -> [RatedPOI] {
+        roads.compactMap { roadStoryPlace($0) }
     }
 
-    /// A map pin owns only the current place and the people its avatar stack
-    /// can show. Filtering preserves the original author/page order; it never
-    /// pulls separated visits together or invents a new chronological order.
-    static func placeGroups(in groups: [FriendStoryGroup], placeID: UUID,
-                            entryAuthorID: UUID, now: Date = .now) -> [FriendStoryGroup] {
-        let candidates = groups.compactMap { group -> FriendStoryGroup? in
-            let pages = group.pages.filter { page in
-                guard case let .poi(place, _, _) = page.content else { return false }
-                return place.id == placeID && page.expiresAt > now
-                    && StoryReadKeys.isFresh(page.publishedAt, asOf: now)
+    static func roadStoryPlace(_ road: RecordedRoad) -> RatedPOI? {
+        guard !road.coordinates.isEmpty else { return nil }
+        let center = road.coordinates[road.coordinates.count / 2]
+        let media = road.videoURL.map { [RatedPOI.Media(id: road.id, kind: .video(url: $0, poster: nil))] } ?? []
+        let visit = RatedPOI.CheckIn(id: road.id, userId: road.ownerID, createdAt: road.createdAt, media: media)
+        return RatedPOI(poi: POI(id: road.id, name: road.title, coordinate: center, category: .other),
+                        highlight: nil, secondary: nil, media: media, checkIns: [visit],
+                        comments: [], endorsements: .init(hype: 0, solid: 0, meh: 0, questionable: 0),
+                        tags: [], isFavoritedByCurrentUser: false, favoritesCount: 0)
+    }
+
+    /// A line tap selects one authorized recording, not the author's latest
+    /// feed page. Only the owner's map keeps recordings beyond the rail window.
+    static func mapRoadGroup(for road: RecordedRoad, record: BackendMemory?, viewerID: UUID,
+                             user: User?, now: Date = .now) -> FriendStoryGroup? {
+        guard var place = roadStoryPlace(road), var visit = place.checkIns.first else { return nil }
+        let own = road.ownerID == viewerID
+        var expires = own ? Date.distantFuture : StoryReadKeys.expiresAt(forActivityAt: road.createdAt)
+        let descriptors: [FriendStoryMediaDescriptor]
+        if let record {
+            guard record.id == road.id, record.kind == "road", record.ownerId == road.ownerID,
+                  record.owner.id == record.ownerId, record.media.count == 1, let video = record.media.first,
+                  video.mimeType.hasPrefix("video/") else { return nil }
+            let shared = record.visibility == "public" && (record.moderationStatus == nil || record.moderationStatus == "approved")
+            if !own {
+                guard shared else { return nil }
+                expires = min(record.expiresAt, StoryReadKeys.expiresAt(forActivityAt: record.activityDate))
             }
-            return pages.isEmpty ? nil : group.replacingPages(pages)
+            visit.ownerOnly = !shared
+            visit.createdAt = record.createdAt
+            visit.publishedAt = record.publishedAt
+            descriptors = [.init(id: video.id, kind: .video)]
+        } else {
+            guard road.videoURL != nil else { return nil }
+            descriptors = visit.media.map(descriptor)
         }
-        guard candidates.contains(where: { $0.authorID == entryAuthorID }) else { return [] }
-        let others = candidates.lazy.map(\.authorID).filter { $0 != entryAuthorID }.prefix(2)
-        let authors = Set([entryAuthorID] + Array(others))
-        return candidates.filter { authors.contains($0.authorID) }
+        guard expires > now else { return nil }
+        place.checkIns = [visit]
+        return .init(authorID: road.ownerID,
+            user: user.flatMap { $0.id == road.ownerID ? $0 : nil }
+                ?? record.map { User(id: $0.ownerId, handle: $0.owner.handle, avatarURL: nil) },
+            pages: poiPages(place, checkIn: visit, descriptors: descriptors, expiresAt: expires,
+                            mediaKind: .roadVideo, usesRoadIdentity: own))
     }
 
     static func groups(
         reals: [RealPost],
         ratedPOIs: [RatedPOI],
+        roadPlaces: [RatedPOI] = [],
         backendRecords: [BackendMemory]? = nil,
+        ownRoads: OwnRoads? = nil,
         viewedKeys: Set<String> = [],
         userProvider: (UUID) -> User?,
         now: Date = .now
     ) -> [FriendStoryGroup] {
         let pages: [FriendStoryPage]
-        if let backendRecords {
-            pages = backendPages(records: backendRecords, reals: reals, ratedPOIs: ratedPOIs, now: now)
+        if backendRecords != nil || ownRoads != nil {
+            pages = backendPages(records: backendRecords ?? [], reals: reals,
+                ratedPOIs: ratedPOIs + roadPlaces, now: now, ownRoads: ownRoads)
         } else {
-            pages = projectedPages(reals: reals, ratedPOIs: ratedPOIs, now: now)
+            pages = projectedPages(reals: reals, ratedPOIs: ratedPOIs + roadPlaces,
+                roadIDs: Set(roadPlaces.map(\.id)), now: now)
         }
         return makeGroups(pages: pages, backendRecords: backendRecords,
             viewedKeys: viewedKeys, userProvider: userProvider, postHistory: false)
@@ -272,7 +281,9 @@ enum FriendStoryFeed {
         return false
     }
 
-    private static func projectedPages(reals: [RealPost], ratedPOIs: [RatedPOI], now: Date) -> [FriendStoryPage] {
+    private static func projectedPages(
+        reals: [RealPost], ratedPOIs: [RatedPOI], roadIDs: Set<UUID>, now: Date
+    ) -> [FriendStoryPage] {
         var pages: [FriendStoryPage] = []
         var seenRecords = Set<UUID>()
         for real in reals where real.visibility != .privateOnly && StoryReadKeys.isActive(real, asOf: now) {
@@ -283,8 +294,10 @@ enum FriendStoryFeed {
         for rated in ratedPOIs {
             for checkIn in rated.checkIns where StoryReadKeys.isFresh(checkIn.activityDate, asOf: now) {
                 guard seenRecords.insert(checkIn.id).inserted else { continue }
+                let isRoad = roadIDs.contains(checkIn.id)
                 pages += poiPages(rated, checkIn: checkIn, descriptors: checkIn.media.map(descriptor),
-                    expiresAt: StoryReadKeys.expiresAt(forActivityAt: checkIn.activityDate))
+                    expiresAt: StoryReadKeys.expiresAt(forActivityAt: checkIn.activityDate),
+                    mediaKind: isRoad ? .roadVideo : .poiMedia)
             }
         }
         return pages
@@ -292,7 +305,7 @@ enum FriendStoryFeed {
 
     private static func backendPages(
         records: [BackendMemory], reals: [RealPost], ratedPOIs: [RatedPOI], now: Date,
-        postHistory: Bool = false
+        postHistory: Bool = false, ownRoads: OwnRoads? = nil
     ) -> [FriendStoryPage] {
         let realLookup = Dictionary(reals.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let placeLookup = Dictionary(ratedPOIs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -301,10 +314,19 @@ enum FriendStoryFeed {
         }, uniquingKeysWith: { first, _ in first })
         var seenRecords = Set<UUID>()
         var pages: [FriendStoryPage] = []
-        for record in records {
+        let mine = ownRoads?.records.filter {
+            $0.kind == "road" && $0.ownerId == ownRoads?.viewerID && $0.owner.id == $0.ownerId
+                && placeLookup[$0.id] != nil && StoryReadKeys.isFresh($0.activityDate, asOf: now)
+        } ?? []
+        let mineIDs = Set(mine.map(\.id))
+        // Prefer the owner's current archive/outbox over a stale public copy.
+        // Foreign rows are eligible exclusively through the public feed.
+        for record in (mine.isEmpty ? records : mine + records) {
             let publication = record.publishedAt ?? record.createdAt
-            guard record.visibility == "public",
-                  record.moderationStatus == nil || record.moderationStatus == "approved",
+            let myRoad = record.kind == "road" && record.ownerId == ownRoads?.viewerID && mineIDs.contains(record.id)
+            let shared = (record.visibility == "public" || (postHistory && record.kind == "reel" && record.visibility == "friends"))
+                && (record.moderationStatus == nil || record.moderationStatus == "approved")
+            guard shared || myRoad,
                   !postHistory || record.kind == "reel",
                   postHistory || StoryReadKeys.isFresh(publication, asOf: now),
                   seenRecords.insert(record.id).inserted else { continue }
@@ -315,6 +337,15 @@ enum FriendStoryFeed {
                 return .init(id: media.id, kind: media.mimeType.hasPrefix("video/") ? .video : .photo)
             }
             switch record.kind {
+            case "road":
+                guard !postHistory, let rated = placeLookup[record.id], var visit = rated.checkIns.first,
+                      visit.id == record.id, visit.userId == record.ownerId, descriptors.count == 1,
+                      descriptors[0].kind == .video else { continue }
+                visit.ownerOnly = !shared
+                visit.createdAt = record.createdAt
+                visit.publishedAt = record.publishedAt
+                pages += poiPages(rated, checkIn: visit, descriptors: descriptors, expiresAt: expiresAt,
+                    mediaKind: .roadVideo, usesRoadIdentity: myRoad)
             case "reel":
                 let projected = realLookup[record.id].flatMap { $0.userId == record.ownerId ? $0 : nil }
                 let cached = Dictionary((projected?.attachments ?? []).map { ($0.id, $0) },
@@ -322,11 +353,14 @@ enum FriendStoryFeed {
                 let real = RealPost(id: record.id, userId: record.ownerId,
                     center: .init(latitude: record.location.latitude, longitude: record.location.longitude),
                     radiusMeters: projected?.radiusMeters ?? 220,
-                    message: record.caption.isEmpty ? nil : record.caption,
+                    message: RealPost.readerMessage(title: record.title, body: record.caption),
                     attachments: descriptors.compactMap { cached[$0.id] }, capsuleId: projected?.capsuleId,
-                    likes: projected?.likes ?? [], comments: projected?.comments ?? [], visibility: .publicAll,
+                    likes: projected?.likes ?? [], comments: projected?.comments ?? [],
+                    visibility: record.visibility == "friends" ? .friendsOnly : .publicAll,
                     createdAt: record.createdAt, expiresAt: expiresAt, publishedAt: record.publishedAt,
-                    locationName: record.locationName, locationID: record.locationId)
+                    locationName: record.locationName, locationID: record.locationId, postLike: record.postLike,
+                    inlineBubbles: record.inlineBubbles, inlineBubbleBody: record.inlineBubbles?.isEmpty == false ? record.caption : nil,
+                    albumTitle: record.title, albumBody: record.caption)
                 pages.append(reelPage(real, descriptors: descriptors,
                     expiresAt: postHistory ? .distantFuture : expiresAt))
             case "poi":
@@ -403,7 +437,8 @@ enum FriendStoryFeed {
 
     private static func poiPages(
         _ rated: RatedPOI, checkIn: RatedPOI.CheckIn,
-        descriptors: [FriendStoryMediaDescriptor], expiresAt: Date
+        descriptors: [FriendStoryMediaDescriptor], expiresAt: Date, mediaKind: FriendStoryPage.Kind = .poiMedia,
+        usesRoadIdentity: Bool = false
     ) -> [FriendStoryPage] {
         if descriptors.isEmpty {
             return [.init(id: "poi:\(checkIn.id.uuidString):visit", authorID: checkIn.userId,
@@ -411,16 +446,21 @@ enum FriendStoryFeed {
                 capturedAt: checkIn.createdAt, expiresAt: expiresAt,
                 readKey: StoryReadKeys.poiVisit(poiId: rated.id, checkInId: checkIn.id,
                     timestamp: checkIn.activityDate),
-                kind: .poiLocationOnly, expectedMedia: [], content: .poi(rated, checkIn, nil))]
+                kind: mediaKind == .roadVideo ? .roadVideo : .poiLocationOnly,
+                expectedMedia: [], content: .poi(rated, checkIn, nil))]
         }
         let cached = Dictionary(checkIn.media.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return descriptors.map { media in
-            .init(id: "poi:\(checkIn.id.uuidString):\(media.id.uuidString)", authorID: checkIn.userId,
+            // A road's sole video cannot change, but the attachment's temporary
+            // outbox ID is replaced on acknowledgement. Keep the own viewing
+            // cursor/read state stable; interactions still use the exact media ID.
+            let sliceID = usesRoadIdentity ? checkIn.id : media.id
+            return .init(id: "poi:\(checkIn.id.uuidString):\(sliceID.uuidString)", authorID: checkIn.userId,
                 memoryID: checkIn.id, mediaID: media.id, publishedAt: checkIn.activityDate,
                 capturedAt: checkIn.createdAt, expiresAt: expiresAt,
                 readKey: StoryReadKeys.poiStoryPage(poiId: rated.id, checkInId: checkIn.id,
-                    mediaId: media.id, timestamp: checkIn.activityDate),
-                kind: .poiMedia, expectedMedia: [media], content: .poi(rated, checkIn, cached[media.id]))
+                    mediaId: sliceID, timestamp: checkIn.activityDate),
+                kind: mediaKind, expectedMedia: [media], content: .poi(rated, checkIn, cached[media.id]))
         }
     }
 
@@ -444,9 +484,6 @@ enum FriendStoryFeed {
 /// nested-route state. A refresh updates payloads/removes revoked records, but
 /// never inserts new pages or reorders authors beneath a gesture.
 struct FriendStorySession {
-    /// Nil keeps the original people feed. A map entry freezes one place's
-    /// selected (at most three) authors in latest-visit-first order.
-    let scopedPlaceID: UUID?
     private(set) var groups: [FriendStoryGroup] {
         didSet { refreshPageSnapshots() }
     }
@@ -458,6 +495,7 @@ struct FriendStorySession {
     private(set) var selectedAuthorID: UUID?
     private(set) var resumePageIDs: [UUID: String] = [:]
     private var postSessionHead: FriendStoryPage?
+    private var postRecommendationOrder: [String]?
 
     var isEnded: Bool { selectedAuthorID == nil }
     var currentGroup: FriendStoryGroup? { groups.first { $0.authorID == selectedAuthorID } }
@@ -471,21 +509,9 @@ struct FriendStorySession {
     }
 
     init?(groups: [FriendStoryGroup], authorID: UUID, viewedKeys: Set<String> = [],
-          resuming pageIDs: [UUID: String] = [:], scopedPlaceID: UUID? = nil) {
-        self.scopedPlaceID = scopedPlaceID
-        if let scopedPlaceID {
-            guard Set(groups.map(\.authorID)).count <= 3,
-                  groups.flatMap(\.pages).allSatisfy({ page in
-                      if case let .poi(place, _, _) = page.content { return place.id == scopedPlaceID }
-                      return false
-                  }) else { return nil }
-        }
+          resuming pageIDs: [UUID: String] = [:]) {
         var seenAuthors = Set<UUID>()
         self.groups = groups.filter { !$0.pages.isEmpty && seenAuthors.insert($0.authorID).inserted }
-            .map { group in
-                scopedPlaceID == nil ? group
-                    : group.replacingPages(FriendStoryPage.newestVisitOrder(group.pages))
-            }
         refreshPageSnapshots()
         postSessionHead = pagesInPostOrder.first
         guard let group = self.groups.first(where: { $0.authorID == authorID }) else { return nil }
@@ -537,6 +563,22 @@ struct FriendStorySession {
         return selectAuthor(id: groups[target].authorID, viewedKeys: viewedKeys)
     }
 
+    /// An explicit recommendation batch owns its cross-author Post order.
+    /// This does not reorder the person/POI sequence or admit unknown pages.
+    mutating func applyPostRecommendationOrder(_ pageIDs: [String]) {
+        guard !isEnded else { return }
+        let previous = pagesInPostOrder
+        let oldPage = currentPage
+        let available = Set(pagesInStoryOrder.compactMap { page -> String? in
+            guard case .reel = page.content else { return nil }
+            return page.id
+        })
+        var seen = Set<String>()
+        postRecommendationOrder = pageIDs.filter { available.contains($0) && seen.insert($0).inserted }
+        refreshPageSnapshots()
+        restorePostCursor(previous: previous, current: oldPage)
+    }
+
     /// `validMemoryIDs` is an authoritative access/withdrawal set, not a set of
     /// cached media IDs. Retaining a naturally expired current page requires
     /// explicit evidence it is still permitted; absence never implies access.
@@ -549,7 +591,6 @@ struct FriendStorySession {
         guard !isEnded else { return }
         let oldCurrentGroup = currentGroup
         let oldCurrentPage = currentPage
-        let previousPlacePages = scopedPlaceID == nil ? [] : pagesInStoryOrder
         let updates = Dictionary(refreshedGroups.map { ($0.authorID, $0) },
             uniquingKeysWith: { first, _ in first })
         groups = groups.compactMap { frozen in
@@ -559,11 +600,10 @@ struct FriendStorySession {
             let retained = frozen.pages.compactMap { old -> FriendStoryPage? in
                 if let validMemoryIDs, !validMemoryIDs.contains(old.memoryID) { return nil }
                 if let page = available[old.id], page.authorID == frozen.authorID,
-                   page.memoryID == old.memoryID, page.expiresAt > now,
-                   belongsToScope(page) {
+                   page.memoryID == old.memoryID, page.expiresAt > now {
                     return page
                 }
-                if scopedPlaceID == nil, retainCurrentExpiredPage, old.id == oldCurrentPage?.id,
+                if retainCurrentExpiredPage, old.id == oldCurrentPage?.id,
                    old.expiresAt <= now, validMemoryIDs?.contains(old.memoryID) == true {
                     return old
                 }
@@ -572,18 +612,14 @@ struct FriendStorySession {
             guard !retained.isEmpty else { return nil }
             return (refreshed ?? frozen).replacingPages(retained)
         }
-        if scopedPlaceID != nil {
-            restorePlaceCursor(previous: previousPlacePages, current: oldCurrentPage)
-        } else {
-            restoreCursor(afterRemovingFrom: oldCurrentGroup, current: oldCurrentPage)
-        }
+        restoreCursor(afterRemovingFrom: oldCurrentGroup, current: oldCurrentPage)
     }
 
     /// The refreshed list is cumulative, not just the latest network page.
     /// Fill historical gaps and append older pages, while keeping posts newer
     /// than this session's original head for a deliberate reopen.
     mutating func reconcilePosts(with refreshedGroups: [FriendStoryGroup]) {
-        guard scopedPlaceID == nil, !isEnded else { return }
+        guard !isEnded else { return }
         let previous = pagesInPostOrder
         let previousCurrent = currentPage
         let oldIDs = Set(previous.map(\.id))
@@ -593,6 +629,22 @@ struct FriendStorySession {
             guard let page = available[old.id], page.authorID == old.authorID,
                   page.memoryID == old.memoryID, case .reel = page.content else { return nil }
             return page
+        }
+        if postRecommendationOrder != nil {
+            // Rankings are frozen for this batch. Refresh payloads and remove
+            // withdrawals without pulling in unrelated/newly paginated posts.
+            postRecommendationOrder = retained.map(\.id)
+            let retainedByID = Dictionary(retained.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first })
+            let refreshedByAuthor = Dictionary(refreshedGroups.map { ($0.authorID, $0) },
+                uniquingKeysWith: { first, _ in first })
+            groups = groups.compactMap { group in
+                let pages = group.pages.compactMap { retainedByID[$0.id] }
+                guard !pages.isEmpty else { return nil }
+                return (refreshedByAuthor[group.authorID] ?? group).replacingPages(pages)
+            }
+            restorePostCursor(previous: previous, current: previousCurrent)
+            return
         }
         let appended = available.values.filter { page in
             guard !oldIDs.contains(page.id), case .reel = page.content else { return false }
@@ -612,15 +664,12 @@ struct FriendStorySession {
         guard !memoryIDs.isEmpty, !isEnded else { return }
         let oldGroup = currentGroup
         let oldPage = currentPage
-        let previousPlacePages = scopedPlaceID == nil ? [] : pagesInStoryOrder
         let previous = chronologicalPosts ? pagesInPostOrder : []
         groups = groups.compactMap { group in
             let pages = group.pages.filter { !memoryIDs.contains($0.memoryID) }
             return pages.isEmpty ? nil : group.replacingPages(pages)
         }
-        if scopedPlaceID != nil {
-            restorePlaceCursor(previous: previousPlacePages, current: oldPage)
-        } else if chronologicalPosts {
+        if chronologicalPosts {
             restorePostCursor(previous: previous, current: oldPage)
         } else {
             restoreCursor(afterRemovingFrom: oldGroup, current: oldPage)
@@ -629,6 +678,7 @@ struct FriendStorySession {
 
     mutating func end() {
         selectedAuthorID = nil
+        postRecommendationOrder = nil
         groups = []
         resumePageIDs = [:]
         postSessionHead = nil
@@ -649,27 +699,6 @@ struct FriendStorySession {
         resumePageIDs = resumePageIDs.filter { validCursors[$0.key]?.contains($0.value) == true }
         selectedAuthorID = destination.authorID
         resumePageIDs[destination.authorID] = destination.id
-    }
-
-    private mutating func restorePlaceCursor(previous: [FriendStoryPage], current oldPage: FriendStoryPage?) {
-        let available = Dictionary(pagesInStoryOrder.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first })
-        let index = previous.firstIndex { $0.id == oldPage?.id } ?? 0
-        let next = previous.dropFirst(index + 1).compactMap { available[$0.id] }.first
-        let earlier = previous.prefix(index).reversed().compactMap { available[$0.id] }.first
-        guard let destination = oldPage.flatMap({ available[$0.id] }) ?? next ?? earlier else {
-            end()
-            return
-        }
-        resumePageIDs = resumePageIDs.filter { _, id in available[id] != nil }
-        selectedAuthorID = destination.authorID
-        resumePageIDs[destination.authorID] = destination.id
-    }
-
-    private func belongsToScope(_ page: FriendStoryPage) -> Bool {
-        guard let scopedPlaceID else { return true }
-        guard case let .poi(place, _, _) = page.content else { return false }
-        return place.id == scopedPlaceID
     }
 
     private mutating func restoreCursor(afterRemovingFrom oldGroup: FriendStoryGroup?, current oldPage: FriendStoryPage?) {
@@ -694,21 +723,14 @@ struct FriendStorySession {
     }
 
     private mutating func refreshPageSnapshots() {
-        let source = groups.flatMap(\.pages)
-        if scopedPlaceID != nil {
-            if pagesInStoryOrder.isEmpty {
-                pagesInStoryOrder = FriendStoryPage.newestVisitOrder(source)
-            } else {
-                // A refresh updates/removes frozen pages; it must not shuffle
-                // the mounted pager or insert later publications beneath it.
-                let available = Dictionary(source.map { ($0.id, $0) },
-                    uniquingKeysWith: { first, _ in first })
-                pagesInStoryOrder = pagesInStoryOrder.compactMap { available[$0.id] }
-            }
+        pagesInStoryOrder = groups.flatMap(\.pages)
+        if let postRecommendationOrder {
+            let pagesByID = Dictionary(pagesInStoryOrder.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first })
+            pagesInPostOrder = postRecommendationOrder.compactMap { pagesByID[$0] }
         } else {
-            pagesInStoryOrder = source
+            pagesInPostOrder = pagesInStoryOrder.sorted { FriendStoryPage.newestPostFirst($0, $1) }
         }
-        pagesInPostOrder = pagesInStoryOrder.sorted { FriendStoryPage.newestPostFirst($0, $1) }
     }
 
     private static func initialPage(in group: FriendStoryGroup, viewedKeys: Set<String>) -> FriendStoryPage? {

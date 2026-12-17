@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 @testable import maptalk
@@ -5,6 +6,198 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct BackendPOISocialTests {
+    @Test(.timeLimit(.minutes(1)))
+    func aPostLikeTargetsOnlyThatPostAndCoalescesTwoRapidTaps() async throws {
+        let fixture = SocialTestContext()
+        defer { fixture.finish() }
+        let id = UUID(), me = fixture.ownerID
+        let row = fixture.store.postReactions.row(id: id, seed: .init(liked: false, count: 3), demoIDs: [], me: me)
+        #expect(row === fixture.store.postReactions.row(id: id, seed: nil, demoIDs: [], me: me))
+        var requests = fixture.requests.makeAsyncIterator()
+        let first = Task { try await row.toggle(backend: fixture.store) }
+        let up = try #require(await requests.next())
+        #expect(up.request.url?.path == "/v1/memories/\(id.uuidString)/like")
+        #expect(up.request.httpMethod == "PUT")
+        #expect(row.visible == PostLikeSummary(liked: true, count: 4))
+        try await row.toggle(backend: fixture.store)
+        #expect(row.visible == PostLikeSummary(liked: false, count: 3))
+        up.respond(#"{"liked":true,"count":4}"#)
+        let down = try #require(await requests.next())
+        #expect(down.request.url?.path == up.request.url?.path)
+        down.respond(#"{"liked":false,"count":3}"#)
+        try await first.value
+        #expect(row.visible == PostLikeSummary(liked: false, count: 3))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func unansweredPostLikeRollsBackAndChecksServerBeforeNextTap() async throws {
+        let fixture = SocialTestContext()
+        defer { fixture.finish() }
+        let id = UUID()
+        let row = fixture.store.postReactions.row(id: id, seed: .init(liked: false, count: 0), demoIDs: [], me: fixture.ownerID)
+        var requests = fixture.requests.makeAsyncIterator()
+        let write = Task { try await row.toggle(backend: fixture.store) }
+        (try #require(await requests.next())).respond(#"{"error":{"message":"offline"}}"#, status:503)
+        await #expect(throws: BackendClientError.self) { try await write.value }
+        #expect(row.visible == PostLikeSummary(liked: false, count: 0))
+        let retry = Task { try await row.toggle(backend: fixture.store) }
+        let read = try #require(await requests.next())
+        #expect(read.request.httpMethod == "GET")
+        read.respond(#"{"liked":false,"count":1}"#)
+        let ack = try #require(await requests.next())
+        #expect(ack.request.httpMethod == "PUT")
+        ack.respond(#"{"liked":true,"count":2}"#)
+        try await retry.value
+        #expect(row.visible == PostLikeSummary(liked: true, count: 2))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func withdrawnPostDiscardsInFlightLikeWithoutAffectingTheNextPost() async throws {
+        let fixture = SocialTestContext()
+        defer { fixture.finish() }
+        let id = UUID()
+        let row = fixture.store.postReactions.row(id: id, seed: .init(liked: false, count: 1), demoIDs: [], me: fixture.ownerID)
+        let other = fixture.store.postReactions.row(id: UUID(), seed: .init(liked: true, count: 8), demoIDs: [], me: fixture.ownerID)
+        var requests = fixture.requests.makeAsyncIterator()
+        let pending = Task { try await row.toggle(backend: fixture.store) }
+        let ack = try #require(await requests.next())
+        fixture.store.publicContentChanges.send([id])
+        ack.respond(#"{"liked":true,"count":2}"#)
+        await #expect(throws: CancellationError.self) { try await pending.value }
+        #expect(row.invalidated && row.visible == nil)
+        #expect(other.visible == PostLikeSummary(liked: true, count: 8))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func cachedAuthorsAndBlindInvitationsDoNotProduceContacts() async throws {
+        let fixture = SocialTestContext(controlProfileLookup: true)
+        defer { fixture.finish() }
+        var requests = fixture.requests.makeAsyncIterator()
+        let fetch = Task { try await fixture.store.resolveChatContact(fixture.peerID) }
+        (try #require(await requests.next())).respond("""
+        {"user":{"id":"\(fixture.peerID)","handle":"public_author"}}
+        """)
+        _ = try await fetch.value
+        let inbox = FriendsViewModel(environment: .connected(to: fixture.store))
+        inbox.searchText = "public"
+        #expect(inbox.filteredConversations.isEmpty && inbox.conversations.isEmpty)
+        let lookup = Task { try await fixture.store.friends() }
+        let onlyContacts = try #require(await requests.next())
+        #expect(onlyContacts.request.url?.path == "/v1/friends")
+        onlyContacts.respond(#"{"items":[]}"#)
+        #expect(try await lookup.value.isEmpty)
+        await #expect(throws: BackendClientError.self) { try await fixture.store.requestFriend(handle: "@a*") }
+        let request = Task { try await fixture.store.requestFriend(handle: " @a_user ") }
+        let invite = try #require(await requests.next())
+        #expect(invite.request.url?.path == "/v1/friend-requests" && invite.request.httpMethod == "POST")
+        invite.respond("{}", status: 202)
+        try await request.value
+        #expect(inbox.conversations.isEmpty && inbox.filteredConversations.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func oldServerNeverClaimsFriendsSupportOrDisclosesCachedPeople() async throws {
+        let fixture = SocialTestContext(controlHealth: true)
+        defer { fixture.finish() }
+        var requests = fixture.requests.makeAsyncIterator()
+        let read = Task { try await fixture.store.mutualFriendsAvailable() }
+        let health = try #require(await requests.next())
+        #expect(health.request.url?.path == "/health")
+        health.respond(#"{"features":{"directMessages":true}}"#)
+        #expect(try await read.value == false)
+        #expect(try await fixture.store.mutualFriendsAvailable() == false)
+        // Legacy servers have neither Post reactions nor viewer-specific
+        // summaries. Mock fixture IDs must never appear as live reactions.
+        let discover = Task { try await fixture.store.preparePrivateMapEditor() }
+        let capability = try #require(await requests.next())
+        #expect(capability.request.url?.path == "/health")
+        capability.respond(#"{"features":{"directMessages":true}}"#)
+        #expect(try await discover.value == false)
+        let row = fixture.store.postReactions.row(id: UUID(), seed: nil,
+            demoIDs: [fixture.ownerID], me: fixture.ownerID)
+        #expect(fixture.store.supportsPostLikes == false)
+        #expect(row.visible == nil)
+        await #expect(throws: BackendClientError.self) { try await row.toggle(backend: fixture.store) }
+        #expect(row.visible == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func sharedContactVerifiesExactPeerWithoutCreatingAMessageOrRelyingOnCache() async throws {
+        let fixture = SocialTestContext(controlProfileLookup: true)
+        defer { fixture.finish() }
+        var requests = fixture.requests.makeAsyncIterator()
+        await #expect(throws: BackendClientError.self) { try await fixture.store.resolveChatContact(fixture.ownerID) }
+        let open = Task { try await fixture.store.resolveChatContact(fixture.peerID) }
+        let lookup = try #require(await requests.next())
+        #expect(lookup.request.httpMethod == "GET")
+        #expect(lookup.request.url?.lastPathComponent.lowercased() == fixture.peerID.uuidString.lowercased())
+        lookup.respond("""
+        {"user":{"id":"\(fixture.peerID)","handle":"new_member"}}
+        """)
+        #expect(try await open.value.id == fixture.peerID)
+        #expect(fixture.store.conversations.isEmpty, "Opening a contact must not start a conversation until the first send.")
+        let retry = Task { try await fixture.store.resolveChatContact(fixture.peerID) }
+        let second = try #require(await requests.next())
+        second.respond(#"{"error":{"message":"Not found"}}"#, status:404)
+        await #expect(throws: BackendClientError.self) { try await retry.value }
+        let wrong = Task { try await fixture.store.resolveChatContact(fixture.peerID) }
+        (try #require(await requests.next())).respond("""
+        {"user":{"id":"\(UUID())","handle":"different_account"}}
+        """)
+        await #expect(throws: BackendClientError.self) { try await wrong.value }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func inboxShowsConfirmedSendAndIgnoresARefreshThatStartedBeforeTheSend() async throws {
+        let fixture = SocialTestContext()
+        defer { fixture.finish() }
+        let me = fixture.ownerID, other = fixture.peerID
+        let first = UUID(), sent = UUID()
+        var requests = fixture.requests.makeAsyncIterator()
+        let open = Task { try await fixture.store.loadConversations() }
+        let firstPage = try #require(await requests.next())
+        firstPage.respond("""
+        {"items":[{"peer":{"id":"\(other)","handle":"sam"},
+         "lastMessage":{"id":"\(first)","senderId":"\(other)","recipientId":"\(me)","text":"Hello","createdAt":"2026-12-05T01:00:00Z"},
+         "updatedAt":"2026-12-05T01:00:00Z"}],"nextCursor":null}
+        """)
+        try await open.value
+        #expect(fixture.store.messageRecipient(for: other)?.handle == "sam")
+        let staleRefresh = Task { try await fixture.store.loadConversations() }
+        let latePage = try #require(await requests.next())
+        let reply = Task { try await fixture.store.sendDirectMessage(to: other, id: sent, text:"Hi!", context:nil) }
+        let ack = try #require(await requests.next())
+        #expect(ack.request.httpMethod == "POST")
+        #expect(fixture.store.conversations.first?.lastMessage.id == first, "Don't invent delivery before the server confirms.")
+        ack.respond("""
+        {"id":"\(sent)","senderId":"\(me)","recipientId":"\(other)","text":"Hi!","createdAt":"2026-12-05T01:01:00Z"}
+        """, status: 201)
+        _ = try await reply.value
+        latePage.respond(#"{"items":[],"nextCursor":null}"#)
+        try await staleRefresh.value
+        #expect(fixture.store.conversations.map(\.lastMessage.id) == [sent])
+        let revoked = Task { try await fixture.store.loadConversations() }
+        (try #require(await requests.next())).respond(#"{"error":{"message":"Access revoked"}}"#, status:403)
+        await #expect(throws: BackendClientError.self) { try await revoked.value }
+        #expect(fixture.store.conversations.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func inboxRejectsAnEntryFromADifferentConversation() async throws {
+        let fixture = SocialTestContext()
+        defer { fixture.finish() }
+        var requests = fixture.requests.makeAsyncIterator()
+        let read = Task { try await fixture.store.loadConversations() }
+        (try #require(await requests.next())).respond("""
+        {"items":[{"peer":{"id":"\(fixture.peerID)","handle":"sam"},"lastMessage":{
+         "id":"\(UUID())","senderId":"\(UUID())","recipientId":"\(fixture.peerID)","text":"Wrong pair","createdAt":"2026-12-05T01:00:00Z"},
+         "updatedAt":"2026-12-05T01:00:00Z"}],"nextCursor":null}
+        """)
+        await #expect(throws: BackendClientError.self) { try await read.value }
+        #expect(fixture.store.conversations.isEmpty)
+        #expect(fixture.store.messageRecipient(for: fixture.peerID) == nil)
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func visitCountRerequestWinsAfterInvalidationEvenWhenOldResponseArrivesLast() async throws {
         let fixture = SocialTestContext()
@@ -117,7 +310,7 @@ private struct SocialTestContext {
     private let session: URLSession
     private let directory: URL
 
-    init() {
+    init(controlProfileLookup: Bool = false, controlHealth: Bool = false) {
         let (requests, continuation) = AsyncStream<SocialTestProtocol>.makeStream()
         self.requests = requests
         self.continuation = continuation
@@ -126,7 +319,9 @@ private struct SocialTestContext {
             let path = request.request.url?.path ?? ""
             if path == "/v1/blocks" {
                 request.respond("{}")
-            } else if path.hasPrefix("/v1/messages") || path.hasSuffix("/like")
+            } else if path.hasPrefix("/v1/messages") || (controlProfileLookup && path.hasPrefix("/v1/users/"))
+                        || path == "/v1/friends" || path == "/v1/friend-requests" || (controlHealth && path == "/health")
+                        || path.hasSuffix("/like")
                         || path.hasSuffix("/saved") || path == "/v1/me/saved-places"
                         || path == "/v1/places/visit-counts" {
                 continuation.yield(request)

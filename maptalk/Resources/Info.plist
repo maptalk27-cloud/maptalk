@@ -41,6 +41,10 @@
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
+			<key>CFBundleURLName</key><string>MapFlick chat contact</string>
+			<key>CFBundleURLSchemes</key><array><string>mapflick</string></array>
+		</dict>
+		<dict>
 			<key>CFBundleURLName</key><string>Google Sign-In</string>
 			<key>CFBundleURLSchemes</key><array><string>$(MAPTALK_GOOGLE_REVERSED_CLIENT_ID)</string></array>
 		</dict>
@@ -52,7 +56,7 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array><string>weixin</string><string>weixinULAPI</string><string>weixinURLParamsAPI</string></array>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>MapFlick shows nearby places and lets you check in at your current location.</string>
+	<string>MapFlick uses your location for nearby places and check-ins. While you record a video, it can trace that stretch of road; the route is saved only if you choose.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>MapFlick uses the camera to capture the place in front of you.</string>
 	<key>NSMicrophoneUsageDescription</key>

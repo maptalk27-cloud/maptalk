@@ -28,6 +28,12 @@ final class BackendStore: ObservableObject {
     /// Authoritative Feed metadata, independent of viewport queries and local
     /// media readiness. A story's pages must not appear/disappear as assets load.
     let feedRecords = CurrentValueSubject<[BackendMemory], Never>([])
+    /// Separate geometry layer. Ownership grants archive access, never public-feed membership.
+    let roadRecords = CurrentValueSubject<[BackendMemory], Never>([])
+    @Published private(set) var supportsRoadVideos = false
+    private var roadExpiryTask: Task<Void, Never>?
+    private var roadCapabilityTask: Task<Void, Never>?
+    private var lastRoadCapabilityRead: Date?
     let postFeedRecords = CurrentValueSubject<[BackendMemory], Never>([])
     let postFeedReels = CurrentValueSubject<[RealPost], Never>([])
     @Published private(set) var hasMorePosts = true
@@ -37,10 +43,14 @@ final class BackendStore: ObservableObject {
     private var postsTask: (id: UUID, task: Task<Void, Error>)?
     private var postMediaTasks: [UUID: Task<Void, Never>] = [:]
     private var postsSeenCursors: Set<String> = []
-    private var postVerificationDates: [UUID: Date] = [:]
-    private var verifyingPostIDs: Set<UUID> = []
+    private var withdrawnPostIDs: Set<UUID> = []
+    let restoredSharedPosts = PassthroughSubject<Set<UUID>, Never>()
     /// Exact check-in/Reel IDs, never a shared landmark ID.
     let publicContentChanges = PassthroughSubject<Set<UUID>, Never>()
+    let updatedPublicCheckIns = PassthroughSubject<Set<UUID>, Never>()
+    var placeHistoryChanges: AnyPublisher<Set<UUID>, Never> {
+        publicContentChanges.merge(with: updatedPublicCheckIns).eraseToAnyPublisher()
+    }
     /// Media readiness is not a content/privacy change. Detail views can
     /// refresh their existing scope without refetching metadata or moving it
     /// into another feed. Bubble updates identify the authorized parent only.
@@ -49,6 +59,22 @@ final class BackendStore: ObservableObject {
     private let placeHistoryScopeID = UUID()
     @Published private(set) var ownedMemories: [UUID: BackendMemory] = [:]
     @Published private(set) var pendingMemoryMutations: Set<UUID> = []
+    @Published private(set) var supportsPrivateMapEditing: Bool?
+    private(set) var supportsPostLocationOrganizing: Bool?
+    private(set) var supportsPostPublication: Bool?
+    private(set) var supportsPostFriendsAudience = false
+    private(set) var supportsPostCompletion = false
+    private(set) var supportsPostLikes: Bool?
+    lazy var postReactions = PostReactionStore(backend: self)
+    private(set) var supportsPostTitles = false
+    private(set) var supportsBubblePostWithdrawal = false
+    private(set) var supportsLegacyBubbleEditing = false
+    private(set) var supportsInlinePostBubbles = false
+    let inlineBubbleAccessChanges = PassthroughSubject<Void, Never>()
+    /// Only a complete authenticated owner archive can establish absence.
+    /// Unlike a durable tombstone this proof starts fresh after every login.
+    @Published private(set) var organizerArchiveGeneration = 0
+    let organizerArchiveChanges = PassthroughSubject<Void, Never>()
     @Published private(set) var pendingPublications: [UUID: PendingPublicationStatus] = [:]
     @Published private(set) var publicationProgress: [UUID: Double] = [:]
     @Published private(set) var pendingPOIFeedbackIDs: Set<UUID> = []
@@ -66,6 +92,9 @@ final class BackendStore: ObservableObject {
     private var socialItemRevisions: [String: Int] = [:]
     private var savedPlacesCursor: String?
     private var conversationsCursor: String?
+    private var inboxGeneration = 0
+    private var contactsGeneration = 0
+    private var contactsCapability: (available: Bool, at: Date)?
     private var commentThreadRevisions: [BackendCommentTarget: Int] = [:]
     /// Includes cancellations still waiting for server acknowledgement.
     var hasPendingSyncWork: Bool { !localState.queued.isEmpty || !(localState.poiFeedbackQueue ?? []).isEmpty }
@@ -150,6 +179,29 @@ final class BackendStore: ObservableObject {
 
     func user(for id: UUID) -> User? { users[id] }
 
+    func canMessage(_ peer: UUID) -> Bool {
+        isActive && peer != user.id && !blockedUserIDs.contains(peer)
+    }
+
+    func messageRecipient(for id: UUID) -> User? {
+        canMessage(id) ? users[id] : nil
+    }
+
+    /// A shared link supplies only an opaque ID, never identity or permission.
+    /// Resolve it with this account's authenticated profile read, even if cached.
+    func resolveChatContact(_ id: UUID) async throws -> User {
+        try requireActive()
+        guard canMessage(id) else { throw BackendClientError.message("This chat link isn’t available to you.") }
+        let identity = try await api.profile(userID: id)
+        try Task.checkCancellation()
+        try requireActive()
+        guard identity.id == id, canMessage(id) else {
+            throw BackendClientError.message("This chat link couldn’t be verified.")
+        }
+        applyProfile(identity)
+        return users[id] ?? identity.user
+    }
+
     /// Only an authoritative total is labelled as visits. Loaded feed/history
     /// pages are never a substitute for a lifetime day-distinct count.
     func visiblePOIVisitDayCount(placeID: UUID, authorID: UUID) -> Int? {
@@ -158,13 +210,21 @@ final class BackendStore: ObservableObject {
     }
 
     func ensurePOIVisitDayCounts(placeID: UUID, ownerIDs: [UUID]) async {
+        await ensurePOIVisitDayCounts(ownerIDs.map { .init(placeId: placeID, ownerId: $0) })
+    }
+
+    /// Shared by a place's people strip and a profile's many places. The API
+    /// accepts any combination of up to 100 distinct place/owner pairs.
+    func ensurePOIVisitDayCounts(_ requested: [BackendPOIVisitCountKey]) async {
         guard isActive, !Task.isCancelled else { return }
-        let placeID = placeAliases[placeID] ?? placeID
-        let keys = Array(Set(ownerIDs)).filter { !blockedUserIDs.contains($0) }.map {
-            BackendPOIVisitCountKey(placeId: placeID, ownerId: $0)
-        }.filter { key in
-            visitCountReads[key] != socialReadRevision
-                && visitCountReadDates[key].map { Date().timeIntervalSince($0) < 30 } != true
+        let now = Date()
+        var seen = Set<BackendPOIVisitCountKey>()
+        let keys = requested.compactMap { pair -> BackendPOIVisitCountKey? in
+            let key = BackendPOIVisitCountKey(placeId: placeAliases[pair.placeId] ?? pair.placeId, ownerId: pair.ownerId)
+            guard !blockedUserIDs.contains(key.ownerId), seen.insert(key).inserted,
+                  visitCountReads[key] != socialReadRevision,
+                  visitCountReadDates[key].map({ now.timeIntervalSince($0) < 30 }) != true else { return nil }
+            return key
         }
         guard !keys.isEmpty else { return }
         let revision = socialReadRevision
@@ -172,21 +232,29 @@ final class BackendStore: ObservableObject {
         defer {
             for key in keys where visitCountReads[key] == revision { visitCountReads.removeValue(forKey: key) }
         }
-        do {
-            for start in stride(from: 0, to: keys.count, by: 100) {
-                let batch = Array(keys[start..<min(start + 100, keys.count)])
+        for start in stride(from: 0, to: keys.count, by: 100) {
+            guard !Task.isCancelled, isActive, revision == socialReadRevision else { return }
+            let batch = Array(keys[start..<min(start + 100, keys.count)])
+            do {
                 let counts = try await api.poiVisitCounts(batch)
                 try requireActive()
                 guard revision == socialReadRevision, !Task.isCancelled else { return }
-                for count in counts {
-                    poiVisitDayCounts[count.key] = count.count
+                var updated = poiVisitDayCounts
+                var missing = Set(batch)
+                for count in counts where count.count >= 0 && missing.remove(count.key) != nil {
+                    updated[count.key] = count.count
                     visitCountReadDates[count.key] = .now
                 }
+                for key in missing { updated.removeValue(forKey: key) }
+                if updated != poiVisitDayCounts { poiVisitDayCounts = updated }
+            } catch {
+                guard !Task.isCancelled, isActive, revision == socialReadRevision else { return }
+                // Do not show a partial count; preserve independently verified batches.
+                var updated = poiVisitDayCounts
+                for key in batch { updated.removeValue(forKey: key) }
+                if updated != poiVisitDayCounts { poiVisitDayCounts = updated }
+                return
             }
-        } catch {
-            guard isActive, revision == socialReadRevision else { return }
-            // Old servers and offline failures must not display a partial count.
-            for key in keys { poiVisitDayCounts.removeValue(forKey: key) }
         }
     }
 
@@ -275,9 +343,100 @@ final class BackendStore: ObservableObject {
         savedPlacesCursor = page.nextCursor
     }
 
-    var knownMessagePeople: [User] {
-        users.values.filter { $0.id != user.id && !blockedUserIDs.contains($0.id) }
-            .sorted { $0.handle.localizedCaseInsensitiveCompare($1.handle) == .orderedAscending }
+    // A person seen in a public map/feed response is not a contact. Never
+    // project the general user cache into any real-account people picker.
+    func mutualFriendsAvailable() async throws -> Bool {
+        try requireActive()
+        if let cached = contactsCapability, Date().timeIntervalSince(cached.at) < 60 { return cached.available }
+        let capabilities = try await api.postLocationCapabilities()
+        try requireActive()
+        let available = capabilities.features?.mutualFriends == true
+        contactsCapability = (available, Date())
+        return available
+    }
+
+    func friends() async throws -> [User] {
+        try requireActive()
+        let generation = contactsGeneration
+        let people = try await api.friends()
+        return try contactList(people, generation: generation)
+    }
+
+    func incomingFriendRequests() async throws -> [User] {
+        try requireActive()
+        let generation = contactsGeneration
+        let people = try await api.incomingFriendRequests()
+        return try contactList(people, generation: generation)
+    }
+
+    private func contactList(_ rows: [BackendUser], generation: Int) throws -> [User] {
+        try requireActive()
+        guard contactsGeneration == generation else { throw CancellationError() }
+        var seen = Set<UUID>()
+        return rows.compactMap { row in
+            guard canMessage(row.id), seen.insert(row.id).inserted else { return nil }
+            // Use only this response. Never fetch posts or seed suggestions.
+            return User(id: row.id, handle: row.handle, avatarURL: row.avatar.flatMap { localMedia[$0.id] })
+        }
+    }
+
+    func friendship(_ peerID: UUID) async throws -> BackendFriendshipState {
+        try requireActive()
+        guard canMessage(peerID) else { return .none }
+        let generation = contactsGeneration
+        let relationship = try await api.friendship(peerID)
+        try requireActive()
+        guard contactsGeneration == generation, canMessage(peerID) else { throw CancellationError() }
+        return relationship
+    }
+
+    func requestFriend(handle: String) async throws {
+        try requireActive()
+        var exact = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if exact.hasPrefix("@") { exact.removeFirst() }
+        let validBytes = exact.utf8.allSatisfy { b in
+            (65...90).contains(b) || (97...122).contains(b) || (48...57).contains(b) || b == 95
+        }
+        guard validBytes, (3...32).contains(exact.utf8.count) else {
+            throw BackendClientError.message("Enter the full username (3–32 letters, numbers or underscores).")
+        }
+        try await api.requestFriend(handle: exact.lowercased())
+        try requireActive()
+        // The same acknowledgement is returned for unknown, blocked and
+        // valid handles. Never turn it into a lookup result or a cached peer.
+    }
+
+    func requestFriend(peerID: UUID) async throws {
+        try requireActive()
+        guard canMessage(peerID) else { throw BackendClientError.message("This request isn't available.") }
+        try await api.requestFriend(peerID: peerID)
+        try requireActive()
+        contactsGeneration &+= 1
+    }
+
+    func acceptFriend(_ peerID: UUID) async throws {
+        try requireActive()
+        guard canMessage(peerID) else { throw BackendClientError.message("This request isn't available.") }
+        try await api.acceptFriend(peerID)
+        try requireActive()
+        contactsGeneration &+= 1
+        inlineBubbleAccessChanges.send(())
+    }
+
+    func removeFriend(_ peerID: UUID) async throws {
+        try requireActive()
+        guard canMessage(peerID) else { throw BackendClientError.message("This request isn't available.") }
+        try await api.removeFriend(peerID)
+        try requireActive()
+        contactsGeneration &+= 1
+        inlineBubbleAccessChanges.send(())
+        // Local removal is authoritative now. Do not keep their Friends-only
+        // cards/markers around while waiting for the next feed refresh.
+        let lost = Set(knownMemories.values.filter {
+            $0.kind == "reel" && $0.ownerId == peerID && $0.visibility == "friends"
+        }.map(\.id))
+        // Even an empty cache can have an outstanding read from before removal.
+        await discardSharedPosts(lost)
     }
 
     var hasMoreConversations: Bool { conversationsCursor != nil }
@@ -285,20 +444,58 @@ final class BackendStore: ObservableObject {
     func loadConversations(more: Bool = false) async throws {
         try requireActive()
         if more && conversationsCursor == nil { return }
-        let revision = socialReadRevision
-        let page = try await api.conversations(cursor: more ? conversationsCursor : nil)
-        try requireActive()
-        guard revision == socialReadRevision else { return }
-        var unique = Dictionary((more ? conversations : []).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        for item in page.items where !blockedUserIDs.contains(item.peer.id) {
-            unique[item.id] = item
-            applyProfile(item.peer)
+        if !more { inboxGeneration &+= 1 }
+        let generation = inboxGeneration
+        let cursor = more ? conversationsCursor : nil
+        let page: BackendConversationPage
+        do {
+            page = try await api.conversations(cursor: cursor)
+        } catch {
+            if generation == inboxGeneration, Self.deniesChatAccess(error) {
+                conversations.removeAll()
+                conversationsCursor = nil
+            }
+            throw error
         }
-        conversations = unique.values.sorted { $0.updatedAt > $1.updatedAt }
-        guard page.nextCursor == nil || page.nextCursor != conversationsCursor || !more else {
-            throw BackendClientError.message("Couldn't load more messages. Please retry.")
+        try requireActive()
+        try Task.checkCancellation()
+        guard generation == inboxGeneration, !more || conversationsCursor == cursor else { return }
+        guard !more || page.nextCursor == nil || page.nextCursor != cursor,
+              page.items.allSatisfy({ item in
+                  let last = item.lastMessage
+                  return item.peer.id != user.id &&
+                      ((last.senderId == user.id && last.recipientId == item.peer.id)
+                       || (last.recipientId == user.id && last.senderId == item.peer.id))
+              }) else {
+            throw BackendClientError.message("Couldn't verify the inbox. Please refresh.")
+        }
+        var unique = Dictionary((more ? conversations : []).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        for item in page.items where canMessage(item.peer.id) {
+            if unique[item.id].map({ Self.newerMessage($0.lastMessage, than: item.lastMessage) }) != true {
+                unique[item.id] = item
+            }
+            if profileMetadata[item.id]?.handle != item.peer.handle ||
+                profileMetadata[item.id]?.avatar?.id != item.peer.avatar?.id {
+                applyProfile(item.peer)
+            }
         }
         conversationsCursor = page.nextCursor
+        let next = unique.values.sorted(by: Self.inboxOrder)
+        if conversations != next { conversations = next }
+    }
+
+    private static func deniesChatAccess(_ error: Error) -> Bool {
+        if case BackendClientError.unauthorized = error { return true }
+        if case let BackendClientError.http(status, _, _) = error { return status == 401 || status == 403 }
+        return false
+    }
+
+    private nonisolated static func newerMessage(_ a: BackendDirectMessage, than b: BackendDirectMessage) -> Bool {
+        a.createdAt == b.createdAt ? a.id.uuidString > b.id.uuidString : a.createdAt > b.createdAt
+    }
+
+    private nonisolated static func inboxOrder(_ a: BackendConversation, _ b: BackendConversation) -> Bool {
+        a.updatedAt == b.updatedAt ? a.peer.id.uuidString > b.peer.id.uuidString : a.updatedAt > b.updatedAt
     }
 
     func loadDirectMessages(with peer: UUID, cursor: String? = nil) async throws -> BackendMessagePage {
@@ -319,8 +516,7 @@ final class BackendStore: ObservableObject {
     func sendDirectMessage(to peer: UUID, id: UUID, text: String,
                            context: BackendMessageContext?) async throws -> BackendDirectMessage {
         try requireActive()
-        let revision = socialReadRevision
-        guard peer != user.id, !blockedUserIDs.contains(peer) else {
+        guard canMessage(peer) else {
             throw BackendClientError.message("This conversation isn't available.")
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -329,9 +525,18 @@ final class BackendStore: ObservableObject {
         }
         let saved = try await api.sendDirectMessage(to: peer, id: id, text: trimmed, context: context)
         try requireActive()
-        guard revision == socialReadRevision, !blockedUserIDs.contains(peer) else { throw CancellationError() }
-        guard saved.id == id, saved.senderId == user.id, saved.recipientId == peer, saved.text == trimmed else {
+        guard canMessage(peer) else { throw CancellationError() }
+        // A retry after the original media was withdrawn can return a redacted
+        // context. A successful ack must never introduce a different reference.
+        guard saved.id == id, saved.senderId == user.id, saved.recipientId == peer, saved.text == trimmed,
+              saved.context == nil || saved.context == context else {
             throw BackendClientError.message("Your message wasn't confirmed. Retry the same message.")
+        }
+        inboxGeneration &+= 1 // an inbox read started before this ack must not erase it
+        if let recipient = profileMetadata[peer] ?? conversations.first(where: { $0.id == peer })?.peer,
+           !conversations.contains(where: { $0.id == peer && Self.newerMessage($0.lastMessage, than: saved) }) {
+            let row = BackendConversation(peer: recipient, lastMessage: saved, updatedAt: saved.createdAt)
+            conversations = (conversations.filter { $0.id != peer } + [row]).sorted(by: Self.inboxOrder)
         }
         return saved
     }
@@ -372,13 +577,50 @@ final class BackendStore: ObservableObject {
 
     private func validatedCluster(in parent: BackendMemory) -> BackendCluster? {
         guard parent.kind == "reel", let cluster = parent.cluster, cluster.id == parent.id,
-              (1...50).contains(cluster.members.count),
+              cluster.members.count <= 50,
               Set(cluster.members.map(\.id)).count == cluster.members.count,
               cluster.members.allSatisfy({
                   $0.id != parent.id && $0.ownerId == parent.ownerId && $0.owner.id == parent.ownerId
                       && ($0.kind == "reel" || ($0.kind == "poi" && $0.place != nil))
               }) else { return nil }
         return cluster
+    }
+
+    private func publishedFrozenCluster(_ id: UUID, owner: UUID) -> (BackendMemory, BackendCluster)? {
+        guard isActive, !blockedUserIDs.contains(owner), let known = knownMemories[id],
+              let parent = currentRecords([known], publicOnly: true).first,
+              parent.ownerId == owner, parent.owner.id == owner,
+              let cluster = validatedCluster(in: parent) else { return nil }
+        return (parent, cluster)
+    }
+
+    /// Never look up a snapshot by its live member ID. Even if the source visit
+    /// is private, deleted, or shares a place with a second visit, the parent's
+    /// frozen bytes and exact member order are the reader's whole scope.
+    func publishedFrozenReplayScope(_ id: UUID, owner: UUID) -> MapJourneyScope? {
+        guard let (parent, cluster) = publishedFrozenCluster(id, owner: owner) else { return nil }
+        return PublishedInlineReplayProjection.scope(id: id, owner: owner, title: PostCaption.displayTitle(parent.title, createdAt: parent.createdAt),
+            coordinate: .init(latitude: parent.location.latitude, longitude: parent.location.longitude),
+            date: parent.activityDate, rows: cluster.members, project: { member in
+                var leaf = member
+                leaf.cluster = nil
+                leaf.inlineBubbles = nil
+                let value = self.project([leaf], applyPendingFeedback: false)
+                return (member.id, value.pois.first, value.reels.first)
+            }, isFrozenSnapshot: true, user: user(for:))
+    }
+
+    func hydratePublishedFrozenPage(_ id: UUID, owner: UUID, memberID: UUID) async throws {
+        try requireActive()
+        guard let (_, cluster) = publishedFrozenCluster(id, owner: owner),
+              let member = cluster.members.first(where: { $0.id == memberID }) else {
+            throw BackendClientError.message("Memory unavailable.")
+        }
+        let revision = publicContentRevision
+        for item in member.media where localMedia[item.id] == nil {
+            try Task.checkCancellation()
+            try await prepareMedium(item, contentRevision: revision)
+        }
     }
 
     private func rebuildClusterCatalogs() {
@@ -723,13 +965,14 @@ final class BackendStore: ObservableObject {
     }
 
     private func performPostPages(refresh: Bool, generation: Int, revision: Int) async throws {
+        var expectedRevision = revision
         // A refreshed head can overlap pages already held in memory. Skip at
         // most three duplicate-only pages per request, never crawl all history.
         for _ in 0..<3 {
             let cursor = refresh ? nil : localState.postsNextCursor
             let page = try await api.posts(cursor: cursor)
             try requireActive()
-            guard generation == postsGeneration, revision == publicContentRevision else { throw CancellationError() }
+            guard generation == postsGeneration, expectedRevision == publicContentRevision else { throw CancellationError() }
             if !refresh, let next = page.nextCursor,
                next == cursor || postsSeenCursors.contains(next) {
                 throw BackendClientError.message("The server returned a repeated page. Please retry.")
@@ -737,6 +980,24 @@ final class BackendStore: ObservableObject {
             let previousIDs = Set((localState.posts ?? []).map(\.id))
             let incomingIDs = Set(page.items.map(\.id))
             var byID = Dictionary((localState.posts ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            if refresh {
+                // A fresh first page is authoritative over the range it covers,
+                // not over the unrequested historical tail. Keep ties at an
+                // unfinished boundary; the detail gate rechecks them on open.
+                let floor = page.items.map(\.activityDate).min()
+                let missing = Set(byID.values.filter { row in
+                    !incomingIDs.contains(row.id) &&
+                    (page.nextCursor == nil || floor.map { row.activityDate > $0 } == true)
+                }.map(\.id))
+                for id in missing { byID.removeValue(forKey: id) }
+                if !missing.isEmpty {
+                    publicContentRevision &+= 1
+                    expectedRevision = publicContentRevision
+                    mapCacheRevision &+= 1
+                }
+                forgetSharedPostCopies(missing)
+            }
+            restoreAuthoritativePosts(page.items)
             for record in page.items { byID[record.id] = record }
             localState.posts = publicPostRecords(Array(byID.values))
             // Normal refreshes preserve the old pagination boundary. If a full
@@ -752,16 +1013,19 @@ final class BackendStore: ObservableObject {
             remember(pageRecords)
             publishPostFeed()
             let withdrawn = previousIDs.subtracting(Set((localState.posts ?? []).map(\.id)))
-            if !withdrawn.isEmpty { publicContentChanges.send(withdrawn) }
+            if !withdrawn.isEmpty {
+                rebuildLocalProjections()
+                publicContentChanges.send(withdrawn)
+            }
             // Metadata is shown before even a disk lookup, let alone a download.
             await loadCachedMedia(pageRecords, identity: localState.user)
             try requireActive()
-            guard generation == postsGeneration, revision == publicContentRevision else { throw CancellationError() }
+            guard generation == postsGeneration, expectedRevision == publicContentRevision else { throw CancellationError() }
             publishPostFeed()
             try await persistLocalState()
             try requireActive()
-            guard generation == postsGeneration, revision == publicContentRevision else { throw CancellationError() }
-            preparePostMedia(pageRecords, generation: generation, revision: revision)
+            guard generation == postsGeneration, expectedRevision == publicContentRevision else { throw CancellationError() }
+            preparePostMedia(pageRecords, generation: generation, revision: expectedRevision)
             if refresh || !hasMorePosts || pageRecords.contains(where: { !previousIDs.contains($0.id) }) { return }
         }
     }
@@ -796,20 +1060,47 @@ final class BackendStore: ObservableObject {
         }
     }
 
-    /// Old cached pages may outlive a remote deletion/privacy change. Check
-    /// only the selected Post, at most once per minute; offline browsing stays.
+    /// A fresh viewer-scoped read is required on each new opening. A network
+    /// error is not a revocation, but is also not permission to show cached media.
+    @discardableResult
+    func authorizeSharedPost(_ id: UUID, ownerID: UUID) async throws -> Bool {
+        try requireActive()
+        guard ownerID != user.id else { return !deletedMemoryIDs.contains(id) }
+        return try await readSharedPostForOpening(id, ownerID: ownerID) != nil
+    }
+
+    /// Give the mounted card the same audience-scoped row that authorized this
+    /// opening, even if its earlier feed/list projection omitted the Bubble.
+    func readSharedPostForOpening(_ id: UUID, ownerID: UUID) async throws -> BackendMemory? {
+        try requireActive()
+        guard ownerID != user.id, !blockedUserIDs.contains(ownerID) else { return nil }
+        let revision = publicContentRevision, contacts = contactsGeneration
+        func checkSession() throws {
+            try requireActive()
+            guard revision == publicContentRevision, contacts == contactsGeneration, !Task.isCancelled
+            else { throw CancellationError() }
+        }
+        do {
+            let row = try await api.memory(id: id)
+            try checkSession()
+            guard row.id == id, row.ownerId == ownerID, row.owner.id == ownerID,
+                  row.kind == "reel", Self.isPubliclyVisible(row) else {
+                await discardSharedPosts([id])
+                return nil
+            }
+            restoreAuthoritativePosts([row])
+            remember([row])
+            return row
+        } catch let BackendClientError.http(status, _, _) where [403, 404, 410].contains(status) {
+            try checkSession()
+            await discardSharedPosts([id])
+            return nil
+        }
+    }
+
     func verifyPost(memoryID: UUID) async throws {
         try requireActive()
-        guard let cached = postFeedRecords.value.first(where: { $0.id == memoryID }),
-              !verifyingPostIDs.contains(memoryID) else { return }
-        if postVerificationDates[memoryID].map({ Date().timeIntervalSince($0) < 60 }) == true {
-            preparePostMedia([cached], generation: postsGeneration, revision: publicContentRevision,
-                             includeVideos: true)
-            return
-        }
-        verifyingPostIDs.insert(memoryID)
-        postVerificationDates[memoryID] = .now
-        defer { verifyingPostIDs.remove(memoryID) }
+        guard postFeedRecords.value.contains(where: { $0.id == memoryID }) else { return }
         let generation = postsGeneration
         let revision = publicContentRevision
         do {
@@ -818,7 +1109,7 @@ final class BackendStore: ObservableObject {
             guard generation == postsGeneration, revision == publicContentRevision else { throw CancellationError() }
             guard record.id == memoryID else { throw BackendClientError.message("Couldn't check this post. Please try again.") }
             guard !publicPostRecords([record]).isEmpty else {
-                await withdrawCachedPost(memoryID)
+                await discardSharedPosts([memoryID])
                 return
             }
             guard localState.posts?.contains(where: { $0.id == memoryID }) == true else { return }
@@ -829,19 +1120,42 @@ final class BackendStore: ObservableObject {
             guard generation == postsGeneration, revision == publicContentRevision else { return }
             preparePostMedia([record], generation: generation, revision: revision, includeVideos: true)
         } catch let BackendClientError.http(status, _, _) where [403, 404, 410].contains(status) {
-            guard isActive, generation == postsGeneration, revision == publicContentRevision else { return }
-            await withdrawCachedPost(memoryID)
+            guard isActive, generation == postsGeneration, revision == publicContentRevision else { throw CancellationError() }
+            await discardSharedPosts([memoryID])
         } catch {
             // A transient failure is not evidence that a cached post is private.
             throw error
         }
     }
 
-    private func withdrawCachedPost(_ id: UUID) async {
+    private func restoreAuthoritativePosts(_ rows: [BackendMemory]) {
+        let restored = Set(rows.lazy.filter { $0.kind == "reel" && Self.isPubliclyVisible($0) }.map(\.id))
+            .intersection(withdrawnPostIDs)
+        guard !restored.isEmpty else { return }
+        withdrawnPostIDs.subtract(restored)
+        restoredSharedPosts.send(restored)
+    }
+
+    private func forgetSharedPostCopies(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        withdrawnPostIDs.formUnion(ids)
+        localState.posts?.removeAll { ids.contains($0.id) }
+        localState.feed.removeAll { ids.contains($0.id) }
+        localState.profile.removeAll { ids.contains($0.id) }
+        for id in ids {
+            if knownMemories[id]?.ownerId != user.id { knownMemories.removeValue(forKey: id) }
+            commentThreads.removeValue(forKey: .memory(id))
+        }
+    }
+
+    private func discardSharedPosts(_ ids: Set<UUID>) async {
+        publicContentRevision &+= 1
+        mapCacheRevision &+= 1
+        invalidateRefresh()
         invalidatePostReads()
-        localState.posts?.removeAll { $0.id == id }
-        publishPostFeed()
-        publicContentChanges.send([id])
+        forgetSharedPostCopies(ids)
+        rebuildLocalProjections()
+        publicContentChanges.send(ids)
         try? await persistLocalState()
     }
 
@@ -856,6 +1170,7 @@ final class BackendStore: ObservableObject {
 
     private func performRefresh() async throws {
         try requireActive()
+        Task { [weak self] in await self?.prepareRoadVideoCapability() }
         // This independent read must never turn an unavailable Post endpoint
         // into a failed login or prevent POI stories/archive from refreshing.
         Task { [weak self] in try? await self?.refreshPosts() }
@@ -863,6 +1178,7 @@ final class BackendStore: ObservableObject {
         refreshGeneration += 1
         let generation = refreshGeneration
         let identityRevision = profileRevision
+        let contentRevision = publicContentRevision
         // Commit projections only after all required reads succeeded. A failed
         // refresh must not replace a good archive with an empty screen.
         async let archiveRead = api.allMemories(path: "/v1/me/memories")
@@ -876,6 +1192,9 @@ final class BackendStore: ObservableObject {
         if identityRevision == profileRevision, !isUpdatingProfile { applyProfile(identity) }
         localState.user = profileMetadata[user.id] ?? identity
         localState.mine = currentRecords(mine)
+        localState.organizerHiddenPostIDs?.subtract(mine.map(\.id))
+        organizerArchiveGeneration += 1
+        if contentRevision == publicContentRevision { restoreAuthoritativePosts(feed + ownPublic) }
         localState.profile = currentRecords(ownPublic, publicOnly: true)
         localState.feed = currentRecords(feed, publicOnly: true)
         restoreMapEligibility(from: localState.feed + localState.profile, ifRevision: mapRevision)
@@ -935,6 +1254,7 @@ final class BackendStore: ObservableObject {
         try requireActive()
         guard contentRevision == publicContentRevision else { throw CancellationError() }
         if userID != user.id { profileMetadata[userID] = identity }
+        restoreAuthoritativePosts(records)
         let visible = currentRecords(records, publicOnly: true)
         if restoreMapEligibility(from: visible, ifRevision: mapRevision) {
             try? await persistLocalState()
@@ -973,6 +1293,22 @@ final class BackendStore: ObservableObject {
         guard isActive else { return [] }
         return currentRecords(memoryIDs.compactMap { knownMemories[$0] }, publicOnly: publicOnly)
             .filter { $0.ownerId == user.id || Self.isPubliclyVisible($0) }
+            .filter { record in record.kind != "road" || roadRecords.value.contains { $0.id == record.id } }
+    }
+
+    /// Immediate, bounded preview of the visits already supplied by a public
+    /// map pin. No networking, disk reads or discovery of other cached history.
+    /// This is not a history page: the first authoritative page still loads
+    /// from its original cursor and replaces the preview.
+    func publicMapPlacePreview(_ place: RatedPOI) -> RatedPOI? {
+        guard isActive else { return nil }
+        let ids = Array(Set(place.checkIns.map(\.id)))
+        let records = cachedRecords(for: ids, publicOnly: true)
+            .filter { $0.kind == "poi" && $0.place?.id == place.id && !mapExcludedMemoryIDs.contains($0.id) }
+            .sorted { $0.activityDate == $1.activityDate
+                ? $0.id.uuidString < $1.id.uuidString : $0.activityDate > $1.activityDate }
+            .prefix(12)
+        return project(Array(records)).pois.first { $0.id == place.id }
     }
 
     /// Read-only readiness for one authorized memory, including attached Bubble
@@ -993,7 +1329,7 @@ final class BackendStore: ObservableObject {
         try requireActive()
         let revision = publicContentRevision
         let records = currentRecords(memoryIDs.compactMap { knownMemories[$0] })
-            .filter { $0.ownerId == user.id || Self.isPubliclyVisible($0) }
+            .filter { $0.kind != "road" && ($0.ownerId == user.id || Self.isPubliclyVisible($0)) }
         guard !records.isEmpty else { return ([], []) }
         // Explicitly opening a Post also prepares its published Bubble, just
         // as before; this never happens from the passive startup refresh.
@@ -1142,6 +1478,7 @@ final class BackendStore: ObservableObject {
         // media operation, preserving the filtered-return contract. From this
         // point on, a newer withdrawal cancels every progressive update.
         let contentRevision = publicContentRevision
+        if mapRevision == mapCacheRevision { restoreAuthoritativePosts(records) }
         let visible = currentRecords(records, publicOnly: true)
         // allMemories exhausts nextCursor before returning. A failed/partial
         // page never reaches this replacement, and absence only affects this
@@ -1181,10 +1518,22 @@ final class BackendStore: ObservableObject {
 
     /// Menus need content/ownership changes, not the store's byte-level upload
     /// progress. Use the emitted records: @Published sends before storage changes.
-    func manageableMemoriesPublisher(for reference: JourneyFolder.MemberReference) -> AnyPublisher<[BackendMemory], Never> {
+    func manageableMemoriesPublisher(for reference: JourneyFolder.MemberReference, memoryID: UUID? = nil) -> AnyPublisher<[BackendMemory], Never> {
         $ownedMemories.combineLatest($user.map(\.id).removeDuplicates())
-            .map { [weak self] records, ownerID in
-                self?.manageableMemories(for: reference, records: records, ownerID: ownerID) ?? []
+            .map { [weak self] records, ownerID -> [BackendMemory] in
+                guard let self else { return [] }
+                // A profile row is one memory, including when several visits share a pin.
+                // Look it up directly rather than scanning all visits at that place.
+                if let memoryID {
+                    guard let record = records[memoryID], record.ownerId == ownerID,
+                          !self.deletedMemoryIDs.contains(memoryID) else { return [] }
+                    switch reference {
+                    case .reel(let id) where record.kind == "reel" && record.id == id: return [record]
+                    case .poi(let id) where record.kind == "poi" && record.place?.id == id: return [record]
+                    default: return []
+                    }
+                }
+                return self.manageableMemories(for: reference, records: records, ownerID: ownerID)
             }
             .eraseToAnyPublisher()
     }
@@ -1230,6 +1579,761 @@ final class BackendStore: ObservableObject {
         await refreshAfterMemoryMutation()
     }
 
+    func editableCheckIn(id: UUID) async throws -> BackendMemory {
+        try requireActive()
+        guard !localState.queued.contains(where: { $0.id == id }),
+              !pendingPOIFeedbackIDs.contains(id) else {
+            throw BackendClientError.message("Let this check-in finish syncing, then try again.")
+        }
+        let memory = try await api.memory(id: id)
+        try requireActive()
+        guard memory.kind == "poi", memory.ownerId == user.id, !deletedMemoryIDs.contains(id) else {
+            throw BackendClientError.message("Only your own check-ins can be edited.")
+        }
+        guard memory.editRevision != nil else {
+            throw BackendClientError.message("Check-in editing isn't available on this server yet.")
+        }
+        return memory
+    }
+
+    func editCheckIn(_ baseline: BackendMemory, newPlace: POI?, visibility: String, feeling: String) async throws {
+        let id = baseline.id
+        let original = try beginMemoryMutation(id)
+        defer { pendingMemoryMutations.remove(id) }
+        guard let revision = baseline.editRevision, baseline.ownerId == user.id, original.kind == "poi",
+              !localState.queued.contains(where: { $0.id == id }), !pendingPOIFeedbackIDs.contains(id) else {
+            throw BackendClientError.message("Let this check-in finish syncing, then reopen it.")
+        }
+        var changes = BackendCheckInEdit(expectedRevision: revision)
+        if visibility != baseline.visibility { changes.visibility = visibility }
+        let previousFeeling = baseline.feedback?.endorsement ?? baseline.feedback?.customEmoji ?? ""
+        if feeling != previousFeeling { changes.feeling = feeling; changes.expectedFeeling = previousFeeling }
+        if let newPlace {
+            let selected = canonicalPlaceForSelection(newPlace)
+            let origin = CLLocationCoordinate2D(latitude: baseline.location.latitude, longitude: baseline.location.longitude)
+            guard POISelectionPolicy.distance(from: origin, to: selected.coordinate) <= POISelectionPolicy.searchRadius else {
+                throw BackendClientError.message("Choose a place within 500 m of the original check-in.")
+            }
+            if selected.id != baseline.place?.id {
+                if knownPlaceIDs.contains(selected.id) { changes.placeId = selected.id }
+                else { changes.place = .init(name: selected.name, category: selected.category.rawValue,
+                    coordinate: .init(latitude: selected.coordinate.latitude, longitude: selected.coordinate.longitude),
+                    sourceId: newPlace.id, directoryKind: selected.directoryKind?.rawValue) }
+            }
+        }
+        guard changes.place != nil || changes.placeId != nil || changes.visibility != nil || changes.feeling != nil else { return }
+        let saved = try await api.editCheckIn(id: id, changes: changes)
+        try requireActive()
+        guard saved.id == id, saved.ownerId == user.id, saved.kind == "poi", saved.visibility == visibility,
+              saved.editRevision == revision + 1, saved.createdAt == baseline.createdAt else {
+            throw BackendClientError.message("Couldn't confirm the update. Reopen this check-in.")
+        }
+        privateOverrides[id] = saved.visibility == "private" ? saved : nil
+        mapCacheRevision += 1
+        if Self.isPubliclyVisible(saved) { mapExcludedMemoryIDs.remove(id) }
+        remember([saved])
+        localState.mine.removeAll { $0.id == id }
+        localState.mine.append(saved)
+        localState.profile.removeAll { $0.id == id }
+        localState.feed.removeAll { $0.id == id }
+        if Self.isPubliclyVisible(saved) {
+            localState.profile.append(saved)
+            if Self.publicExpiry(for: saved) > Date() { localState.feed.append(saved) }
+        }
+        finishMemoryMutation(original, deleted: false, stillPublicCheckIn: Self.isPubliclyVisible(saved))
+        rebuildLocalProjections()
+        try? await persistLocalState()
+    }
+
+    // MARK: - Private map editor network bridge
+
+    var privateMapEditorNamespace: String {
+        let server = SHA256.hash(data: Data(api.baseURL.absoluteString.utf8))
+            .prefix(12).map { String(format: "%02x", $0) }.joined()
+        return "\(user.id.uuidString).\(server)"
+    }
+
+    /// Explicit evidence only. Missing rows in a partial/history read are not tombstones.
+    var privateMapEditorDeletedIDs: Set<UUID> { deletedMemoryIDs }
+
+    var privateMapEditorUnavailableIDs: Set<UUID> {
+        let unavailable = currentRecords(Array(knownMemories.values)).filter {
+            !isWritablePrivatePost($0)
+        }.map(\.id)
+        return Set(unavailable).union(deletedMemoryIDs).union(localState.queued.map(\.id)).union(pendingInputs.keys)
+            .union(localState.organizerHiddenPostIDs ?? [])
+    }
+
+    private func isWritablePrivatePost(_ row: BackendMemory) -> Bool {
+        isOrganizerPost(row) && row.visibility == "private" &&
+            (row.cluster == nil || editableLegacyMemberIDs(in: row) != nil)
+    }
+
+    func editableLegacyMemberIDs(in row: BackendMemory) -> [UUID]? {
+        guard supportsLegacyBubbleEditing, isOrganizerPost(row), let revision = row.editRevision, revision >= 0 else { return nil }
+        return validatedCluster(in: row)?.members.map(\.id)
+    }
+
+    /// Reading a cached, verified owner snapshot doesn't require network
+    /// availability or the separate capability to change its membership.
+    func readableOwnerLegacyMemberIDs(in row: BackendMemory) -> [UUID]? {
+        guard isActive, row.visibility == "private", isOrganizerPost(row),
+              !deletedMemoryIDs.contains(row.id), !blockedUserIDs.contains(row.ownerId),
+              localState.organizerHiddenPostIDs?.contains(row.id) != true else { return nil }
+        return validatedCluster(in: row)?.members.map(\.id)
+    }
+
+    /// Take original member identity, metadata and media from the owner's parent,
+    /// not a search of current standalone memories. A deleted source can still
+    /// have a perfectly valid owner snapshot.
+    func ownerLegacyBubbleItems(parentID: UUID, memberIDs: Set<UUID>? = nil) -> [MapPostInlineMember] {
+        guard let parent = ownedMemories[parentID], readableOwnerLegacyMemberIDs(in: parent) != nil,
+              let cluster = parent.cluster else { return [] }
+        let members = memberIDs.map { ids in cluster.members.filter { ids.contains($0.id) } } ?? cluster.members
+        let records = project(members.map { member in
+            var frozen = member
+            frozen.cluster = nil
+            return frozen
+        }, applyPendingFeedback: false)
+        return MapPostInlineMember.ownItems(snapshot: .init(pois: records.pois, reels: records.reels, bubbles: [], folders: []),
+            owner: user.id, excluding: parentID, confirmed: Set(members.map(\.id)))
+    }
+
+    /// Reading or editing the parent must not fetch up to fifty unrelated videos.
+    /// The server authorizes a frozen page's media via the parent, not its live source.
+    func hydrateOwnerLegacyPage(parentID: UUID, memberID: UUID?) async throws {
+        try requireActive()
+        guard let parent = ownedMemories[parentID], readableOwnerLegacyMemberIDs(in: parent) != nil,
+              let cluster = parent.cluster else { throw CancellationError() }
+        let media: [BackendMedia]
+        if let memberID {
+            guard let member = cluster.members.first(where: { $0.id == memberID }) else { throw CancellationError() }
+            media = member.media
+        } else { media = parent.media }
+        let revision = publicContentRevision
+        for item in media where localMedia[item.id] == nil {
+            try Task.checkCancellation()
+            try await prepareMedium(item, contentRevision: revision)
+        }
+    }
+
+    /// The parent of a local draft need not exist online yet. The selected
+    /// member must still be ours. Never hydrate a child Post's attached Bubble.
+    func hydrateOwnerInlinePage(parentID: UUID, memberID: UUID) async throws -> Bool {
+        try requireActive()
+        guard memberID != parentID, confirmedInlineMemberIDs(matching: [memberID]).contains(memberID), let row = ownedMemories[memberID] else { return false }
+        let revision = publicContentRevision
+        for medium in row.media where localMedia[medium.id] == nil {
+            try Task.checkCancellation()
+            try await prepareMedium(medium, contentRevision: revision)
+        }
+        try requireActive()
+        try Task.checkCancellation()
+        return confirmedInlineMemberIDs(matching: [memberID]).contains(memberID)
+    }
+
+    func ownerInlineBubbleItems(parentID: UUID, memberIDs: Set<UUID>) -> [MapPostInlineMember] {
+        guard !memberIDs.isEmpty else { return [] }
+        let allowed = confirmedInlineMemberIDs(matching: memberIDs).subtracting([parentID])
+        let rows = allowed.compactMap { id -> BackendMemory? in
+            guard var row = ownedMemories[id], row.ownerId == user.id, row.owner.id == user.id else { return nil }
+            row.cluster = nil; row.inlineBubbles = nil; row.inlinePlaceCategories = nil
+            return row
+        }
+        let value = project(rows, applyPendingFeedback: false)
+        return MapPostInlineMember.ownItems(snapshot: .init(pois: value.pois, reels: value.reels, bubbles: [], folders: []),
+            owner: user.id, excluding: parentID, confirmed: allowed)
+    }
+
+    /// Explicit Retry only. The owner archive, rather than individual public
+    /// GETs, is authoritative about which memories are still in their library.
+    /// Read metadata, enrich only the requested rows; no media, feed, or write request.
+    func retryOwnerBubbleMetadata(ids: Set<UUID>) async throws -> Set<UUID> {
+        try requireActive()
+        let revision = publicContentRevision, archiveGeneration = organizerArchiveGeneration
+        let archive = try await api.allMemories(path: "/v1/me/memories")
+        try requireActive()
+        try Task.checkCancellation()
+        guard revision == publicContentRevision, archiveGeneration == organizerArchiveGeneration else { throw CancellationError() }
+        let rows = currentRecords(archive.filter {
+            ids.contains($0.id) && $0.ownerId == user.id && $0.owner.id == user.id
+        })
+        let returned = Set(rows.map(\.id))
+        localState.mine.removeAll { returned.contains($0.id) }
+        localState.mine.append(contentsOf: rows)
+        remember(rows)
+        return returned
+    }
+
+    /// The durable editor checks this before uploading new assets to an older
+    /// server. Offline/unsupported intents remain local; publishing is unchanged.
+    @discardableResult
+    func preparePrivateMapEditor() async throws -> Bool {
+        try requireActive()
+        let capabilities = try await api.postLocationCapabilities()
+        try requireActive()
+        let supported = capabilities.features?.privatePostEditing == true
+        supportsPrivateMapEditing = supported
+        supportsPostLocationOrganizing = capabilities.features?.postLocationOrganizing == true
+        applyPublicationCapabilities(capabilities)
+        return supported
+    }
+
+    private func applyPublicationCapabilities(_ capabilities: BackendAPI.PostLocationCapabilities) {
+        supportsPostPublication = capabilities.features?.postPublication == true
+        supportsPostFriendsAudience = capabilities.features?.postFriendsAudience == true
+        supportsPostCompletion = capabilities.features?.postCompletion == true
+        supportsPostLikes = capabilities.features?.postLikes == true
+        supportsPostTitles = capabilities.features?.postTitles == true
+        supportsBubblePostWithdrawal = capabilities.features?.bubblePostWithdrawal == true
+        let inlineAvailable = capabilities.features?.inlinePostBubbles == true
+        let legacyAvailable = capabilities.features?.legacyBubbleEditing == true
+        if inlineAvailable != supportsInlinePostBubbles || legacyAvailable != supportsLegacyBubbleEditing {
+            supportsInlinePostBubbles = inlineAvailable
+            supportsLegacyBubbleEditing = legacyAvailable
+            organizerArchiveChanges.send(())
+        }
+    }
+
+    /// The private archive also contains the owner's public Posts. Never infer
+    /// editing permission from archive membership or a missing media download.
+    var privateMapEditorRecords: [BackendPrivateMapEditorRecord] {
+        organizerMapEditorRecords.filter { isWritablePrivatePost($0.memory) }
+    }
+
+    /// IDs come from confirmed private archive rows, never a map landmark or a local upload.
+    var ownInlineBubbleMemberIDs: Set<UUID> {
+        confirmedInlineMemberIDs(matching: nil)
+    }
+
+    private func confirmedInlineMemberIDs(matching wanted: Set<UUID>?) -> Set<UUID> {
+        guard isActive else { return [] }
+        let excluded = deletedMemoryIDs.union(localState.queued.map(\.id)).union(pendingInputs.keys)
+            .union(localState.organizerHiddenPostIDs ?? [])
+        let rows = wanted.map { ids in localState.mine.filter { ids.contains($0.id) } } ?? localState.mine
+        return Set(currentRecords(rows).lazy.filter { row in
+            row.ownerId == self.user.id && row.owner.id == self.user.id && !excluded.contains(row.id)
+                && (row.kind == "reel" || row.kind == "poi" && row.place != nil)
+                && row.roadTrace == nil && (row.moderationStatus == nil || row.moderationStatus == "approved")
+        }.map(\.id))
+    }
+
+    /// This is a link, not an embedded snapshot: reauthorize both ends of the
+    /// link rather than using knownMemories or expanding the owner's archive.
+    func readInlineBubbleMembers(parentID: UUID, offset: Int, requestedIDs: [UUID],
+                                 selecting selectedID: UUID? = nil) async throws -> [BackendMemory] {
+        try requireActive()
+        guard !requestedIDs.isEmpty, requestedIDs.count <= MapPostInlineBubble.maxMembers else { return [] }
+        let revision = publicContentRevision, contacts = contactsGeneration
+        let parent = try await api.memory(id: parentID)
+        func checkSession() throws {
+            try requireActive()
+            guard revision == publicContentRevision, contacts == contactsGeneration else { throw CancellationError() }
+        }
+        try checkSession()
+        guard parent.id == parentID, parent.kind == "reel", parent.ownerId == parent.owner.id,
+              !deletedMemoryIDs.contains(parentID), !blockedUserIDs.contains(parent.ownerId),
+              Self.isPubliclyVisible(parent) else { return [] }
+        let groupIDs = Self.inlineMemberIDs(in: parent.inlineBubbles ?? [], at: offset, matching: requestedIDs)
+        // Recheck the entire tapped group's identity even when fetching bytes
+        // for just one page. A neighboring group can contain the same visit.
+        let memberIDs = selectedID.map { id in groupIDs.filter { $0 == id } } ?? groupIDs
+        var rows: [UUID: BackendMemory] = [:]
+        for start in stride(from: 0, to: memberIDs.count, by: 4) {
+            let batch = memberIDs[start..<min(start + 4, memberIDs.count)]
+            try await withThrowingTaskGroup(of: BackendMemory?.self) { group in
+                for id in batch where id != parentID {
+                    group.addTask { try await self.fetchInlineBubbleMember(id, ownerID: parent.ownerId) }
+                }
+                for try await row in group { if let row { rows[row.id] = row } }
+            }
+            try checkSession()
+        }
+        return memberIDs.compactMap { rows[$0] }
+    }
+
+    /// Adjacent bubbles can have the same text offset. Never join their
+    /// members together, even when a viewing user's permissions have changed.
+    static func inlineMemberIDs(in groups: [MapPostInlineBubble], at offset: Int, matching ids: [UUID]) -> [UUID] {
+        let wanted = Set(ids), candidates = groups.filter { $0.offset == offset }
+        let match = candidates.first { $0.memberIds == ids }
+            ?? candidates.first { wanted.isSubset(of: Set($0.memberIds)) }
+            ?? candidates.first { !$0.memberIds.isEmpty && Set($0.memberIds).isSubset(of: wanted) }
+        return (match?.memberIds ?? []).filter { wanted.contains($0) }
+    }
+
+    private func fetchInlineBubbleMember(_ id: UUID, ownerID: UUID) async throws -> BackendMemory? {
+        do {
+            var row = try await api.memory(id: id)
+            try requireActive()
+            guard row.id == id, row.ownerId == ownerID, row.owner.id == ownerID,
+                  !blockedUserIDs.contains(ownerID), !deletedMemoryIDs.contains(id),
+                  (row.kind == "poi" && row.place != nil || row.kind == "reel"), row.roadTrace == nil,
+                  row.moderationStatus == nil || row.moderationStatus == "approved",
+                  ownerID == user.id || Self.isPubliclyVisible(row) else { return nil }
+            // A link grants no access to a legacy snapshot or a child's own group.
+            row.cluster = nil; row.inlineBubbles = nil; row.inlinePlaceCategories = nil
+            return row
+        } catch let BackendClientError.http(status, _, _) where [403, 404, 410].contains(status) {
+            return nil
+        }
+    }
+
+    /// Only the current page downloads video. A slow download cannot resurrect
+    /// a withdrawn parent/member: re-check the link before exposing the local URL.
+    func hydrateInlineBubbleMember(parentID: UUID, offset: Int, memberID: UUID,
+                                  matching groupIDs: [UUID]? = nil) async throws -> BackendMemory? {
+        let revision = publicContentRevision, contacts = contactsGeneration
+        let requested = groupIDs ?? [memberID]
+        guard let row = try await readInlineBubbleMembers(parentID: parentID, offset: offset, requestedIDs: requested,
+                                                          selecting: memberID).first
+        else { return nil }
+        var downloaded = false
+        for medium in row.media where localMedia[medium.id] == nil {
+            do { try await prepareMedium(medium, contentRevision: revision) }
+            catch let BackendClientError.http(status, _, _) where [403, 404, 410].contains(status) { return nil }
+            downloaded = true
+        }
+        try requireActive()
+        guard revision == publicContentRevision, contacts == contactsGeneration else { throw CancellationError() }
+        if downloaded {
+            return try await readInlineBubbleMembers(parentID: parentID, offset: offset, requestedIDs: requested,
+                                                     selecting: memberID).first
+        }
+        return row
+    }
+
+    func projectInlineBubbleMember(_ row: BackendMemory) -> (poi: RatedPOI?, post: RealPost?) {
+        guard isActive, !deletedMemoryIDs.contains(row.id), !blockedUserIDs.contains(row.ownerId) else { return (nil, nil) }
+        let visible = project([row], applyPendingFeedback: false)
+        return (visible.pois.first, visible.reels.first)
+    }
+
+    private func isOrganizerPost(_ record: BackendMemory) -> Bool {
+        record.ownerId == user.id && record.owner.id == user.id && record.kind == "reel"
+            && (record.visibility == "private" || record.visibility == "public" || record.visibility == "friends")
+            && (record.moderationStatus == nil || record.moderationStatus == "approved")
+    }
+
+    var organizerMapUnavailableIDs: Set<UUID> {
+        Set(currentRecords(Array(knownMemories.values)).filter { !isOrganizerPost($0) }.map(\.id))
+            .union(deletedMemoryIDs).union(localState.queued.map(\.id)).union(pendingInputs.keys)
+            .union(localState.organizerHiddenPostIDs ?? [])
+    }
+
+    var organizerMapEditorRecords: [BackendPrivateMapEditorRecord] {
+        guard isActive else { return [] }
+        let queued = Set(localState.queued.map(\.id))
+        return currentRecords(localState.mine).filter {
+            isOrganizerPost($0)
+                && !deletedMemoryIDs.contains($0.id) && !queued.contains($0.id)
+                && localState.organizerHiddenPostIDs?.contains($0.id) != true
+                && pendingInputs[$0.id] == nil
+        }.sorted {
+            $0.activityDate == $1.activityDate ? $0.id.uuidString < $1.id.uuidString : $0.activityDate > $1.activityDate
+        }.compactMap { memory in
+            guard let post = project([memory]).reels.first else { return nil }
+            return .init(memory: memory, post: post, media: memory.media.map {
+                .init(metadata: $0, localURL: localMedia[$0.id], posterURL: localPosters[$0.id])
+            })
+        }
+    }
+
+    func hydratePrivateMapEditorRecords(ids: [UUID]) async throws -> [BackendPrivateMapEditorRecord] {
+        try requireActive()
+        let requested = Set(ids)
+        let allowed = Set(privateMapEditorRecords.map(\.id))
+        guard requested.isSubset(of: allowed) else {
+            throw BackendClientError.message("Only your confirmed private Posts can be edited here.")
+        }
+        let records = try await hydrateOrganizerMapEditorRecords(ids: ids)
+        guard records.allSatisfy({ isWritablePrivatePost($0.memory) }) else {
+            throw BackendClientError.message("This Post is no longer a private editable Post.")
+        }
+        return records
+    }
+
+    /// Publishing is an audience change on this exact saved Post, never a create
+    /// or a replay of the offline outbox. Only the server's confirmed row is rendered.
+    @discardableResult
+    func changePostPublication(id: UUID, expectedRevision: Int, visibility: String) async throws -> BackendMemory {
+        if supportsPostPublication != true { _ = try await preparePrivateMapEditor() }
+        guard supportsPostPublication == true,
+              ["private", "public"].contains(visibility) || (visibility == "friends" && supportsPostFriendsAudience)
+        else { throw BackendClientError.message("This publishing option isn't available on this server yet.") }
+        let original = try beginMemoryMutation(id)
+        defer { pendingMemoryMutations.remove(id) }
+        guard isOrganizerPost(original), original.cluster == nil || (visibility == "private" && supportsBubblePostWithdrawal)
+                || (supportsLegacyBubbleEditing && validatedCluster(in: original) != nil),
+              visibility == "private" || original.inlineBubbles?.isEmpty != false || supportsInlinePostBubbles,
+              expectedRevision >= 0, expectedRevision < Int.max,
+              (original.editRevision ?? 0) == expectedRevision, !organizerMapUnavailableIDs.contains(id) else {
+            throw BackendClientError.message("This Post changed. Reopen it before changing who can see it.")
+        }
+        guard original.visibility != visibility else { return original }
+        var saved: BackendMemory
+        do {
+            saved = try await api.changePostPublication(id: id, expectedRevision: expectedRevision, visibility: visibility)
+        } catch let error as BackendClientError {
+            if case .http(status: 409, message: _, code: _) = error,
+               let latest = try? await api.memory(id: id), isActive, latest.id == id, isOrganizerPost(latest),
+               latest.cluster?.id == original.cluster?.id, latest.createdAt == original.createdAt, !deletedMemoryIDs.contains(id),
+               let revision = latest.editRevision, revision > expectedRevision,
+               revision >= (ownedMemories[id]?.editRevision ?? 0) {
+                // A different device saved a newer version. Show it for review;
+                // never replay this audience intent onto that unseen revision.
+                await adoptConfirmedPublication(latest)
+            }
+            throw error
+        }
+        try requireActive()
+        // Changing the audience doesn't rewrite the document. A thinner PATCH
+        // projection and concurrently hidden members can both look like missing
+        // groups: consult the authenticated parent once, never copy old IDs back.
+        // The normal, complete ACK requires no extra request.
+        if saved.id == id, isOrganizerPost(saved), saved.visibility == visibility,
+           saved.editRevision == expectedRevision + 1, original.cluster == nil,
+           original.inlineBubbles?.isEmpty == false, original.inlineBubbles != saved.inlineBubbles {
+            do {
+                saved = try await api.memory(id: id)
+            } catch let BackendClientError.http(status, _, _) where [401, 403, 404, 410].contains(status) {
+                throw BackendClientError.message("This Post is no longer available. Refresh to see the latest version.")
+            } catch {
+                // The mutation already succeeded. Offline/transport failure is
+                // not an invitation to republish or expose old member metadata.
+                // Keep the server's narrower successful response until refresh.
+            }
+            try requireActive()
+        }
+        guard saved.id == id, isOrganizerPost(saved), saved.visibility == visibility, saved.cluster?.id == original.cluster?.id,
+              saved.cluster?.members.map(\.id) == original.cluster?.members.map(\.id),
+              saved.editRevision == expectedRevision + 1, !deletedMemoryIDs.contains(id),
+              (ownedMemories[id]?.editRevision ?? 0) <= expectedRevision + 1,
+              saved.title == original.title, saved.caption == original.caption, saved.media.map(\.id) == original.media.map(\.id),
+              saved.location.latitude == original.location.latitude, saved.location.longitude == original.location.longitude,
+              saved.locationId == original.locationId, saved.locationName == original.locationName,
+              saved.createdAt == original.createdAt, original.publishedAt == nil || saved.publishedAt == original.publishedAt,
+              visibility == "private" || saved.publishedAt != nil else {
+            throw BackendClientError.message("Couldn't confirm this audience change. Refresh and reopen the Post.")
+        }
+        await adoptConfirmedPublication(saved)
+        try requireActive()
+        return saved
+    }
+
+    private func adoptConfirmedPublication(_ saved: BackendMemory) async {
+        let id = saved.id
+        publicContentRevision += 1
+        mapCacheRevision += 1
+        invalidateRefresh()
+        invalidatePostReads()
+        privateOverrides[id] = saved.visibility == "private" ? saved : nil
+        knownMemories[id] = saved
+        ownedMemories[id] = saved
+        localState.mine.removeAll { $0.id == id }
+        localState.mine.append(saved)
+        localState.feed.removeAll { $0.id == id }
+        localState.profile.removeAll { $0.id == id }
+        localState.posts?.removeAll { $0.id == id }
+        if Self.isPubliclyVisible(saved) {
+            mapExcludedMemoryIDs.remove(id)
+            restoreAuthoritativePosts([saved])
+            localState.profile.append(saved)
+            localState.posts = (localState.posts ?? []) + [saved]
+            if Self.publicExpiry(for: saved) > Date() { localState.feed.append(saved) }
+        } else {
+            mapExcludedMemoryIDs.insert(id)
+            withdrawnPostIDs.insert(id)
+            commentThreads.removeValue(forKey: .memory(id))
+        }
+        if saved.visibility == "private", let privatePost = project([saved]).reels.first {
+            // A Post being withdrawn doesn't change any place, road, pending
+            // upload or other Post. In particular, don't remount the whole
+            // background map while its owner's card is changing reader.
+            archive.withdrawServerPost(privatePost, bubble: journey(for: id))
+            if ownPublicReels.contains(where: { $0.id == id }) {
+                ownPublicReels.removeAll { $0.id == id }
+                ownPublicSnapshots.send((ownPublicPOIs, ownPublicReels))
+            }
+            func remove<T: Identifiable>(from subject: CurrentValueSubject<[T], Never>) where T.ID == UUID {
+                if subject.value.contains(where: { $0.id == id }) {
+                    subject.send(subject.value.filter { $0.id != id })
+                }
+            }
+            remove(from: feedReels)
+            remove(from: postFeedReels)
+            // BackendMemory's wire model is not Identifiable.
+            for stream in [feedRecords, postFeedRecords] where stream.value.contains(where: { $0.id == id }) {
+                stream.send(stream.value.filter { $0.id != id })
+            }
+        } else {
+            rebuildLocalProjections()
+        }
+        if !Self.isPubliclyVisible(saved) { publicContentChanges.send([id]) }
+        organizerArchiveChanges.send(())
+        do { try await persistLocalState() }
+        catch { issue = "Your audience change was saved. The offline copy will update when you reconnect." }
+    }
+
+    func hydrateOrganizerMapEditorRecords(ids: [UUID]) async throws -> [BackendPrivateMapEditorRecord] {
+        try requireActive()
+        let requested = Set(ids)
+        guard !requested.isEmpty else { return [] }
+        guard requested.isSubset(of: Set(organizerMapEditorRecords.map(\.id))) else {
+            throw BackendClientError.message("This Post is no longer available on your map.")
+        }
+        let legacyPrivate = requested.filter { id in
+            guard let owner = ownedMemories[id], owner.visibility == "private" else { return false }
+            return editableLegacyMemberIDs(in: owner) != nil
+        }
+        for id in legacyPrivate { try await hydrateOwnerLegacyPage(parentID: id, memberID: nil) }
+        _ = try await ensureMedia(for: Array(requested.subtracting(legacyPrivate)))
+        try requireActive()
+        let records = organizerMapEditorRecords.filter { requested.contains($0.id) }
+        guard records.count == requested.count else {
+            throw BackendClientError.message("This Post changed while its media was loading. Refresh and try again.")
+        }
+        return records
+    }
+
+    func applyPrivateMapEdits(mutationID: UUID, posts: [BackendPrivatePostEdit],
+                              expectedSourceGroups: [BackendPrivatePostSourceGroup] = []) async throws -> [BackendMemory] {
+        try requireActive()
+        guard !posts.contains(where: { $0.inlineBubbles != nil }) || supportsInlinePostBubbles else {
+            throw BackendClientError.message("Your Bubbles need a server update. The draft stays on this phone.")
+        }
+        let ids = Set(posts.map(\.id))
+        guard !posts.isEmpty, posts.count <= 100, ids.count == posts.count,
+              posts.allSatisfy({ edit in
+                  (edit.expectedRevision.map { $0 >= 0 && $0 < Int.max } ?? true)
+                      && CLLocationCoordinate2DIsValid(.init(latitude: edit.location.latitude, longitude: edit.location.longitude))
+                      && edit.mediaIds.count <= 9 && Set(edit.mediaIds).count == edit.mediaIds.count
+              }), expectedSourceGroups.count <= 100,
+              Set(expectedSourceGroups.map(\.locationId)).count == expectedSourceGroups.count,
+              expectedSourceGroups.allSatisfy({ group in
+                  !group.postIds.isEmpty && Set(group.postIds).count == group.postIds.count
+                      && Set(group.postIds).isSubset(of: ids)
+              }) else {
+            throw BackendClientError.message("This private Post edit is invalid. Keep your draft and try again.")
+        }
+        guard ids.isDisjoint(with: pendingMemoryMutations), ids.isDisjoint(with: deletedMemoryIDs),
+              ids.isDisjoint(with: localState.organizerHiddenPostIDs ?? []),
+              !localState.queued.contains(where: { ids.contains($0.id) }),
+              !ids.contains(where: { pendingInputs[$0] != nil }) else {
+            throw BackendClientError.message("Wait for the existing save to finish before editing these Posts.")
+        }
+        var originalClusters: [UUID: BackendCluster] = [:]
+        for edit in posts {
+            let existing = ownedMemories[edit.id] ?? knownMemories[edit.id]
+            if let members = edit.legacyBubbleMemberIds {
+                guard let existing, isWritablePrivatePost(existing), supportsLegacyBubbleEditing,
+                      let cluster = existing.cluster, cluster.id == edit.id, edit.expectedRevision != nil, edit.inlineBubbles == nil,
+                      members.count <= 50, !members.contains(edit.id), Set(members).count == members.count else {
+                    throw BackendClientError.message("This original Bubble is not available to edit. Your draft is kept.")
+                }
+                originalClusters[edit.id] = cluster
+            } else if let existing {
+                guard isWritablePrivatePost(existing), existing.cluster == nil else {
+                    throw BackendClientError.message("Only your private Posts can be edited here.")
+                }
+            }
+        }
+        pendingMemoryMutations.formUnion(ids)
+        defer { pendingMemoryMutations.subtract(ids) }
+        let returned = try await api.applyPrivateMapEdits(mutationID: mutationID, posts: posts,
+                                                        expectedSourceGroups: expectedSourceGroups)
+        try requireActive()
+        let byID = Dictionary(returned.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func confirmsSnapshot(_ edit: BackendPrivatePostEdit, _ saved: BackendMemory, revision: Int) -> Bool {
+            guard let memberIDs = edit.legacyBubbleMemberIds else { return saved.cluster == nil }
+            guard let original = originalClusters[edit.id], let cluster = validatedCluster(in: saved),
+                  cluster.id == original.id, cluster.title == original.title else { return false }
+            guard revision == (edit.expectedRevision ?? 0) + 1 else { return true } // handled as a conflict by the queue
+            guard saved.caption == edit.caption, saved.media.map(\.id) == edit.mediaIds,
+                  cluster.members.map(\.id) == memberIDs else { return false }
+            let previously = Dictionary(uniqueKeysWithValues: original.members.map { ($0.id, $0) })
+            return cluster.members.allSatisfy { member in
+                guard let old = previously[member.id] else { return true }
+                return old.ownerId == member.ownerId && old.kind == member.kind && old.title == member.title &&
+                    old.caption == member.caption && old.media == member.media && old.location == member.location &&
+                    old.place?.id == member.place?.id && old.createdAt == member.createdAt && old.publishedAt == member.publishedAt
+            }
+        }
+        guard returned.count == posts.count, byID.count == posts.count, Set(byID.keys) == ids,
+              ids.isDisjoint(with: deletedMemoryIDs), posts.allSatisfy({ edit in
+                  guard let saved = byID[edit.id], let revision = saved.editRevision else { return false }
+                  return saved.ownerId == user.id && saved.owner.id == user.id && saved.kind == "reel"
+                      && saved.visibility == "private"
+                      && (edit.postCompleted != true || saved.postCompleted == true)
+                      && confirmsSnapshot(edit, saved, revision: revision)
+                      && (revision != (edit.expectedRevision ?? 0) + 1 || edit.inlineBubbles == nil ||
+                          ((saved.inlineBubbles ?? []) == edit.inlineBubbles && (edit.inlineBubbles?.isEmpty == true || saved.caption == edit.caption)))
+                      && (revision != (edit.expectedRevision ?? 0) + 1 || edit.title == nil ||
+                          PostCaption.visibleText(saved.title) == PostCaption.visibleText(edit.title))
+                      && (saved.locationId != nil || (edit.legacyBubbleMemberIds != nil && saved.id == edit.locationId))
+                      && saved.media.count <= 9
+                      && Set(saved.media.map(\.id)).count == saved.media.count
+                      && revision > (edit.expectedRevision ?? 0)
+                      && CLLocationCoordinate2DIsValid(.init(latitude: saved.location.latitude, longitude: saved.location.longitude))
+              }) else {
+            throw BackendClientError.message("The server didn't confirm this private edit. Your draft is still on this phone.")
+        }
+        // Receipt replay returns the current server record, not necessarily the
+        // first reply. Never roll back a newer revision already read locally.
+        let accepted = try posts.map { edit -> BackendMemory in
+            let saved = byID[edit.id]!
+            guard let current = ownedMemories[edit.id] else { return saved }
+            guard saved.createdAt == current.createdAt, saved.publishedAt == current.publishedAt else {
+                throw BackendClientError.message("The edit changed the Post's original time. Refresh before retrying.")
+            }
+            if (current.editRevision ?? 0) > (saved.editRevision ?? 0) {
+                guard current.ownerId == user.id, current.visibility == "private", current.kind == "reel",
+                      current.cluster?.id == saved.cluster?.id else {
+                    throw BackendClientError.message("This Post changed elsewhere. Your draft is still on this phone.")
+                }
+                return current
+            }
+            return saved
+        }
+        publicContentRevision += 1
+        invalidateRefresh()
+        invalidatePostReads()
+        let acceptedByID = Dictionary(uniqueKeysWithValues: accepted.map { ($0.id, $0) })
+        localState.mine.removeAll { ids.contains($0.id) }
+        localState.mine.append(contentsOf: accepted)
+        // A private edit can never create or retain a public-feed projection.
+        localState.profile.removeAll { ids.contains($0.id) }
+        localState.feed.removeAll { ids.contains($0.id) }
+        localState.posts?.removeAll { ids.contains($0.id) }
+        for (id, saved) in acceptedByID {
+            knownMemories[id] = saved
+            if privateOverrides[id] != nil { privateOverrides[id] = saved }
+        }
+        rebuildLocalProjections()
+        publicContentChanges.send(ids)
+        do { try await persistLocalState() }
+        catch {
+            // The server already committed. Keep this outcome distinct from a
+            // failed edit; the editor also owns its durable acknowledged state.
+            issue = "Your private edit is saved. Its offline copy will update when you reconnect."
+        }
+        try requireActive()
+        return accepted
+    }
+
+    /// Moves only existing records. A successful response replaces the rows
+    /// already present in each surface; it never inserts a Post into a feed.
+    func applyMapSpatialEdits(mutationID: UUID, posts: [BackendPostSpatialEdit],
+                              expectedSourceGroups: [BackendPrivatePostSourceGroup]) async throws -> [BackendMemory] {
+        try requireActive()
+        let ids = Set(posts.map(\.id))
+        guard (1...100).contains(posts.count), ids.count == posts.count,
+              ids.isDisjoint(with: organizerMapUnavailableIDs),
+              ids.isDisjoint(with: pendingMemoryMutations),
+              posts.allSatisfy({ $0.expectedRevision >= 0 && $0.expectedRevision < Int.max &&
+                  CLLocationCoordinate2DIsValid(.init(latitude: $0.location.latitude, longitude: $0.location.longitude)) }),
+              expectedSourceGroups.count <= 100,
+              Set(expectedSourceGroups.map(\.locationId)).count == expectedSourceGroups.count,
+              expectedSourceGroups.allSatisfy({ !$0.postIds.isEmpty && Set($0.postIds).count == $0.postIds.count
+                  && Set($0.postIds).isSubset(of: ids) }) else {
+            throw BackendClientError.message("These Posts can't be moved right now. Your layout is still saved on this phone.")
+        }
+        let originals = Dictionary(uniqueKeysWithValues: currentRecords(localState.mine).filter { ids.contains($0.id) }
+            .map { ($0.id, $0) })
+        guard originals.count == ids.count, originals.values.allSatisfy(isOrganizerPost) else {
+            throw BackendClientError.message("Reconnect to confirm the original Posts before moving them.")
+        }
+        pendingMemoryMutations.formUnion(ids)
+        defer { pendingMemoryMutations.subtract(ids) }
+        let result = try await api.applyMapSpatialEdits(.init(mutationId: mutationID, posts: posts,
+                                                              expectedSourceGroups: expectedSourceGroups))
+        try requireActive()
+        var byID = Dictionary(result.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard Set(byID.keys) == ids, result.count == ids.count, ids.isDisjoint(with: organizerMapUnavailableIDs) else {
+            throw BackendClientError.message("The server didn't confirm this move. Your local layout is kept.")
+        }
+        for edit in posts {
+            let saved = byID[edit.id]!, original = originals[edit.id]!
+            guard saved.editRevision == edit.expectedRevision + 1,
+                  (ownedMemories[edit.id]?.editRevision ?? 0) <= edit.expectedRevision + 1 else {
+                throw BackendClientError.http(status: 409, message: "This Post changed elsewhere.", code: "edit_conflict")
+            }
+            guard isOrganizerPost(saved), saved.visibility == original.visibility,
+                  saved.locationId == edit.locationId, saved.location.latitude == edit.location.latitude,
+                  saved.location.longitude == edit.location.longitude, saved.locationName == original.locationName,
+                  saved.caption == original.caption, saved.title == original.title, saved.media.map(\.id) == original.media.map(\.id),
+                  saved.cluster?.id == original.cluster?.id,
+                  saved.cluster?.members.map(\.id) == original.cluster?.members.map(\.id),
+                  saved.createdAt == original.createdAt, saved.publishedAt == original.publishedAt,
+                  saved.expiresAt == original.expiresAt else {
+                throw BackendClientError.http(status: 409, message: "The server returned a different Post. Your layout is kept.", code: "edit_conflict")
+            }
+            // The acknowledged delta is spatial. Even a malformed response
+            // cannot replace media metadata or embedded Bubble snapshot data.
+            var moved = original
+            moved.location = saved.location
+            moved.locationId = saved.locationId
+            moved.editRevision = saved.editRevision
+            byID[edit.id] = moved
+        }
+        publicContentRevision += 1
+        mapCacheRevision += 1
+        invalidateRefresh()
+        invalidatePostReads()
+        localState.mine = localState.mine.map { byID[$0.id] ?? $0 }
+        localState.profile = localState.profile.map { byID[$0.id] ?? $0 }
+        localState.feed = localState.feed.map { byID[$0.id] ?? $0 }
+        localState.posts = localState.posts?.map { byID[$0.id] ?? $0 }
+        let accepted = posts.map { byID[$0.id]! }
+        for saved in accepted {
+            knownMemories[saved.id] = saved
+            if privateOverrides[saved.id] != nil { privateOverrides[saved.id] = saved }
+        }
+        rebuildLocalProjections()
+        // publicContentChanges means "withdraw these IDs" to the map/feed
+        // subscribers. A spatial edit must never withdraw a published Post.
+        organizerArchiveChanges.send(())
+        do { try await persistLocalState() }
+        catch { issue = "Your move is saved. Its offline copy will update when you reconnect." }
+        try requireActive()
+        return accepted
+    }
+
+    /// Inputs are the editor's already-normalized, durable files. Their stable
+    /// local ID is the upload idempotency key; neither success nor failure deletes them.
+    func uploadPrivateMapMedia(localID: UUID, url: URL, videoURL: URL?) async throws -> BackendMedia {
+        try requireActive()
+        guard url.isFileURL, videoURL?.isFileURL != false else {
+            throw BackendClientError.message("Choose media saved on this device.")
+        }
+        if let videoURL {
+            try await PublishVideoNormalizer.validatePreparedFile(at: videoURL)
+            try requireActive()
+            let media = try await api.uploadVideo(at: videoURL, idempotencyKey: localID,
+                                                 checkActive: { try self.requireActive() })
+            try requireActive()
+            guard media.mimeType == "video/mp4", media.path == "/v1/media/\(media.id.uuidString.lowercased())" else {
+                throw BackendClientError.message("The server didn't confirm this video upload.")
+            }
+            let (cached, poster) = try await BackendPrivateMapEditorMediaIO.cacheVideo(at: videoURL, media: media, disk: mediaDisk)
+            try requireActive()
+            localMedia[media.id] = cached
+            localPosters[media.id] = poster
+            return media
+        }
+        let payload = try await BackendPrivateMapEditorMediaIO.photoPayload(at: url)
+        try requireActive()
+        let media = try await api.uploadPhoto(payload.data, mimeType: payload.mimeType, idempotencyKey: localID)
+        try requireActive()
+        guard media.mimeType == payload.mimeType, media.path == "/v1/media/\(media.id.uuidString.lowercased())" else {
+            throw BackendClientError.message("The server didn't confirm this photo upload.")
+        }
+        let cached = try await mediaDisk.write(payload.data, for: media.id, mimeType: media.mimeType)
+        try requireActive()
+        localMedia[media.id] = cached
+        return media
+    }
+
     /// Editing changes this record in place; it is not a new publication and
     /// must not restart the active-map clock. A queued upload remains immutable
     /// until the server confirms it, because its original request may be live.
@@ -1239,14 +2343,18 @@ final class BackendStore: ObservableObject {
         guard original.kind == "reel", !localState.queued.contains(where: { $0.id == memoryID }) else {
             throw BackendClientError.message("You can edit this reel after it finishes sharing.")
         }
+        guard original.inlineBubbles?.isEmpty != false else {
+            throw BackendClientError.message("Use the private Post editor to edit text with inline Bubbles.")
+        }
         let text = caption.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.utf16.count <= 2200, !text.isEmpty || !original.media.isEmpty || original.cluster != nil else {
+        guard text.utf16.count <= 2200, !text.isEmpty || PostCaption.visibleText(original.title) != nil
+                || !original.media.isEmpty || original.cluster != nil else {
             throw BackendClientError.message(text.isEmpty ? "Keep a caption on a text-only reel." : "Keep the caption under 2,200 characters.")
         }
         let saved = try await api.updateMemoryCaption(id: memoryID, caption: text)
         try requireActive()
         guard saved.id == memoryID, saved.ownerId == user.id, saved.kind == "reel",
-              saved.caption == text, saved.visibility == original.visibility,
+              saved.caption == text, saved.title == original.title, saved.visibility == original.visibility,
               saved.createdAt == original.createdAt, saved.publishedAt == original.publishedAt,
               saved.locationName == original.locationName, saved.locationId == original.locationId,
               saved.media.map(\.id) == original.media.map(\.id),
@@ -1300,14 +2408,38 @@ final class BackendStore: ObservableObject {
         defer { pendingMemoryMutations.remove(memoryID) }
         try await api.deleteMemory(id: memoryID)
         try requireActive()
+        recordConfirmedDeletion(original)
+        try? await persistLocalState()
+        if refreshAfterward { await refreshAfterMemoryMutation() }
+    }
+
+    /// Never downgrade an editor deletion to an unconditional archive/public delete.
+    func deletePrivateMapPost(id: UUID, revision: Int, preservingMedia: Set<UUID>) async throws {
+        let original = try beginMemoryMutation(id)
+        defer { pendingMemoryMutations.remove(id) }
+        guard original.kind == "reel", original.visibility == "private", original.cluster == nil,
+              !localState.queued.contains(where: { $0.id == id }), pendingInputs[id] == nil,
+              revision >= 0, (original.editRevision ?? 0) == revision else {
+            throw BackendClientError.message("This Post changed. Reopen it before deleting.")
+        }
+        do {
+            try await api.deletePrivateMapPost(id: id, revision: revision)
+        } catch let BackendClientError.http(status, _, _) where [400, 422].contains(status) {
+            throw BackendClientError.message("This server doesn’t support safe map Post deletion yet. Your Post was kept.")
+        }
+        try requireActive()
+        recordConfirmedDeletion(original, preservingMedia: preservingMedia)
+        try await persistLocalState()
+    }
+
+    private func recordConfirmedDeletion(_ original: BackendMemory, preservingMedia: Set<UUID> = []) {
+        let memoryID = original.id
         deletedMemoryIDs.insert(memoryID)
         removePendingPOIFeedback(memoryID)
         privateOverrides.removeValue(forKey: memoryID)
         ownedMemories.removeValue(forKey: memoryID)
         knownMemories.removeValue(forKey: memoryID)
-        finishMemoryMutation(original, deleted: true)
-        try? await persistLocalState()
-        if refreshAfterward { await refreshAfterMemoryMutation() }
+        finishMemoryMutation(original, deleted: true, preservingMedia: preservingMedia)
     }
 
     func blockUser(id: UUID) async throws {
@@ -1316,6 +2448,9 @@ final class BackendStore: ObservableObject {
         try await api.block(userID: id)
         try requireActive()
         blockedUserIDs.insert(id)
+        inlineBubbleAccessChanges.send(())
+        contactsGeneration &+= 1
+        inboxGeneration &+= 1
         publicContentRevision += 1
         invalidatePOISocialReads()
         conversations.removeAll { $0.peer.id == id }
@@ -1367,20 +2502,43 @@ final class BackendStore: ObservableObject {
     private func currentRecords(_ records: [BackendMemory], publicOnly: Bool = false) -> [BackendMemory] {
         records.compactMap { record in
             guard !deletedMemoryIDs.contains(record.id), !blockedUserIDs.contains(record.ownerId) else { return nil }
-            let current = privateOverrides[record.id] ?? record
+            if withdrawnPostIDs.contains(record.id), publicOnly || record.ownerId != user.id { return nil }
+            let current: BackendMemory
+            if let override = privateOverrides[record.id], record.ownerId == override.ownerId,
+               (record.visibility == "private" || record.kind == "poi" || record.kind == "reel" && supportsPostPublication == true),
+               let revision = record.editRevision,
+               revision > (override.editRevision ?? 0) {
+                // A privacy override still suppresses stale public reads, but
+                // must not hide a newer confirmed private-map edit forever.
+                current = record
+            } else if let override = privateOverrides[record.id] {
+                current = override
+            } else if record.ownerId == user.id, let newer = ownedMemories[record.id],
+                      (newer.visibility == record.visibility || record.kind == "poi" || record.kind == "reel" && supportsPostPublication == true),
+                      newer.moderationStatus == record.moderationStatus,
+                      (newer.editRevision ?? 0) > (record.editRevision ?? 0) {
+                // A map GET can return after the spatial mutation's response.
+                // Do not let that older location overwrite our CAS-confirmed
+                // row. A real privacy/moderation change is never suppressed.
+                current = newer
+            } else { current = record }
             return publicOnly && !Self.isPubliclyVisible(current) ? nil : current
         }
     }
 
     private static func isPubliclyVisible(_ record: BackendMemory) -> Bool {
-        record.visibility == "public" && (record.moderationStatus == nil || record.moderationStatus == "approved")
+        // For Posts, shared projections are the audience-scoped responses of
+        // the authenticated API. A friends-only POI/road is not a public item.
+        (record.visibility == "public" || (record.kind == "reel" && record.visibility == "friends")) &&
+        (record.moderationStatus == nil || record.moderationStatus == "approved")
     }
 
     private static func publicExpiry(for record: BackendMemory) -> Date {
-        guard record.visibility == "public", record.moderationStatus != "local_pending" else { return record.expiresAt }
-        // Normalize pre-72-hour disk snapshots too; publication, not capture,
-        // starts the public clock. Queued local previews keep their own lifetime.
-        return record.activityDate.addingTimeInterval(StoryReadKeys.freshWindow)
+        guard Self.isPubliclyVisible(record) else { return record.expiresAt }
+        // Older server/cache records may still carry a 72-hour expiry. Always
+        // apply the current client window from publication, not capture time.
+        // This only projects eligibility; stored history and queued previews remain intact.
+        return StoryReadKeys.expiresAt(forActivityAt: record.activityDate)
     }
 
     private func currentMapRecords(_ records: [BackendMemory]) -> [BackendMemory] {
@@ -1412,7 +2570,7 @@ final class BackendStore: ObservableObject {
         }
     }
 
-    private func finishMemoryMutation(_ original: BackendMemory, deleted: Bool) {
+    private func finishMemoryMutation(_ original: BackendMemory, deleted: Bool, preservingMedia: Set<UUID> = [], stillPublicCheckIn: Bool = false) {
         publicContentRevision += 1
         invalidatePOISocialReads()
         invalidatePostReads()
@@ -1446,7 +2604,7 @@ final class BackendStore: ObservableObject {
                 // those; purge only assets no remaining known own post references.
                 let retained = Set(ownedMemories.values.flatMap { $0.attachedMedia.map(\.id) }
                     + profileMetadata.values.compactMap { $0.avatar?.id })
-                let removed = Set(original.attachedMedia.map(\.id)).subtracting(retained)
+                let removed = Set(original.attachedMedia.map(\.id)).subtracting(retained).subtracting(preservingMedia)
                 mediaRevision += 1
                 for id in removed {
                     mediaDownloads.removeValue(forKey: id)?.cancel()
@@ -1458,7 +2616,8 @@ final class BackendStore: ObservableObject {
             }
             rebuildClusterCatalogs()
         }
-        publicContentChanges.send(ids)
+        if stillPublicCheckIn { updatedPublicCheckIns.send(ids) }
+        else { publicContentChanges.send(ids) }
     }
 
     private func refreshAfterMemoryMutation(confirmation: String = "Your post was updated.") async {
@@ -1480,6 +2639,13 @@ final class BackendStore: ObservableObject {
         try requireActive()
         refreshGeneration += 1
         archive.removeFromPrivateArchive(reference)
+        if case let .reel(id) = reference {
+            localState.organizerHiddenPostIDs = (localState.organizerHiddenPostIDs ?? []).union([id])
+            localState.mine.removeAll { $0.id == id }
+            // Update only the owner's archive/organizer, never the live Post.
+            organizerArchiveChanges.send(())
+            try? await persistLocalState()
+        }
     }
 
     func publish(_ draft: MapTalkPublishDraft, audience: MapPublishAudience,
@@ -1700,12 +2866,37 @@ final class BackendStore: ObservableObject {
                 || (localState.poiCheckInRadiusMeters ?? 0) < POISelectionPolicy.searchRadius
                 || localState.supportsPOIFeedback == nil || localState.supportsPOICustomFeelings == nil else { return }
         guard let supported = try? await api.postLocationCapabilities(), isActive else { return }
+        applyPublicationCapabilities(supported)
         localState.supportsPostLocationNames = supported.supportsPostLocationNames == true
         localState.supportsPostLocationIdentity = supported.supportsPostLocationIdentity == true
         localState.poiCheckInRadiusMeters = supported.poiCheckInRadiusMeters
         localState.supportsPOIFeedback = supported.features?.poiFeedback == true
         localState.supportsPOICustomFeelings = supported.features?.poiCustomFeelings == true
+        setRoadVideoCapability(supported.features?.roadVideos == true)
         try? await persistLocalState()
+    }
+
+    private func setRoadVideoCapability(_ supported: Bool) {
+        localState.supportsRoadVideos = supported
+        supportsRoadVideos = supported
+        lastRoadCapabilityRead = .now
+    }
+
+    /// A previously confirmed server supports saving offline. Never offer to upload
+    /// a trace to an older server or silently turn it into a normal Post/check-in.
+    func prepareRoadVideoCapability() async {
+        guard isActive else { return }
+        if let running = roadCapabilityTask { await running.value; return }
+        if let lastRoadCapabilityRead, Date().timeIntervalSince(lastRoadCapabilityRead) < 60 { return }
+        let task = Task { [weak self] in
+            guard let self, let health = try? await api.postLocationCapabilities(), isActive else { return }
+            applyPublicationCapabilities(health)
+            setRoadVideoCapability(health.features?.roadVideos == true)
+            try? await persistLocalState()
+        }
+        roadCapabilityTask = task
+        await task.value
+        roadCapabilityTask = nil
     }
 
     private func supportedPostLocationIdentity(_ identity: UUID?) async -> UUID? {
@@ -1739,6 +2930,9 @@ final class BackendStore: ObservableObject {
     func savePOIFeedback(memoryID: UUID, endorsement: RatedPOI.Endorsement?,
                          customEmoji: String? = nil, comment: String) async throws {
         try requireActive()
+        guard !pendingMemoryMutations.contains(memoryID) else {
+            throw BackendClientError.message("This check-in is being updated. Try again in a moment.")
+        }
         guard let original = ownedMemories[memoryID], original.ownerId == user.id,
               original.kind == "poi", !deletedMemoryIDs.contains(memoryID),
               !localState.queued.contains(where: { $0.id == memoryID && $0.cancelled }) else {
@@ -1918,12 +3112,24 @@ final class BackendStore: ObservableObject {
 
     func restoreCachedState() async -> Bool {
         do {
-            guard let saved = try await stateDisk.load(), saved.ownerID == user.id,
+            guard var saved = try await stateDisk.load(), saved.ownerID == user.id,
                   saved.user.id == user.id, saved.server == api.baseURL.absoluteString,
                   saved.queued.allSatisfy({ $0.record.ownerId == user.id && $0.record.id == $0.id }),
                   (saved.poiFeedbackQueue ?? []).allSatisfy({ $0.ownerID == user.id }) else { return false }
             try requireActive()
+            // A cached foreign Post may have been withdrawn while the app was
+            // closed. Keep the owner's archive and upload queue available offline.
+            let owner = user.id
+            let foreignPost: (BackendMemory) -> Bool = { $0.kind == "reel" && $0.ownerId != owner }
+            saved.feed.removeAll(where: foreignPost)
+            saved.profile.removeAll(where: foreignPost)
+            if saved.posts?.contains(where: foreignPost) == true {
+                saved.posts?.removeAll(where: foreignPost)
+                saved.postsHasLoadedPage = false
+                saved.postsNextCursor = nil
+            }
             localState = saved
+            supportsRoadVideos = saved.supportsRoadVideos == true
             deletedMemoryIDs = saved.deleted
             privateOverrides = Dictionary(uniqueKeysWithValues: saved.privateOverrides.map { ($0.id, $0) })
             blockedUserIDs = saved.blocked
@@ -2032,6 +3238,10 @@ final class BackendStore: ObservableObject {
         for record in records {
             knownMemories[record.id] = record
             if record.ownerId == user.id {
+                if record.kind == "poi" || record.kind == "reel" && supportsPostPublication == true, let old = privateOverrides[record.id],
+                   (record.editRevision ?? 0) > (old.editRevision ?? 0) {
+                    privateOverrides[record.id] = record.visibility == "private" ? record : nil
+                }
                 updatedOwned[record.id] = applyingPendingPOIFeedback(to: record)
                 changedOwned = true
             } else { profiles[record.owner.id] = record.owner }
@@ -2157,6 +3367,90 @@ final class BackendStore: ObservableObject {
                 return current
             }
         feedRecords.send(records)
+        publishRoadRecords(publicFeed: records)
+    }
+
+    private func publishRoadRecords(publicFeed: [BackendMemory]) {
+        roadExpiryTask?.cancel()
+        roadExpiryTask = nil
+        let queued = localState.queued.filter { !$0.cancelled && $0.record.ownerId == user.id && $0.record.kind == "road" }
+        let mine = currentRecords(localState.mine.filter { $0.kind == "road" && $0.ownerId == user.id } + queued.map(\.record))
+        let now = Date()
+        let authorized = publicFeed.filter {
+            $0.kind == "road" && $0.ownerId != user.id && Self.isPubliclyVisible($0) &&
+            min($0.expiresAt, Self.publicExpiry(for: $0)) > now
+        }
+        var unique: [UUID: BackendMemory] = [:]
+        for record in authorized + mine where Self.isRoadVideo(record) { unique[record.id] = record }
+        roadRecords.send(unique.values.sorted {
+            $0.activityDate == $1.activityDate ? $0.id.uuidString < $1.id.uuidString : $0.activityDate > $1.activityDate
+        })
+        // A friend's line expires; the owner's road only leaves the 24h avatar
+        // rail. Wake the same projection once at the next boundary, even idle.
+        let nextOwnStoryExpiry = mine.lazy.map { StoryReadKeys.expiresAt(forActivityAt: $0.activityDate) }
+            .filter { $0 > now }.min()
+        let nextFriendExpiry = authorized.map { min($0.expiresAt, Self.publicExpiry(for: $0)) }.min()
+        guard let expiry = [nextOwnStoryExpiry, nextFriendExpiry].compactMap({ $0 }).min() else { return }
+        roadExpiryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(max(0.05, expiry.timeIntervalSinceNow))) } catch { return }
+            guard let self, isActive else { return }
+            publishRoadRecords(publicFeed: feedRecords.value)
+        }
+    }
+
+    private static func isRoadVideo(_ record: BackendMemory) -> Bool {
+        guard record.kind == "road", record.owner.id == record.ownerId, record.place == nil, record.cluster == nil,
+              let trace = record.roadTrace, (2...128).contains(trace.count),
+              record.media.count == 1, record.media.first?.mimeType == "video/mp4" else { return false }
+        return trace.allSatisfy { CLLocationCoordinate2DIsValid(.init(latitude: $0.latitude, longitude: $0.longitude)) }
+    }
+
+    /// Own check-in rows may show an already-cached poster, but scrolling the
+    /// archive must never fetch a trail video or borrow a different item's thumbnail.
+    func cachedRoadPoster(for record: BackendMemory) -> URL? {
+        guard isActive, record.ownerId == user.id, record.kind == "road",
+              !deletedMemoryIDs.contains(record.id),
+              let owned = ownedMemories[record.id], owned.ownerId == user.id, owned.kind == "road",
+              let mediaID = record.media.first?.id, owned.media.first?.id == mediaID else { return nil }
+        return localPosters[mediaID]
+    }
+
+    /// Replay an exact visible road, not any media ID found in an old cache.
+    /// Foreign road access is checked with the server even when its video is on disk.
+    func roadVideoURL(for id: UUID) async throws -> URL {
+        try requireActive()
+        guard let road = roadRecords.value.first(where: { $0.id == id }),
+              let medium = road.media.first else { throw BackendClientError.message("This road is no longer available.") }
+        if road.ownerId != user.id {
+            guard min(road.expiresAt, Self.publicExpiry(for: road)) > .now else { throw CancellationError() }
+            do {
+                let current = try await api.memory(id: id)
+                try requireActive()
+                guard current.id == id, current.ownerId == road.ownerId, Self.isPubliclyVisible(current),
+                      Self.isRoadVideo(current), current.media.first?.id == medium.id,
+                      min(current.expiresAt, Self.publicExpiry(for: current)) > .now else {
+                    throw BackendClientError.http(status: 404, message: "This road is no longer available.")
+                }
+            } catch let error as BackendClientError {
+                if case let .http(status, _, _) = error, [403, 404, 410].contains(status), isActive {
+                    // Do not let an earlier in-flight feed GET restore a just-denied trail.
+                    invalidateRefresh()
+                    knownMemories.removeValue(forKey: id)
+                    localState.feed.removeAll { $0.id == id }
+                    publishFeedRecords()
+                    publicContentChanges.send([id])
+                    try? await persistLocalState()
+                }
+                throw error
+            }
+        }
+        try requireActive()
+        guard roadRecords.value.contains(where: { $0.id == id && $0.media.first?.id == medium.id }) else { throw CancellationError() }
+        try await prepareMedium(medium, contentRevision: publicContentRevision)
+        try requireActive()
+        guard roadRecords.value.contains(where: { $0.id == id && $0.media.first?.id == medium.id }),
+              let url = localMedia[medium.id] else { throw CancellationError() }
+        return url
     }
 
     private func publicPostRecords(_ records: [BackendMemory]) -> [BackendMemory] {
@@ -2262,12 +3556,68 @@ final class BackendStore: ObservableObject {
                 }
             }
         }
+        let record = try await persistNewPublication(input: input, createdAt: publicationDate, sources: sources,
+            contentTypes: contentTypes, posters: posters, place: place, cluster: cluster)
+        let result = try localResult(for: record)
+        startPendingSync()
+        return result
+    }
+
+    /// Capture has already ended and explicitly opted in before this call. No GPS
+    /// lookup, directory POI creation, or fabricated Post is involved.
+    @discardableResult
+    func enqueueRoadVideo(videoURL: URL, posterURL: URL? = nil, trace: [CLLocationCoordinate2D],
+                          audience: MapPublishAudience, requestID: UUID) async throws -> BackendMemory {
+        try requireActive()
+        guard !deletedMemoryIDs.contains(requestID) else { throw BackendClientError.message("This recording was deleted.") }
+        if let previous = localState.queued.first(where: { $0.id == requestID })?.record ?? ownedMemories[requestID] {
+            guard Self.isRoadVideo(previous), previous.ownerId == user.id else {
+                throw BackendClientError.message("This recording couldn't be resumed.")
+            }
+            return previous
+        }
+        guard !isEnqueuing else { throw BackendClientError.message("Your memory is being saved on this phone.") }
+        isEnqueuing = true
+        defer { isEnqueuing = false }
+        guard (2...128).contains(trace.count), let first = trace.first, trace.allSatisfy(CLLocationCoordinate2DIsValid),
+              videoURL.isFileURL else { throw BackendClientError.message("Record a short video with a GPS trail first.") }
+        var distance = 0.0
+        for (a, b) in zip(trace, trace.dropFirst()) {
+            // Share the API's spherical definition at both acceptance boundaries.
+            let r = Double.pi / 180
+            let dy = sin((b.latitude - a.latitude) * r / 2)
+            let dx = sin((b.longitude - a.longitude) * r / 2)
+            let h = dy * dy + cos(a.latitude * r) * cos(b.latitude * r) * dx * dx
+            distance += 12_742_000 * asin(sqrt(min(1, max(0, h))))
+        }
+        guard (10...5_000).contains(distance) else { throw BackendClientError.message("Record a stretch between 10 m and 5 km.") }
+        // A confirmed capability survives offline launches. Only an unknown
+        // server is probed here; normally the camera/refresh already warmed it.
+        if !supportsRoadVideos { await prepareRoadVideoCapability() }
+        try requireActive()
+        guard supportsRoadVideos else { throw BackendClientError.message("Road recording isn't available on this server yet.") }
+        let publicationDate = Date()
+        var input = BackendMemoryInput(id: requestID, kind: "road",
+            visibility: audience == .livePublic ? "public" : "private",
+            location: .init(latitude: first.latitude, longitude: first.longitude))
+        input.capturedAt = publicationDate.ISO8601Format(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+        input.roadTrace = trace.map { .init(latitude: $0.latitude, longitude: $0.longitude) }
+        let record = try await persistNewPublication(input: input, createdAt: publicationDate, sources: [videoURL],
+            contentTypes: ["video/mp4"], posters: [posterURL], place: nil, cluster: nil)
+        startPendingSync()
+        return record
+    }
+
+    private func persistNewPublication(input: BackendMemoryInput, createdAt publicationDate: Date,
+                                       sources: [URL], contentTypes: [String], posters: [URL?],
+                                       place: BackendPlace?, cluster: BackendCluster?) async throws -> BackendMemory {
+        let requestID = input.id
         let photos = contentTypes.map { QueuedPublication.Photo(id: UUID(), mimeType: $0) }
         let record = BackendMemory(id: requestID, ownerId: user.id, owner: localState.user, kind: input.kind,
             visibility: "private", location: input.location, caption: input.caption ?? "", place: place,
             media: photos.map { BackendMedia(id: $0.id, mimeType: $0.contentType, byteCount: 0, path: "/v1/media/\($0.id.uuidString.lowercased())") },
             createdAt: publicationDate, publishedAt: nil, expiresAt: .distantFuture, moderationStatus: "local_pending",
-            cluster: cluster, locationName: input.locationName, locationId: input.locationId)
+            cluster: cluster, locationName: input.locationName, locationId: input.locationId, roadTrace: input.roadTrace)
         var entry = QueuedPublication(input: input, record: record, photos: photos)
         try await stateDisk.copyMedia(sources, items: photos, posters: posters)
         do {
@@ -2297,9 +3647,7 @@ final class BackendStore: ObservableObject {
         }
         try requireActive()
         rebuildLocalProjections()
-        let result = try localResult(for: record)
-        startPendingSync()
-        return result
+        return record
     }
 
     private func localResult(for record: BackendMemory) throws -> BackendPublishResult {
@@ -2465,6 +3813,14 @@ final class BackendStore: ObservableObject {
                 failurePhase = .publication
                 let saved = try await api.publish(sending.input)
                 try requireActive()
+                if sending.input.kind == "road" {
+                    guard Self.isRoadVideo(saved), saved.id == id, saved.ownerId == user.id,
+                          saved.visibility == sending.input.visibility,
+                          saved.roadTrace == sending.input.roadTrace,
+                          saved.media.map(\.id) == sending.input.mediaIds else {
+                        throw BackendClientError.message("Couldn't confirm the recorded road. Your local recording is safe.")
+                    }
+                }
                 if localState.queued.first(where: { $0.id == id })?.cancelled == true {
                     try await finishCancelledPublication(id)
                     continue
@@ -2697,6 +4053,14 @@ final class BackendStore: ObservableObject {
         // The account owns a store for one signed-in lifetime. Awaited work from
         // that lifetime must never repopulate its cache after sign-out.
         isActive = false
+        inlineBubbleAccessChanges.send(())
+        postReactions.endSession()
+        inboxGeneration &+= 1
+        conversationsCursor = nil
+        roadExpiryTask?.cancel()
+        roadCapabilityTask?.cancel()
+        supportsRoadVideos = false
+        roadRecords.send([])
         invalidatePOISocialReads()
         savedPlaceStates.removeAll()
         savedPlaces.removeAll()
@@ -2704,8 +4068,7 @@ final class BackendStore: ObservableObject {
         socialWrites.removeAll()
         socialItemRevisions.removeAll()
         invalidatePostReads()
-        postVerificationDates.removeAll()
-        verifyingPostIDs.removeAll()
+        withdrawnPostIDs.removeAll()
         syncAuthorized = false
         syncTask?.cancel()
         syncTask = nil
@@ -2803,7 +4166,9 @@ final class BackendStore: ObservableObject {
                 knownPlaceIDs.insert(place.id)
                 if let sourceID = place.sourceId { placeAliases[sourceID] = place.id }
             }
-            for media in record.attachedMedia where localMedia[media.id] == nil {
+            // Raw GPS memories are intentionally absent from regular Post and POI
+            // projections; their video is fetched only by an authorized road replay.
+            for media in record.attachedMedia where record.kind != "road" && localMedia[media.id] == nil {
                 guard includeVideos || media.mimeType != "video/mp4" else { continue }
                 mediaByID[media.id] = media
             }
@@ -2919,9 +4284,21 @@ final class BackendStore: ObservableObject {
         }
     }
 
+    static func checkInOwnerOnly(visibility: String, moderation: String?, queuedVisibility: String?) -> Bool? {
+        switch moderation == "local_pending" ? queuedVisibility : visibility {
+        case "private": true
+        case "public", "friends": false
+        default: nil
+        }
+    }
+
     private func project(_ records: [BackendMemory], applyPendingFeedback: Bool = true) -> (pois: [RatedPOI], reels: [RealPost]) {
         var places: [UUID: RatedPOI] = [:]
         var reels: [RealPost] = []
+        // Local previews are all stored as private until upload; that field is
+        // not the author's choice. Only consult queued intent for such records.
+        lazy var queuedAudience = Dictionary(self.localState.queued.lazy.filter { !$0.cancelled }
+            .map { ($0.input.id, $0.input.visibility) }, uniquingKeysWith: { first, _ in first })
         for source in records.sorted(by: { $0.activityDate == $1.activityDate
             ? $0.id.uuidString < $1.id.uuidString : $0.activityDate > $1.activityDate }) {
             let record = applyPendingFeedback ? applyingPendingPOIFeedback(to: source) : source
@@ -2933,12 +4310,14 @@ final class BackendStore: ObservableObject {
             if record.kind == "reel" {
                 reels.append(RealPost(id: record.id, userId: record.ownerId,
                     center: .init(latitude: record.location.latitude, longitude: record.location.longitude),
-                    radiusMeters: 220, message: record.caption.isEmpty ? nil : record.caption,
+                    radiusMeters: 220, message: RealPost.readerMessage(title: record.title, body: record.caption),
                     attachments: attachments, capsuleId: validatedCluster(in: record)?.id, likes: [], comments: [],
-                    visibility: record.visibility == "public" ? .publicAll : .privateOnly,
+                    visibility: record.visibility == "public" ? .publicAll : record.visibility == "friends" ? .friendsOnly : .privateOnly,
                     createdAt: record.createdAt, expiresAt: Self.publicExpiry(for: record), publishedAt: record.publishedAt,
-                    locationName: record.locationName, locationID: record.locationId))
-            } else if let place = record.place {
+                    locationName: record.locationName, locationID: record.locationId, postLike: record.postLike,
+                    inlineBubbles: record.inlineBubbles, inlineBubbleBody: record.inlineBubbles?.isEmpty == false ? record.caption : nil,
+                    albumTitle: record.title, albumBody: record.caption))
+            } else if record.kind == "poi", let place = record.place {
                 var rated = places[place.id] ?? RatedPOI(
                     poi: .init(id: place.id, name: place.name,
                         coordinate: .init(latitude: place.coordinate.latitude, longitude: place.coordinate.longitude),
@@ -2956,7 +4335,10 @@ final class BackendStore: ObservableObject {
                     endorsement: record.feedback?.endorsement.flatMap(RatedPOI.Endorsement.init(rawValue:)),
                     media: media, tag: nil, publishedAt: record.publishedAt,
                     comment: record.feedback?.comment.isEmpty == false ? record.feedback?.comment : nil,
-                    visitDay: record.visitDay, customEmoji: record.feedback?.customEmoji))
+                    visitDay: record.visitDay, customEmoji: record.feedback?.customEmoji,
+                    ownerOnly: Self.checkInOwnerOnly(visibility: record.visibility,
+                        moderation: record.moderationStatus,
+                        queuedVisibility: record.moderationStatus == "local_pending" ? queuedAudience[record.id] : nil)))
                 places[place.id] = rated
             }
         }

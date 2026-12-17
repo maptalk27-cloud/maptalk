@@ -13,7 +13,11 @@ extension ExperienceDetailView {
         switch mediaResolvedMode(mode) {
         case let .real(source, user):
             var real = source
-            if let caption = editedCaptions[real.id] { real.message = PostCaption.visibleText(caption) }
+            if let edit = editedCaptions[real.id] {
+                real.message = RealPost.readerMessage(title: edit.title, body: edit.body)
+                real.albumTitle = edit.title
+                real.albumBody = edit.body
+            }
             let accent = accentColor(for: real.visibility)
             let gradient = gradient(for: real.visibility)
             let badges = makeRealBadges(for: real)
@@ -137,11 +141,12 @@ extension ExperienceDetailView {
                     placeID: rated.id
                 ),
                 poiStats: POIStatsModel(
-                    checkIns: rated.checkInPersonCount,
-                    comments: rated.comments.count,
+                    checkIns: isOwnerPlaceHistory ? (rated.checkInPeople().first?.visitDayCount ?? 0) : rated.checkInPersonCount,
+                    comments: isOwnerPlaceHistory ? friendComments.count : rated.comments.count,
                     favorites: rated.favoritesCount,
                     endorsements: rated.endorsements,
-                    commentTarget: .place(rated.id)
+                    commentTarget: isOwnerPlaceHistory ? nil : .place(rated.id),
+                    showsFavorites: !isOwnerPlaceHistory
                 ),
                 accentColor: accent,
                 backgroundGradient: [Color.black, accent.opacity(0.25)],

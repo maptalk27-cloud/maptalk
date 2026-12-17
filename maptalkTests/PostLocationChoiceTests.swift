@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import MapKit
 import Testing
 @testable import maptalk
 
@@ -367,6 +368,32 @@ struct PostLocationChoiceTests {
         let new = MapTalkPostLocationSelection(coordinate: remote, title: "Lookout", locationName: "Lookout", locationID: UUID())
         #expect(library.location(for: new, currentLocation: nil) != nil)
         #expect(library.location(for: .init(coordinate: remote, title: "Fallback"), currentLocation: nil) == nil)
+    }
+
+    @Test
+    func mapPlacementPaintsOwnedVisitsAndGPSButNotAnOldPost() {
+        let visited = point(north: 25_000)
+        let postOnly = point(north: 50_000)
+        let library = MapTalkPostLocationLibrary(ownPosts: [post(at: postOnly)],
+            visitedPlaces: [ratedPlace(at: visited, checkIns: [.init(userId: ownerID)])], currentUserID: ownerID)
+        let cache = MapPostPinCoverageCache()
+        func isPainted(_ coordinate: CLLocationCoordinate2D) -> Bool {
+            cache.polygons.contains {
+                // Read the actual polygon consumed by the homepage map,
+                // not the independent policy query that accepted the visit.
+                let renderer = MKPolygonRenderer(polygon: $0.polygon)
+                renderer.createPath()
+                return renderer.path?.contains(renderer.point(for: MKMapPoint(coordinate)), using: .evenOdd) == true
+            }
+        }
+        cache.update(library: library, origin: nil)
+        #expect(isPainted(visited))
+        #expect(!isPainted(origin.coordinate))
+        cache.update(library: library, origin: origin)
+        #expect(isPainted(visited))
+        #expect(isPainted(point(north: 4_800)))
+        #expect(!isPainted(point(north: 5_200)))
+        #expect(!isPainted(postOnly))
     }
 
     @Test

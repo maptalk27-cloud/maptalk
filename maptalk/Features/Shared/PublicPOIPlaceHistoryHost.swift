@@ -4,32 +4,59 @@ import SwiftUI
 /// Personal/limited projections and Bubble snapshots must not use this host:
 /// their supplied membership is authoritative and must never be widened.
 struct PublicPOIPlaceHistoryHost<Content: View>: View {
-    let place: RatedPOI
+    let placeID: UUID
+    let preview: RatedPOI?
     let isExpanded: Bool
     var isActive = true
+    // Personal pins may outlive an online public visit. Only the owner's home
+    // map supplies this fallback, constructed from its own archive, never
+    // from a previously public snapshot whose access could have been revoked.
+    var localPinFallback: (() -> AnyView)? = nil
     @ViewBuilder let content: (RatedPOI) -> Content
     @Environment(\.appEnv) private var environment
 
+    init(placeID: UUID, preview: RatedPOI?, isExpanded: Bool, isActive: Bool = true,
+         localPinFallback: (() -> AnyView)? = nil, @ViewBuilder content: @escaping (RatedPOI) -> Content) {
+        self.placeID = placeID
+        self.preview = preview?.id == placeID ? preview : nil
+        self.isExpanded = isExpanded
+        self.isActive = isActive
+        self.localPinFallback = localPinFallback
+        self.content = content
+    }
+
     var body: some View {
         if let backend = environment.backend {
-            ConnectedPublicPOIPlaceHistory(backend: backend, placeID: place.id,
-                isExpanded: isExpanded, isActive: isActive, content: content)
-                .id(place.id)
-        } else {
+            ConnectedPublicPOIPlaceHistory(backend: backend, placeID: placeID, preview: preview,
+                isExpanded: isExpanded, isActive: isActive, localPinFallback: localPinFallback, content: content)
+                .id(placeID)
+        } else if let place = preview {
             content(place)
+        } else if let localPinFallback {
+            localPinFallback()
         }
+    }
+}
+
+extension PublicPOIPlaceHistoryHost {
+    init(place: RatedPOI, isExpanded: Bool, isActive: Bool = true, @ViewBuilder content: @escaping (RatedPOI) -> Content) {
+        self.init(placeID: place.id, preview: place, isExpanded: isExpanded, isActive: isActive, content: content)
     }
 }
 
 private struct ConnectedPublicPOIPlaceHistory<Content: View>: View {
     @ObservedObject var backend: BackendStore
     let placeID: UUID
+    let preview: RatedPOI?
     let isExpanded: Bool
     let isActive: Bool
+    let localPinFallback: (() -> AnyView)?
     @ViewBuilder let content: (RatedPOI) -> Content
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.friendStoryPlaybackEnabled) private var playbackEnabled
     @State private var history: BackendStore.PlaceHistoryPage?
+    @State private var mapPreview: RatedPOI?
+    @State private var didPreparePreview = false
     @State private var status: Status = .idle
     @State private var pageLoadFailed = false
     @State private var retry = 0
@@ -50,7 +77,7 @@ private struct ConnectedPublicPOIPlaceHistory<Content: View>: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let place = history?.place, status != .unavailable {
+            if let place = history?.place ?? mapPreview, status != .unavailable {
                 content(place)
                     // The history loader owns this bounded page's media.
                     // Do not start a second whole-projection download below it.
@@ -59,7 +86,7 @@ private struct ConnectedPublicPOIPlaceHistory<Content: View>: View {
                     if status == .loading {
                         ProgressView().controlSize(.small)
                             .frame(maxWidth: .infinity).padding(.vertical, 10)
-                            .accessibilityLabel("Loading earlier visits")
+                            .accessibilityLabel(history == nil ? "Loading place visits" : "Loading earlier visits")
                     } else if history?.nextCursor != nil {
                         Button(pageLoadFailed ? "Retry earlier visits" : "Load earlier visits", action: loadMore)
                             .font(.footnote.weight(.semibold))
@@ -68,6 +95,8 @@ private struct ConnectedPublicPOIPlaceHistory<Content: View>: View {
                             .accessibilityIdentifier("poi.public-history.load-earlier")
                     }
                 }
+            } else if let localPinFallback {
+                localPinFallback()
             } else if status == .unavailable {
                 VStack(spacing: 14) {
                     Image(systemName: "mappin.slash").font(.title2)
@@ -82,17 +111,29 @@ private struct ConnectedPublicPOIPlaceHistory<Content: View>: View {
         }
         .foregroundStyle(.white)
         .background(.black)
-        .onAppear { isVisible = true }
+        .onAppear {
+            if !didPreparePreview {
+                // Render the tapped map's already-known public content now;
+                // it is not a history page and must never supply a cursor.
+                if let preview {
+                    mapPreview = backend.publicMapPlacePreview(preview)
+                }
+                didPreparePreview = true
+            }
+            isVisible = true
+        }
         .onDisappear { isVisible = false }
         .task(id: request) {
             guard let request, status == .idle else { return }
             await load(request)
         }
-        .onReceive(backend.publicContentChanges) { _ in
+        .onReceive(backend.placeHistoryChanges) { _ in
             // Pages from different access revisions may never be combined,
             // even if a removed visit is not on the first visible screen.
             loadToken = UUID()
             history = nil
+            mapPreview = nil
+            didPreparePreview = true
             status = .idle
             pageLoadFailed = false
             retry &+= 1
@@ -121,6 +162,7 @@ private struct ConnectedPublicPOIPlaceHistory<Content: View>: View {
                       updated.revision == backend.publicContentRevision else { return }
                 hasVerifiedMetadata = true
                 history = updated
+                mapPreview = nil
             }
             guard loadToken == token else { return }
             guard !Task.isCancelled else {
@@ -129,6 +171,7 @@ private struct ConnectedPublicPOIPlaceHistory<Content: View>: View {
                 return
             }
             history = loaded.place == nil ? nil : loaded
+            mapPreview = nil
             status = loaded.place == nil ? .unavailable : .loaded
         } catch {
             guard loadToken == token else { return }
@@ -144,6 +187,7 @@ private struct ConnectedPublicPOIPlaceHistory<Content: View>: View {
                 pageLoadFailed = history?.nextCursor == previous?.nextCursor && previous != nil
             } else {
                 history = nil
+                mapPreview = nil
                 status = .unavailable
             }
         }

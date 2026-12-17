@@ -45,6 +45,33 @@ struct ExperienceContentScrollHandoffTests {
     }
 
     @Test
+    func replacingThePanelBeforeTheOldPageDetachesDoesNotLatchItsScrollPolicy() {
+        let fixture = Fixture()
+        let panel = UIScrollView(frame: fixture.window.bounds)
+        fixture.pager.addSubview(panel)
+        let old = ExperienceContentScrollHandoff.ProbeView()
+        panel.addSubview(old)
+        #expect(!panel.isScrollEnabled)
+
+        let replacement = ExperienceContentScrollHandoff.ProbeView()
+        replacement.isScrollable = true
+        panel.addSubview(replacement)
+        #expect(panel.isScrollEnabled)
+        old.refreshAncestor()
+        #expect(panel.isScrollEnabled)
+
+        // The same replacement now fits. A stale dismantle must not steal the
+        // next downward swipe from the sheet by silently re-enabling the panel.
+        replacement.isScrollable = false
+        replacement.refreshAncestor()
+        old.detach()
+        #expect(!panel.isScrollEnabled)
+        replacement.detach()
+        #expect(panel.isScrollEnabled)
+        #expect(fixture.pager.isScrollEnabled)
+    }
+
+    @Test
     func reparentingRestoresOldPanelAndWindowRemovalRestoresNewPanel() {
         let fixture = Fixture()
         let first = UIScrollView(frame: fixture.window.bounds)

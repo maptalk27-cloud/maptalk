@@ -26,7 +26,7 @@ struct BackendCaptionEditor: View {
     static func canSave(caption: String, for memory: BackendMemory, isSaving: Bool) -> Bool {
         let text = caption.trimmingCharacters(in: .whitespacesAndNewlines)
         return !isSaving && text != memory.caption && text.utf16.count <= 2200
-            && (!text.isEmpty || !memory.media.isEmpty || memory.cluster != nil)
+            && (!text.isEmpty || PostCaption.visibleText(memory.title) != nil || !memory.media.isEmpty || memory.cluster != nil)
     }
 
     var body: some View {

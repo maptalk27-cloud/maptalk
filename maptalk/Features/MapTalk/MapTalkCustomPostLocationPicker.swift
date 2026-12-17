@@ -564,7 +564,7 @@ private final class PostLocationHistoryAnnotation: NSObject, MKAnnotation {
 
 /// Immutable map-point geometry shared across GPS-only overlay revisions. No
 /// actor-isolated model state is touched by MapKit's background renderer.
-private nonisolated final class PostLocationCoverageGeometry {
+nonisolated final class PostLocationCoverageGeometry {
     let path: CGPath
 
     init(centers: [CLLocationCoordinate2D], radius: CLLocationDistance) {
@@ -593,7 +593,7 @@ private nonisolated final class PostLocationCoverageGeometry {
     }
 }
 
-private nonisolated final class PostLocationCoverageOverlay: NSObject, MKOverlay {
+nonisolated final class PostLocationCoverageOverlay: NSObject, MKOverlay {
     let path: CGPath
     // A stable frame permits reuse of immutable historical path coordinates
     // even when a live GPS fix moves between far-away regions.

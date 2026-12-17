@@ -7,6 +7,26 @@ import Testing
 struct POICheckInPeopleTests {
     private let now = Date(timeIntervalSince1970: 1_790_000_000)
 
+    @Test func onlyThePrivateVisitShowsALockToItsOwner() {
+        let owner = UUID()
+        let mine = RatedPOI.CheckIn(userId: owner, ownerOnly: true)
+        let shared = RatedPOI.CheckIn(userId: owner, ownerOnly: false)
+        let other = RatedPOI.CheckIn(userId: UUID(), ownerOnly: true)
+        let unknown = RatedPOI.CheckIn(userId: owner)
+        let visits = rated([mine, shared, other, unknown]).checkIns
+        #expect(visits.filter { $0.isPrivate(to: owner) }.map(\.id) == [mine.id])
+        #expect(!mine.isPrivate(to: nil))
+    }
+
+    @Test func pendingPlaceholderUsesIntendedAudienceNotItsPrivateStorageFlag() {
+        #expect(BackendStore.checkInOwnerOnly(visibility: "private", moderation: "approved", queuedVisibility: nil) == true)
+        #expect(BackendStore.checkInOwnerOnly(visibility: "public", moderation: "pending", queuedVisibility: nil) == false)
+        #expect(BackendStore.checkInOwnerOnly(visibility: "private", moderation: "local_pending", queuedVisibility: "public") == false)
+        #expect(BackendStore.checkInOwnerOnly(visibility: "private", moderation: "local_pending", queuedVisibility: "private") == true)
+        #expect(BackendStore.checkInOwnerOnly(visibility: "private", moderation: "local_pending", queuedVisibility: nil) == nil)
+        #expect(BackendStore.checkInOwnerOnly(visibility: "unknown", moderation: nil, queuedVisibility: nil) == nil)
+    }
+
     @Test
     func repeatVisitsHaveOneStableAvatarWithAllMediaAndUnreadKeys() throws {
         let person = UUID()
@@ -108,15 +128,55 @@ struct POICheckInPeopleTests {
 
         #expect(contributors.map(\.userId) == [person, friend])
         let own = try #require(contributors.first)
-        #expect(own.items.map(\.id) == [old.media[0].id, latest.id])
-        #expect(own.items.last?.media.content == .emoji("📍"))
-        #expect(own.items.first?.readKey == readKey(placeID: place.id, checkIn: old))
+        #expect(own.items.map(\.id) == [latest.id, old.media[0].id])
+        #expect(own.items.first?.media.content == .emoji("📍"))
+        #expect(own.items.last?.readKey == readKey(placeID: place.id, checkIn: old))
         #expect(own.mostRecent == latest.activityDate)
         // Passing a narrower visibility projection must never recover others.
         let restricted = POIPlaceHistoryPresentation.contributors(
             for: rated([latest]), userProvider: { _ in nil })
         #expect(restricted.map(\.userId) == [person])
         #expect(restricted.first?.items.map(\.id) == [latest.id])
+    }
+
+    @Test
+    func placeHistoryStartsAtLatestPublicationAndKeepsEachVisitsMediaOrder() throws {
+        let owner = UUID()
+        var earlier = checkIn(user: owner, secondsAgo: 100)
+        earlier.media.append(.init(kind: .photo(URL(fileURLWithPath: "/tmp/earlier-second.jpg"))))
+        var latest = checkIn(user: owner, secondsAgo: 10_000)
+        latest.publishedAt = now.addingTimeInterval(-10)
+        latest.media.append(.init(kind: .video(url: URL(fileURLWithPath: "/tmp/latest-second.mov"), poster: nil)))
+        let place = rated([earlier, latest])
+        let contributor = try #require(POIPlaceHistoryPresentation.contributors(
+            for: place, userProvider: { _ in nil }).first)
+
+        #expect(contributor.items.map(\.id) == latest.media.map(\.id) + earlier.media.map(\.id))
+        #expect(contributor.items.map(\.timestamp) == [latest.activityDate, latest.activityDate,
+                                                       earlier.activityDate, earlier.activityDate])
+        #expect(contributor.mostRecent == latest.activityDate)
+        // The presentation sorts locally; the shared person model and source
+        // visits retain their existing semantics for every other consumer.
+        #expect(place.checkInPeople().first?.checkIns.map(\.id) == [earlier.id, latest.id])
+        #expect(place.checkIns.map(\.id) == [earlier.id, latest.id])
+    }
+
+    @Test
+    func placeHistoryKeepsEveryAccessiblePersonAndOldVisitWithoutThreeAuthorLimit() throws {
+        let people = (0..<5).map { _ in UUID() }
+        let oldVisits = people.enumerated().map { index, person in
+            checkIn(user: person, secondsAgo: StoryReadKeys.freshWindow + 1_000 + Double(index))
+        }
+        let latest = checkIn(user: people[0], secondsAgo: 10, media: false)
+        let place = rated(oldVisits + [latest])
+        let contributors = POIPlaceHistoryPresentation.contributors(for: place, userProvider: { _ in nil })
+
+        #expect(contributors.count == people.count)
+        #expect(Set(contributors.map(\.userId)) == Set(people))
+        #expect(contributors.first?.userId == people[0])
+        #expect(contributors.first?.items.map(\.id) == [latest.id, oldVisits[0].media[0].id])
+        #expect(contributors.flatMap(\.items).count == oldVisits.count + 1)
+        #expect(place.checkInPersonCount == people.count)
     }
 
     @Test(arguments: [false, true])

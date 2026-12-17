@@ -532,8 +532,10 @@ struct AutoPlayVideoView: View {
     let isPlaybackActive: Bool
     let onReady: (() -> Void)?
     let blendsWithBackground: Bool
+    let singlePostID: UUID?
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.postVideoReader) private var postVideoReader
     @Environment(\.friendStoryOnMediaReady) private var onMediaReady
     @Environment(\.friendStoryPlaybackEnabled) private var parentPlaybackEnabled
     @State private var isVideoVisible = false
@@ -548,7 +550,8 @@ struct AutoPlayVideoView: View {
         isMuted: Bool = false,
         isPlaybackActive: Bool = true,
         onReady: (() -> Void)? = nil,
-        blendsWithBackground: Bool = false
+        blendsWithBackground: Bool = false,
+        singlePostID: UUID? = nil
     ) {
         self.url = url
         self.poster = poster
@@ -560,6 +563,12 @@ struct AutoPlayVideoView: View {
         self.isPlaybackActive = isPlaybackActive
         self.onReady = onReady
         self.blendsWithBackground = blendsWithBackground
+        self.singlePostID = singlePostID
+    }
+
+    private var retainedSurface: PostVideoSurface? {
+        guard let singlePostID, let postVideoReader, postVideoReader.id == singlePostID else { return nil }
+        return postVideoReader.surface
     }
 
     var body: some View {
@@ -569,7 +578,7 @@ struct AutoPlayVideoView: View {
                     .frame(width: geometry.size.width, height: geometry.size.height)
                     .clipped()
 
-                LoopingVideoPlayerView(
+                let video = LoopingVideoPlayerView(
                     url: url,
                     isMuted: isMuted,
                     shouldPlay: VideoPlaybackPolicy.shouldPlay(
@@ -583,12 +592,18 @@ struct AutoPlayVideoView: View {
                         onMediaReady?()
                     }
                 )
-                .frame(width: geometry.size.width, height: geometry.size.height)
-                .opacity(isVideoVisible ? 1 : 0)
-                .onAppear {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        isVideoVisible = true
+                Group {
+                    if let retainedSurface, let singlePostID {
+                        ContinuingPostVideo(video: video, surface: retainedSurface, postID: singlePostID)
+                    } else {
+                        video
                     }
+                }
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .opacity(retainedSurface != nil || isVideoVisible ? 1 : 0)
+                .onAppear {
+                    if retainedSurface != nil { isVideoVisible = true }
+                    else { withAnimation(.easeInOut(duration: 0.25)) { isVideoVisible = true } }
                 }
                 .onDisappear {
                     isVideoVisible = false

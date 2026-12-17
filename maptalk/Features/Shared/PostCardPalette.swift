@@ -19,6 +19,7 @@ enum PostCardPalette: String, CaseIterable {
     var secondary: Color {
         self == .black ? Color(red: 165 / 255, green: 170 / 255, blue: 162 / 255) : .secondary
     }
+    var editorHint: Color { secondary.opacity(0.6) }
     var accent: Color { Color(red: 226 / 255, green: 215 / 255, blue: 190 / 255) }
 }
 
@@ -27,6 +28,8 @@ private struct PostCardPaletteKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    /// Owner tools use the surrounding app appearance, not the Post's paper color.
+    @Entry var postToolColorScheme: ColorScheme? = nil
     var postCardPalette: PostCardPalette {
         get { self[PostCardPaletteKey.self] }
         set { self[PostCardPaletteKey.self] = newValue }
@@ -46,6 +49,7 @@ struct PostCardPaletteScope: ViewModifier {
             content
                 .environment(\.postCardPalette, isShowingPost ? palette : .white)
                 .environment(\.colorScheme, isShowingPost ? palette.colorScheme : inheritedColorScheme)
+                .environment(\.postToolColorScheme, inheritedColorScheme)
                 // Local card colors must not change presentation/window traits
                 // while the native zoom animates over the map.
                 .presentationBackground(isShowingPost
@@ -53,6 +57,20 @@ struct PostCardPaletteScope: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+extension View {
+    /// A notebook record has the same sheet size and gesture stops regardless
+    /// of whether its owner opened it from a map pin or the profile grid.
+    func mapNotebookSheet(detent: Binding<PresentationDetent>, isLifting: Bool = false, isEditing: Bool = false) -> some View {
+        modifier(PostCardPaletteScope())
+            .presentationDetents([.fraction(ProfileCardPagingLayout.postFraction), .large], selection: detent)
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(30)
+            .presentationContentInteraction(.resizes)
+            .presentationBackgroundInteraction(isEditing ? .disabled : .enabled)
+            .interactiveDismissDisabled(detent.wrappedValue == .large || isLifting || isEditing)
     }
 }
 

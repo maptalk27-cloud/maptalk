@@ -1,5 +1,49 @@
 import SwiftUI
 
+/// Published and private Post readers share one text-and-photo column.
+nonisolated enum PostReadingStyle {
+    static let avatarSize: CGFloat = 36
+    static let avatarGap: CGFloat = 10
+    static let sideInset: CGFloat = 18
+    static let topInset: CGFloat = 16
+    static let bottomInset: CGFloat = 10
+}
+
+/// The plain author portrait used by a Post, not a tappable story ring.
+/// The host decides whether the portrait navigates to a profile.
+struct PostReadingAuthorAvatar: View {
+    let user: User?
+    var size: CGFloat = PostReadingStyle.avatarSize
+    var displayNameOverride: String?
+
+    private var name: String { displayNameOverride ?? user?.handle ?? "Unknown user" }
+    private var initials: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "??" : String(trimmed.prefix(2)).uppercased()
+    }
+
+    var body: some View {
+        Group {
+            if let url = user?.avatarURL {
+                MapImage(url: url) { phase in
+                    switch phase {
+                    case let .success(image): image.resizable().scaledToFill()
+                    case .failure: Color.gray
+                    default: ProgressView()
+                    }
+                }
+            } else {
+                Color.gray.opacity(0.4)
+                    .overlay { Text(initials).font(.caption.weight(.bold)).foregroundStyle(.white) }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(name) avatar")
+    }
+}
+
 nonisolated enum PostContentRole: Equatable {
     case header, caption, media, capsule, footer
 }
@@ -120,6 +164,8 @@ struct PostRefinedColumnLayout: Layout {
     let referenceHeight: CGFloat?
     let previewCaptionHeight: CGFloat
     var leadingInset: CGFloat = 0
+    var showsThirdPhotoRow = false
+    var flowsFromTop = false
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let measurement = measure(proposal: proposal, subviews: subviews)
@@ -135,14 +181,14 @@ struct PostRefinedColumnLayout: Layout {
             y += measurement.gaps[index]
             let height = measurement.heights[index]
             let role = subviews[index][PostContentRoleKey.self]
-            if (role == .media && !hasCaption) || (role == .caption && !hasMedia) {
+            if !flowsFromTop && ((role == .media && !hasCaption) || (role == .caption && !hasMedia)) {
                 let trailingHeight = measurement.heights.dropFirst(index + 1).reduce(0, +)
                     + measurement.gaps.dropFirst(index + 1).reduce(0, +)
                 let spareHeight = max(0, bounds.maxY - trailingHeight - y - height)
                 // Photo-only posts remain connected to their author instead of
                 // turning into a separate, vertically centered gallery page.
                 y += role == .media ? min(20, spareHeight * 0.25) : spareHeight / 2
-            } else if role == .capsule {
+            } else if role == .capsule && !flowsFromTop {
                 let remainingHeight = measurement.heights[index...].reduce(0, +)
                     + measurement.gaps.dropFirst(index + 1).reduce(0, +)
                 y = max(y, bounds.maxY - remainingHeight)
@@ -203,7 +249,13 @@ struct PostRefinedColumnLayout: Layout {
                 min(previewCaptionHeight,
                     finiteDimension(subviews[$0].sizeThatFits(.init(width: widths[$0], height: previewCaptionHeight)).height) ?? 0)
             } ?? 0
-            let mediaBudget = mediaViewportHeight.map { max(0, $0 - chromeHeight - textHeight) }
+            let mediaBudget = mediaViewportHeight.map {
+                let twoRows = max(0, $0 - chromeHeight - textHeight)
+                // Revealing photos 7–9 continues the two compact rows. Expand
+                // the parent's proposal exactly once; keep the grid idempotent
+                // when SwiftUI measures it again with its final bounds.
+                return showsThirdPhotoRow ? twoRows + (twoRows + min(4, twoRows / 3)) / 2 : twoRows
+            }
             heights[media] = finiteDimension(subviews[media].sizeThatFits(.init(width: widths[media], height: mediaBudget)).height) ?? 0
         }
         if let caption {
@@ -292,6 +344,7 @@ struct PostSinglePhotoViewportLayout: Layout {
 struct PostRefinedPhotoLayout: Layout {
     var centersGroup = false
     var naturalWidthInset: CGFloat = 0
+    var prefersLargerTrioArea = false
     private let spacing: CGFloat = 4
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -326,11 +379,16 @@ struct PostRefinedPhotoLayout: Layout {
             let heightSide = heightLimit.map { max(0, ($0 - gap) / 2) } ?? widthSide
             let small = min(widthSide, heightSide)
             let large = small * 2 + gap
-            let groupWidth = large + gap + small
-            return Metrics(size: CGSize(width: width, height: large), groupWidth: groupWidth,
-                           frames: [CGRect(x: 0, y: 0, width: large, height: large),
-                                    CGRect(x: large + gap, y: 0, width: small, height: small),
-                                    CGRect(x: large + gap, y: small + gap, width: small, height: small)])
+            let rowSide = min(widthSide, heightLimit ?? widthSide)
+            // Both compositions get the same remaining space. On a tie keep the lead photo.
+            if !prefersLargerTrioArea || large * large + 2 * small * small >= 3 * rowSide * rowSide {
+                let groupWidth = large + gap + small
+                return Metrics(size: CGSize(width: width, height: large), groupWidth: groupWidth,
+                               frames: [CGRect(x: 0, y: 0, width: large, height: large),
+                                        CGRect(x: large + gap, y: 0, width: small, height: small),
+                                        CGRect(x: large + gap, y: small + gap, width: small, height: small)])
+            }
+            // The regular three-column layout below produces the larger single row.
         }
         let columns = min(count, count == 2 || count == 4 ? 2 : 3)
         let rows = (count + columns - 1) / columns

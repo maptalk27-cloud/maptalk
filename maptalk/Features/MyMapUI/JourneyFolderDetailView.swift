@@ -44,7 +44,7 @@ struct JourneyFolderDetailView: View {
                     ContentUnavailableView(
                         "No memories yet",
                         systemImage: "rectangle.stack",
-                        description: Text("Tap + to add from MyMap.")
+                        description: Text("Tap + to add memories from your profile.")
                     )
                     .listRowSeparator(.hidden)
                 } else {
@@ -125,7 +125,7 @@ struct JourneyFolderDetailView: View {
                 delete(workingFolder.id)
             }
         } message: {
-            Text("The original POIs and Reels will stay in MyMap.")
+            Text("Your original check-ins and posts will stay in your profile.")
         }
         .onChange(of: folder) { _, updatedFolder in
             workingFolder = updatedFolder

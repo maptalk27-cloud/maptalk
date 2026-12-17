@@ -24,9 +24,7 @@ final class maptalkUITests: XCTestCase {
 
     @MainActor
     private func openMyMapList(_ app: XCUIApplication) {
-        let myMapTab = app.tabBars.buttons["MyMap"]
-        XCTAssertTrue(myMapTab.waitForExistence(timeout: 5))
-        myMapTab.tap()
+        app.enterArchiveComponentHarness()
     }
 
     @MainActor
@@ -102,7 +100,7 @@ final class maptalkUITests: XCTestCase {
         )
         let placeAudience = app.buttons["maptalk.place.audience"]
         XCTAssertTrue(placeAudience.exists)
-        XCTAssertTrue(app.buttons["Add to MyMap"].exists)
+        XCTAssertTrue(app.buttons["Save privately"].exists)
         placeAudience.tap()
         let publicAudience = app.buttons["Public"]
         XCTAssertTrue(publicAudience.waitForExistence(timeout: 2))
@@ -284,11 +282,9 @@ final class maptalkUITests: XCTestCase {
     func testMyMapPinStaysOnMapAndOpensCapsule() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
-        app.launch()
+        app.launchArchiveComponentHarness()
 
-        let myMapTab = app.tabBars.buttons["MyMap"]
-        XCTAssertTrue(myMapTab.waitForExistence(timeout: 5))
-        myMapTab.tap()
+        app.enterArchiveComponentHarness()
 
         let showMap = app.buttons["Show map"]
         XCTAssertTrue(showMap.waitForExistence(timeout: 5))
@@ -316,8 +312,7 @@ final class maptalkUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
         app.launch()
-
-        openMyMapRootMap(app)
+        app.openPersonalMap()
 
         // Collections are deliberately not part of browsing the root canvas.
         XCTAssertFalse(app.buttons["mymap.map-journey-handle"].exists)
@@ -329,7 +324,7 @@ final class maptalkUITests: XCTestCase {
     func testMyMapHighlightsOpenMapAndOrganizeThroughMyMap() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
-        app.launch()
+        app.launchArchiveComponentHarness()
 
         openMyMapList(app)
 
@@ -413,7 +408,7 @@ final class maptalkUITests: XCTestCase {
     func testMyMapCollectionsCreateNamedFolder() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
-        app.launch()
+        app.launchArchiveComponentHarness()
 
         openMyMapList(app)
 
@@ -451,7 +446,7 @@ final class maptalkUITests: XCTestCase {
     func testMyMapListLeadingSwipeDoesNotOfferCollectionAction() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
-        app.launch()
+        app.launchArchiveComponentHarness()
 
         openMyMapList(app)
         let select = app.buttons["mymap.select-memories"]
@@ -475,14 +470,14 @@ final class maptalkUITests: XCTestCase {
     func testMyMapMultipleSelectionCanToggleAndCancelWithoutOpeningMap() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
-        app.launch()
+        app.launchArchiveComponentHarness()
         openMyMapList(app)
 
         let select = app.buttons["mymap.select-memories"]
         XCTAssertTrue(select.waitForExistence(timeout: 5))
         let collections = app.buttons["mymap.collections-entry"]
         XCTAssertTrue(collections.exists)
-        let title = app.navigationBars["MyMap"].staticTexts["MyMap"]
+        let title = app.navigationBars["Your map"].staticTexts["Your map"]
         XCTAssertTrue(title.exists)
         XCTAssertLessThan(select.frame.maxX, title.frame.minX)
         XCTAssertEqual(collections.label, "See all highlights")
@@ -511,8 +506,8 @@ final class maptalkUITests: XCTestCase {
 
         // Organizing taps and swipes must not become browsing or deletion.
         record.swipeLeft()
-        XCTAssertFalse(app.buttons["Remove from MyMap"].exists)
-        XCTAssertFalse(app.buttons["Delete from MyMap and feed"].exists)
+        XCTAssertFalse(app.buttons["Remove from your map"].exists)
+        XCTAssertFalse(app.buttons["Delete from your profile and feed"].exists)
         XCTAssertEqual(addSelected.value as? String, "1 selected")
         XCTAssertEqual(record.value as? String, "Selected")
         record.swipeRight()
@@ -546,7 +541,7 @@ final class maptalkUITests: XCTestCase {
     func testMyMapMultipleSelectionSurvivesSearchAndPickerCancellation() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
-        app.launch()
+        app.launchArchiveComponentHarness()
         openMyMapList(app)
         app.buttons["mymap.select-memories"].tap()
 
@@ -592,7 +587,7 @@ final class maptalkUITests: XCTestCase {
     func testMyMapMultipleSelectionCreatesFolderWithOnlySelectedMemories() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
-        app.launch()
+        app.launchArchiveComponentHarness()
         openMyMapList(app)
         app.buttons["mymap.select-memories"].tap()
 
@@ -659,7 +654,7 @@ final class maptalkUITests: XCTestCase {
     func testMyMapMultipleSelectionAddsToExistingFolderWithoutDuplicates() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
-        app.launch()
+        app.launchArchiveComponentHarness()
         openMyMapList(app)
         app.buttons["mymap.select-memories"].tap()
 
@@ -721,31 +716,23 @@ final class maptalkUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
         app.launch()
-
-        openMyMapList(app)
-
-        let record = app.buttons[
-            "mymap.list-record.00000000-0000-0000-0000-000000009118"
-        ]
-        XCTAssertTrue(record.waitForExistence(timeout: 5))
+        app.openPersonalPosts()
+        let record = app.revealPersonalPost("00000000-0000-0000-0000-000000009118")
         record.tap()
 
         XCTAssertTrue(
-            app.descendants(matching: .any)["mymap.map-canvas"].waitForExistence(timeout: 5)
+            app.descendants(matching: .any)["profile-a.unified-map"].firstMatch.waitForExistence(timeout: 5)
         )
-        XCTAssertTrue(
-            app.descendants(matching: .any)["mymap.compact-capsule"].waitForExistence(timeout: 5)
-        )
-        // A tapped list record is a local preview, not the root map browser.
-        XCTAssertFalse(app.textFields["Search memories"].exists)
-        XCTAssertFalse(app.buttons["Show list"].exists)
+        XCTAssertTrue(app.buttons["Sheet Grabber"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["profile-a.map-tools"].exists)
+        XCTAssertFalse(app.buttons["profile-a.return-list"].exists)
 
-        let returnToList = app.buttons["Return to list"]
+        let returnToList = app.buttons["profile-a.focused-map.back"]
         XCTAssertTrue(returnToList.waitForExistence(timeout: 3))
         returnToList.tap()
 
         XCTAssertTrue(record.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.textFields["Search memories"].exists)
+        XCTAssertTrue(app.buttons["profile-b.tab.post"].isSelected)
     }
 
     @MainActor
@@ -753,20 +740,12 @@ final class maptalkUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
         app.launch()
-        openMyMapList(app)
-
-        let olderRecord = app.buttons[
-            "mymap.list-record.00000000-0000-0000-0000-000000000116"
-        ]
-        for _ in 0..<6 {
-            if olderRecord.isHittable { break }
-            app.swipeUp()
-        }
-        XCTAssertTrue(olderRecord.isHittable, "The older memory must be reachable by native list scrolling")
+        app.openPersonalPosts()
+        let olderRecord = app.revealPersonalPost("00000000-0000-0000-0000-000000000116")
         olderRecord.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["mymap.compact-capsule"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Sheet Grabber"].waitForExistence(timeout: 5))
 
-        let returnToList = app.buttons["Return to list"]
+        let returnToList = app.buttons["profile-a.focused-map.back"]
         XCTAssertTrue(returnToList.waitForExistence(timeout: 3))
         returnToList.tap()
         let restored = expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: olderRecord)
@@ -782,7 +761,7 @@ final class maptalkUITests: XCTestCase {
         defer { continueAfterFailure = false }
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        app.launch()
+        app.launchArchiveComponentHarness()
         defer { app.terminate() }
 
         openMyMapList(app)
@@ -868,7 +847,7 @@ final class maptalkUITests: XCTestCase {
     @MainActor
     private func assertPortraitVideoChrome(in app: XCUIApplication, inside frame: CGRect) {
         let postID = "00000000-0000-0000-0000-000000009118"
-        for (suffix, label) in [("author", "chengsi"), ("avatar", "chengsi avatar"), ("likes", "3 likes")] {
+        for (suffix, label) in [("author", "chengsi"), ("avatar", "chengsi avatar"), ("likes", "View likes")] {
             let element = app.descendants(matching: .any)["experience.real.\(suffix).\(postID)"].firstMatch
             XCTAssertTrue(element.waitForExistence(timeout: 5), "The compact card must retain \(suffix)")
             if element.exists {
@@ -914,7 +893,7 @@ final class maptalkUITests: XCTestCase {
     func testMyMapListTrailingSwipeConfirmsBeforeRemovingMemory() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
-        app.launch()
+        app.launchArchiveComponentHarness()
 
         openMyMapList(app)
 
@@ -924,7 +903,7 @@ final class maptalkUITests: XCTestCase {
         XCTAssertTrue(record.waitForExistence(timeout: 5))
         record.swipeLeft()
 
-        let remove = app.buttons["Remove from MyMap"]
+        let remove = app.buttons["Remove from your map"]
         XCTAssertTrue(remove.waitForExistence(timeout: 3))
         remove.tap()
 
@@ -943,7 +922,7 @@ final class maptalkUITests: XCTestCase {
     func testMyMapRootLongPressDoesNotEnterOrganizer() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
-        app.launch()
+        app.launchArchiveComponentHarness()
 
         openMyMapRootMap(app)
 
@@ -959,7 +938,7 @@ final class maptalkUITests: XCTestCase {
     func testMyMapOverlappingMarkersCycleThroughTheirMemories() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data"]
-        app.launch()
+        app.launchArchiveComponentHarness()
 
         openMyMapRootMap(app)
 

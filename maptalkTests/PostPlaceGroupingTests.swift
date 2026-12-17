@@ -250,6 +250,22 @@ struct PostPlaceGroupingTests {
     }
 
     @Test
+    func editableBubbleRemovesAllVisitsToOnePlaceWithoutTouchingInterleavedPlacesOrPosts() {
+        let a = PreviewData.sampleRatedPOIs[0], b = PreviewData.sampleRatedPOIs[1]
+        func visit(_ place: RatedPOI) -> UserMapRecord {
+            .init(id: UUID(), timestamp: .now, kind: .poi(place))
+        }
+        let first = visit(a), middle = visit(b), last = visit(a), post = record(makePost(authorID: UUID()))
+        let members = [first, middle, post, last]
+        let pins = UserMapRecordPlaceGroup.attachmentPins(members) { $0 }
+        #expect(pins.map { $0.records.map(\.id) } == [[first.id, last.id], [middle.id], [post.id]])
+        let removed = Set(pins[0].records.map(\.id))
+        #expect(members.map(\.id).filter { !removed.contains($0) } == [middle.id, post.id])
+        let aliased = UserMapRecordPlaceGroup.attachmentPins(members) { $0 == b.id ? a.id : $0 }
+        #expect(aliased[0].records.map(\.id) == [first.id, middle.id, last.id])
+    }
+
+    @Test
     func myMapGroupsOnlyTheFilteredInputAndKeepsSelectionModeIndividual() {
         let author = UUID()
         let newer = makePost(authorID: author, date: Date(timeIntervalSince1970: 200))

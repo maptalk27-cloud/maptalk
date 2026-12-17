@@ -64,7 +64,7 @@ struct MapLayerButton: View {
         .accessibilityValue(selection.title)
         .accessibilityIdentifier("maptalk.map-layers")
         .popover(isPresented: $isChoosingLayer, arrowEdge: .trailing) {
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 HStack(spacing: 12) {
                     ForEach(MapTalkMapLayer.allCases) { layer in
                         layerOption(layer)

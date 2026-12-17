@@ -1,11 +1,30 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    /// Only an actual personal archive opts into showing the author's chosen audience.
+    @Entry var privateCheckInViewerID: UUID? = nil
+}
+
+struct POIPrivateVisitLock: View {
+    var body: some View {
+        Image(systemName: "lock.fill")
+            .font(.caption2.weight(.medium))
+            .accessibilityLabel("Only you")
+    }
+}
+
 /// Shared place chrome for real check-ins. Persistence and optional actions
 /// belong to the caller; this view never invents save or social state.
 struct POIStoryPlaceHeading: View {
     let place: RatedPOI
+    var isRecordedRoad = false
     var onOpen: (() -> Void)? = nil
     var trailingAction: AnyView? = nil
+    @Environment(\.locale) private var locale
+
+    private var roadTitle: String {
+        locale.language.languageCode?.identifier == "zh" ? "在路上" : "On the road"
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -26,17 +45,23 @@ struct POIStoryPlaceHeading: View {
 
     private var placeIdentity: some View {
         HStack(spacing: 11) {
-            ExperienceDetailView.POIAvatar(
-                category: place.poi.category,
-                accentColor: place.poi.category.accentColor,
-                size: 30
-            )
+            Group {
+                if isRecordedRoad {
+                    Image(systemName: "point.topleft.down.to.point.bottomright.curvepath.fill")
+                        .font(.system(size: 23, weight: .medium))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+                } else {
+                    ExperienceDetailView.POIAvatar(category: place.poi.category,
+                        accentColor: place.poi.category.accentColor, size: 30)
+                }
+            }
             .frame(width: 46, height: 46)
             .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(place.poi.name)
+                    Text(isRecordedRoad ? roadTitle : place.poi.name)
                         .font(.system(size: 16, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -48,9 +73,15 @@ struct POIStoryPlaceHeading: View {
                     }
                 }
                 HStack(spacing: 5) {
-                    Text(place.poi.category.displayName)
-                    ForEach(ExperienceDetailView.poiEndorsementBadges(for: place)) { badge in
-                        ExperienceDetailView.POIBadgeSummaryPill(badge: badge)
+                    if isRecordedRoad {
+                        if place.poi.name != "Recorded stretch", !place.poi.name.isEmpty {
+                            Text(place.poi.name)
+                        }
+                    } else {
+                        Text(place.poi.category.displayName)
+                        ForEach(ExperienceDetailView.poiEndorsementBadges(for: place)) { badge in
+                            ExperienceDetailView.POIBadgeSummaryPill(badge: badge)
+                        }
                     }
                 }
                 .font(.system(size: 11, weight: .medium))
@@ -72,6 +103,8 @@ struct POIStoryPlaceHeading: View {
 struct POIStoryPlaybackFooter: View {
     let place: RatedPOI
     let publishedAt: Date
+    var showsPrivateLock = false
+    var showsDirections = true
     var trailingActions: AnyView? = nil
 
     var body: some View {
@@ -81,21 +114,24 @@ struct POIStoryPlaybackFooter: View {
         }
         .frame(maxWidth: .infinity)
         .overlay(alignment: .leading) {
-            if let destination = MapDirectionsDestination(name: place.poi.name,
+            if showsDirections, let destination = MapDirectionsDestination(name: place.poi.name,
                    coordinate: place.poi.coordinate) {
                 PlaceDirectionsButton(destination: destination)
                     .shadow(color: .black.opacity(0.55), radius: 1.5, y: 1)
             }
         }
         .overlay(alignment: .topLeading) {
-            Text(publishedAt.formatted(.relative(presentation: .named)))
+            HStack(spacing: 4) {
+                if showsPrivateLock { POIPrivateVisitLock() }
+                Text(publishedAt.formatted(.relative(presentation: .named)))
+                    .accessibilityIdentifier("poi.story.visit.timestamp")
+            }
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.white.opacity(0.7))
                 .lineLimit(1)
                 .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
                 .offset(y: -14)
                 .allowsHitTesting(false)
-                .accessibilityIdentifier("poi.story.visit.timestamp")
         }
     }
 }

@@ -11,6 +11,11 @@ private struct ExperienceLiveMediaHydrationEnabledKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    @Entry var isOwnerPlaceHistory = false
+    /// A frozen member opened by the owner-map organizer is not a management
+    /// route to a different live Post that happens to share its ID.
+    @Entry var allowsPostManagementMenu = true
+
     var backendSafetyMenuTrailingInset: CGFloat {
         get { self[BackendSafetyMenuTrailingInsetKey.self] }
         set { self[BackendSafetyMenuTrailingInsetKey.self] = newValue }
@@ -47,13 +52,12 @@ struct ExperienceDetailView: View {
         struct Item: Identifiable {
             let id: UUID
             let mode: Mode
+            /// In the Bubble picker each horizontal page is a visit, not one media attachment.
+            var previewVisit: RatedPOI.CheckIn? = nil
         }
 
         let items: [Item]
-
-        init(items: [Item]) {
-            self.items = items
-        }
+        var ownerReview: [PersonalPOISliceSequence.Page]? = nil
     }
 
     struct SequenceContext {
@@ -120,6 +124,7 @@ struct ExperienceDetailView: View {
         let favorites: Int
         let endorsements: RatedPOI.EndorsementSummary
         var commentTarget: BackendCommentTarget? = nil
+        var showsFavorites = true
     }
 
     struct POIStoryContributor: Identifiable {
@@ -128,6 +133,7 @@ struct ExperienceDetailView: View {
             let media: MediaDisplayItem
             let timestamp: Date
             let readKey: String
+            var showsPrivateLock = false
         }
 
         let id: UUID
@@ -190,21 +196,29 @@ struct ExperienceDetailView: View {
     @Environment(\.appEnv) private var environment
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.experienceLiveMediaHydrationEnabled) var liveMediaHydrationEnabled
+    @Environment(\.snapshotPostAuthority) private var snapshotAuthority
+    @Environment(\.sharedPostPageSelected) private var sharedPageSelected
+    @Environment(\.sharedPostDidOpen) private var notifyOpenedPost
+    @State var verifiedDisplayPost: RealPost?
+    @State var verifiedMediaIDs: Set<UUID> = []
+    @Environment(\.isOwnerPlaceHistory) var isOwnerPlaceHistory
     @Environment(\.experiencePOIVisitorSummary) var poiVisitorSummary
     @Environment(\.friendStoryPlaybackEnabled) private var parentPlaybackEnabled
     @Environment(\.friendStoryExpectedMedia) var storyExpectedMedia
     @Environment(\.friendStoryChildPresentationChanged) private var childPresentationChanged
     @Environment(\.backendSafetyMenuTrailingInset) private var safetyMenuTrailingInset
+    @Environment(\.allowsPostManagementMenu) private var allowsPostManagementMenu
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.postCardPalette) private var postCardPalette
     @Environment(\.colorScheme) private var inheritedCardColorScheme
     @Environment(\.profileCardSheetMotion) private var profileCardSheetMotion
     @Environment(\.postCompactViewportSize) private var postCompactViewportSize
     @Environment(\.personalPOIHistoryChronological) var personalPOIHistoryChronological
+    @Environment(\.privateCheckInViewerID) var privateCheckInViewerID
     @AppStorage(PostCardPalette.storageKey) private var preferredPostCardPalette: PostCardPalette = .white
     @State private var storyViewerState: POIStoryViewerState?
     @State private var selectedProfileContext: UserMapViewModel.Context?
-    @State var editedCaptions: [UUID: String] = [:]
+    @State var editedCaptions: [UUID: (title: String?, body: String)] = [:]
     @State private var isEditingCaption = false
     @State private var childPresentationID = UUID()
     @State private var compactPostCardSizes: [PostMediaLayoutReference.Key: CGSize] = [:]
@@ -215,6 +229,19 @@ struct ExperienceDetailView: View {
     @State var personalPOIOverviewID: UUID?
     @State var personalPOICursors: [UUID: PersonalPOISliceSequence.Cursor] = [:]
     @State private var unavailableMediaIDs: Set<UUID> = []
+
+    /// A single Post page in the existing published reader. Both the Posts
+    /// feed and the owner map use this factory so their compact/expanded
+    /// cards, media viewer, interactions and Bubble attachment stay identical.
+    static func postPreview(_ post: RealPost, author: User?, isExpanded: Bool, classic: Bool = true,
+                            onExpand: @escaping () -> Void, onJourney: @escaping (JourneyPost) -> Void,
+                            journeyProvider: @escaping (UUID) -> JourneyPost?,
+                            userProvider: @escaping (UUID) -> User?) -> Self {
+        Self(mode: .real(post, author), isExpanded: isExpanded,
+             usesClassicPostPreview: classic, recordsActiveCompactViewportOnly: classic,
+             onCollapsedTap: onExpand, onJourneyAvatarStackTap: onJourney,
+             journeyProvider: journeyProvider, userProvider: userProvider)
+    }
 
     init(
         mode: Mode,
@@ -333,6 +360,34 @@ struct ExperienceDetailView: View {
     }
 
     var body: some View {
+        readerBody.checkingSharedPost(readerAuthority, active: sharedPageSelected)
+            .environment(\.sharedPostDidOpen, { id in
+                // An owner may withdraw, remove photos, and republish the same
+                // UUID. An access grant is for today's edition, not yesterday's.
+                if snapshotAuthority == nil, case .real(let old, _) = sourceMode,
+                   old.id == id, let store = environment.backend,
+                   let row = store.cachedRecords(for: [id], publicOnly: true).first,
+                   let post = store.cachedSnapshot(for: [id], publicOnly: true).reels.first {
+                    verifiedMediaIDs = Set(row.media.map(\.id))
+                    verifiedDisplayPost = post
+                }
+                notifyOpenedPost?(id)
+            })
+    }
+
+    private var readerAuthority: SharedPostAuthority? {
+        if let snapshotAuthority { return snapshotAuthority }
+        // Both native pagers already use a separate leaf view per Post. Keep
+        // the pager alive so checking the next page does not reset its cursor.
+        if personalPOISequenceContext != nil || (usesClassicPostPreview && sequenceContext != nil) { return nil }
+        switch sourceMode {
+        case .real(let post, _): return .init(id: post.id, owner: post.userId)
+        case .journey(let journey): return SharedPostAuthority(journey)
+        case .poi: return nil
+        }
+    }
+
+    private var readerBody: some View {
         Group {
             if personalPOIOverviewID != nil {
                 // The explicit place title temporarily opens history on this
@@ -417,25 +472,24 @@ struct ExperienceDetailView: View {
                      selection: .constant(place.id))
     }
 
-    private func personalPOISequenceContent(_ context: SequenceContext) -> some View {
+    private func livePOIPages(_ context: SequenceContext) -> [PersonalPOISliceSequence.Page] {
         let items = context.pager.items.map { SequencePager.Item(id: $0.id, mode: mediaResolvedMode($0.mode)) }
         let metadata = items.reduce(into: [UUID: [UUID]]()) { result, item in
             guard case let .poi(place) = item.mode, let ownerID = poiBrowsingUserID else { return }
             result.merge(personalPOIMediaMetadata(for: place, ownerID: ownerID), uniquingKeysWith: { first, _ in first })
         }
-        let pages = PersonalPOISliceSequence.pages(in: items, ownerID: poiBrowsingUserID!,
+        return PersonalPOISliceSequence.pages(in: items, ownerID: poiBrowsingUserID!,
             metadataMediaIDs: metadata, overviewID: poiOverviewID,
             chronologicalPOIHistory: personalPOIHistoryChronological)
-        let pagesByID = Dictionary(pages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let selection = Binding<UUID>(get: {
-            let originID = context.selection.wrappedValue
-            let cursor: PersonalPOISliceSequence.Cursor?
-            if let page = pages.first(where: { $0.originID == originID }), case let .poi(place) = page.mode {
-                cursor = personalPOICursors[place.id]
-            } else { cursor = nil }
-            return PersonalPOISliceSequence.selectedPageID(in: pages, originID: originID, cursor: cursor) ?? originID
-        }, set: { identifier in
-            guard isMediaPlaybackActive, let page = pagesByID[identifier] else { return }
+    }
+
+    private func personalPOISequenceContent(_ context: SequenceContext) -> some View {
+        let pages = context.pager.ownerReview ?? livePOIPages(context)
+        let origin = context.selection.wrappedValue
+        let cursor: PersonalPOISliceSequence.Cursor? = if case let .poi(place) = sourceMode { personalPOICursors[place.id] } else { nil }
+        let selected = PersonalPOISliceSequence.selectedPageID(in: pages, originID: origin, cursor: cursor) ?? origin
+        let selection = Binding<UUID>(get: { selected }, set: { identifier in
+            guard isMediaPlaybackActive, let page = pages.first(where: { $0.id == identifier }) else { return }
             // One normal adjacent-page selection reaches the original map
             // binding. Same-place media never causes a second map flight.
             PersonalPOISliceSequence.select(page, currentOriginID: context.selection.wrappedValue,
@@ -445,6 +499,7 @@ struct ExperienceDetailView: View {
 
         return Group {
             if usesClassicPostPreview, let motion = profileCardSheetMotion {
+                let pagesByID = Dictionary(pages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 ProfileSequencePager(items: pages.map(\.item), selection: selection,
                     isExpanded: isExpanded, motion: motion, background: { item in
                         if case .real = item.mode { return preferredPostCardPalette.background }
@@ -494,6 +549,7 @@ struct ExperienceDetailView: View {
             .environment(\.colorScheme, isPost && usesClassicPostPreview
                 ? preferredPostCardPalette.colorScheme : inheritedCardColorScheme)
             .environment(\.friendStoryPlaybackEnabled, isMediaPlaybackActive && selection.wrappedValue == page.id)
+            .environment(\.sharedPostPageSelected, selection.wrappedValue == page.id)
             .background(isPost && usesClassicPostPreview ? preferredPostCardPalette.background : .black)
             .background(ExperiencePagerVerticalBounceGuard())
             .accessibilityHidden(selection.wrappedValue != page.id)
@@ -527,6 +583,7 @@ struct ExperienceDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .modifier(PostVideoReaderScope(selectedPostID: currentData.hero?.real.id))
         // Personal instant cards use the same full-bleed canvas as home.
         // Expand the parent's proposal too; extending only the child media
         // leaves the native sheet's bottom safe-area strip exposed.
@@ -558,9 +615,9 @@ struct ExperienceDetailView: View {
         }
         .background((usesNeutralPreviewBackground ? postCardPalette.background : .black).ignoresSafeArea())
         .overlay(alignment: .topTrailing) {
-            if isExpanded, let backend = environment.backend, !actionablePosts.isEmpty {
+            if allowsPostManagementMenu, isExpanded, let backend = environment.backend, !actionablePosts.isEmpty {
                 BackendContentSafetyMenu(store: backend, posts: actionablePosts,
-                    onCaptionEdited: { editedCaptions[$0.id] = $0.caption },
+                    onCaptionEdited: { editedCaptions[$0.id] = ($0.title, $0.caption) },
                     onEditorVisibilityChanged: { isEditingCaption = $0 })
                     .padding([.top, .leading, .bottom], 16)
                     .padding(.trailing, safetyMenuTrailingInset)
@@ -620,6 +677,7 @@ struct ExperienceDetailView: View {
             .environment(\.friendStoryPlaybackEnabled, true)
             .environment(\.friendStoryChildPresentationChanged, nil)
             .environment(\.postPlaceChromeIDs, [])
+            .environment(\.allowsPersonalPOIPinning, false)
         }
         .fullScreenCover(item: $selectedProfileContext) { context in
             NavigationStack {
@@ -633,6 +691,7 @@ struct ExperienceDetailView: View {
             .environment(\.friendStoryPlaybackEnabled, true)
             .environment(\.friendStoryChildPresentationChanged, nil)
             .environment(\.postPlaceChromeIDs, [])
+            .environment(\.allowsPersonalPOIPinning, false)
         }
     }
 
@@ -681,14 +740,17 @@ struct ExperienceDetailView: View {
             if case .real = item.mode { return true }
             return false
         }()
+        let coverVisit = isExpanded ? nil : item.previewVisit
         return ExperienceDetailView(
             mode: item.mode,
             isExpanded: isExpanded,
             usesClassicPostPreview: true,
             usesUpdatedPOIStyle: usesUpdatedPOIStyle,
             recordsActiveCompactViewportOnly: true,
-            poiBrowsingUserID: poiBrowsingUserID,
+            poiBrowsingUserID: coverVisit?.userId ?? poiBrowsingUserID,
             poiOverviewID: poiOverviewID,
+            personalPOISliceCursor: coverVisit.map { .init(visitID: $0.id, mediaID: $0.media.first?.id) },
+            expandedPOIMedia: item.previewVisit?.media.first,
             onCollapsedTap: onCollapsedTap,
             onJourneyAvatarStackTap: onJourneyAvatarStackTap,
             journeyProvider: journeyProvider,
@@ -700,6 +762,7 @@ struct ExperienceDetailView: View {
         .environment(\.colorScheme, isPost ? preferredPostCardPalette.colorScheme : inheritedCardColorScheme)
         .environment(\.friendStoryPlaybackEnabled,
                      isMediaPlaybackActive && context.selection.wrappedValue == item.id)
+        .environment(\.sharedPostPageSelected, context.selection.wrappedValue == item.id)
         .background(isPost ? preferredPostCardPalette.background : .black)
         .background(ExperiencePagerVerticalBounceGuard())
         .accessibilityHidden(context.selection.wrappedValue != item.id)

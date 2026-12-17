@@ -12,12 +12,25 @@ struct MyMapMapDestination: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appEnv) private var environment
     @Environment(\.scenePhase) private var scenePhase
+    let removeOne: ((UUID) -> Void)?
+    let undoRemoval: (() -> Void)?
 
     let records: [UserMapRecord]
     let selectedRecord: UserMapRecord
     let entryRegion: MKCoordinateRegion
     let journeyProvider: (UUID) -> JourneyPost?
     let userProvider: (UUID) -> User?
+    /// A published link uses the same map and pager as a frozen Journey, but
+    /// its visible rows are refreshed by the viewer-scoped replay host.
+    let inlineScope: MapJourneyScope?
+    let loadInlinePage: ((UUID) async -> Void)?
+    let failedInlineMediaID: UUID?
+    let importPicker: (() -> AnyView)?
+    let removePlace: ((Set<UUID>) -> Void)?
+    // Freeze the archive once per opening, not while the map camera moves.
+    @State private var importSheet: AnyView?
+    @State private var sheetTop: CGFloat?
+    @State private var inlineRetry = 0
 
     @State private var flightController = MyMapFlightController()
     @State private var focusedRecord: UserMapRecord
@@ -37,13 +50,26 @@ struct MyMapMapDestination: View {
         selectedRecord: UserMapRecord,
         entryRegion: MKCoordinateRegion,
         journeyProvider: @escaping (UUID) -> JourneyPost?,
-        userProvider: @escaping (UUID) -> User?
+        userProvider: @escaping (UUID) -> User?,
+        inlineScope: MapJourneyScope? = nil,
+        loadInlinePage: ((UUID) async -> Void)? = nil,
+        failedInlineMediaID: UUID? = nil,
+        importPicker: (() -> AnyView)? = nil,
+        removeOne: ((UUID) -> Void)? = nil, undoRemoval: (() -> Void)? = nil,
+        removePlace: ((Set<UUID>) -> Void)? = nil
     ) {
         self.records = records
         self.selectedRecord = selectedRecord
         self.entryRegion = entryRegion
         self.journeyProvider = journeyProvider
         self.userProvider = userProvider
+        self.inlineScope = inlineScope
+        self.loadInlinePage = loadInlinePage
+        self.failedInlineMediaID = failedInlineMediaID
+        self.removeOne = removeOne
+        self.undoRemoval = undoRemoval
+        self.importPicker = importPicker
+        self.removePlace = removePlace
         _focusedRecord = State(initialValue: selectedRecord)
         _cameraPosition = State(initialValue: .region(entryRegion))
         _currentRegion = State(initialValue: entryRegion)
@@ -55,20 +81,32 @@ struct MyMapMapDestination: View {
     var body: some View {
         GeometryReader { geometry in
             Map(position: $cameraPosition, interactionModes: .all) {
+                if importPicker != nil, let inlineScope, inlineScope.storyItems.isEmpty {
+                    Marker("Post", coordinate: inlineScope.journey.coordinate).tint(.secondary)
+                }
                 ForEach(mapRecordGroups) { group in
                     let record = group.representative
                     Annotation("", coordinate: record.coordinate) {
-                        Button {
+                        let pin = Button {
                             selectOnMap(
                                 group.records.first { $0.id == focusedRecord.id } ?? record,
                                 size: geometry.size,
                                 safeAreaBottom: geometry.safeAreaInsets.bottom
                             )
                         } label: {
-                            marker(for: record)
+                            marker(for: group.records.first { $0.id == focusedRecord.id && removePlace != nil } ?? record)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(record.title)
+                        if let removePlace, case .poi = record.kind {
+                            pin.accessibilityIdentifier("post-map.check-in." + record.id.uuidString)
+                                .contextMenu {
+                                    let count = group.records.count
+                                    Button("Remove Place (\(count) \(count == 1 ? "check-in" : "check-ins"))", systemImage: "minus.circle", role: .destructive) {
+                                        removePlace(Set(group.records.map(\.id)))
+                                    }
+                                }
+                        } else { pin }
                     }
                 }
             }
@@ -81,21 +119,62 @@ struct MyMapMapDestination: View {
                 header(size: geometry.size, safeAreaBottom: geometry.safeAreaInsets.bottom)
                     .padding(.vertical, 10)
             }
+            .overlay(alignment: .topTrailing) {
+                if capsulePresentation.isPresented, importSheet == nil, let removeOne,
+                   let id = inlinePageID, case .poi = inlineScope?.storyItem(for: id)?.source {
+                    GeometryReader { map in
+                        if let sheetTop, sheetTop - map.frame(in: .global).minY >= 44 {
+                            Button { removeOne(id) } label: {
+                                Image(systemName: "minus.circle.fill").symbolRenderingMode(.palette)
+                                    .foregroundStyle(.white, .red).font(.system(size: 26))
+                                    .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
+                                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .position(x: map.size.width - 40, y: sheetTop - map.frame(in: .global).minY - 22)
+                            .accessibilityLabel("Remove this check-in").accessibilityIdentifier("post-map.remove-visit")
+                        }
+                    }
+                }
+            }
             .sheet(isPresented: $capsulePresentation.isPresented, onDismiss: {
                 // A compact reset is an intentional native-sheet close/reopen.
                 // Do not clear the Journey scope or its selection in that case.
+                // Replay pins reopen the sheet; closing it must not pop the map.
                 _ = capsulePresentation.didDismiss()
+                importSheet = nil
+                sheetTop = nil
             }) {
+                if let importSheet {
+                    importSheet.presentationDetents([.large])
+                } else {
                 experienceCapsule
+                    .background {
+                        if removeOne != nil {
+                            MapEditablePostSheetFrameReader { sheetTop = $0.minY }
+                        }
+                    }
+                    .overlay(alignment: .bottom) { undoButton }
                     .task(id: publishedBubbleID) { await hydratePublishedBubble() }
+                    .overlay {
+                        if let id = inlinePageID, id == failedInlineMediaID {
+                            Button("Retry loading media") { inlineRetry &+= 1 }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .task(id: InlinePageLoad(member: inlinePageID, retry: inlineRetry)) {
+                        if let id = inlinePageID { await loadInlinePage?(id) }
+                    }
                     // Pager selection is intentionally excluded: changing page
                     // must not rebuild the whole capsule mid-swipe.
                     .id(capsulePresentation.contentRevision)
                     .mapExperienceSheetChrome(
-                        compactDetent: Self.regularDetent,
+                        compactDetent: capsulePresentation.compactDetent,
                         selection: $capsulePresentation.detent
                     )
+                }
             }
+            .overlay(alignment: .bottom) { if !capsulePresentation.isPresented { undoButton } }
             .navigationBarBackButtonHidden(true)
             .toolbar(.hidden, for: .navigationBar)
             .toolbar(.hidden, for: .tabBar)
@@ -108,12 +187,85 @@ struct MyMapMapDestination: View {
                 mapSize = newSize
                 mapSafeAreaBottom = geometry.safeAreaInsets.bottom
             }
+            .onChangeCompat(of: inlineScope?.storyItems.map(\.id)) { _ in
+                if removePlace != nil, let inlineScope, inlineScope.storyItems.isEmpty, importSheet == nil {
+                    capsulePresentation.dismiss()
+                    cameraPosition = .region(entryRegion)
+                    return
+                }
+                if importPicker != nil, let inlineScope, importSheet != nil || !capsulePresentation.isPresented {
+                    if let next = inlineScope.firstStoryItem.flatMap(record(for:)) {
+                        if inlineScope.storyItem(for: focusedRecord.id) == nil { focusedRecord = next }
+                        focusJourneyCamera(inlineScope.journey, size: mapSize, safeAreaBottom: mapSafeAreaBottom)
+                    } else {
+                        cameraPosition = .region(entryRegion)
+                    }
+                    return
+                }
+                guard let inlineScope, inlineScope.storyItem(for: focusedRecord.id) == nil,
+                      let next = inlineScope.firstStoryItem else { return }
+                selectJourneyStory(next)
+            }
         }
+    }
+
+    @ViewBuilder private var undoButton: some View {
+        if let undoRemoval {
+            Button("Removed · Undo", action: undoRemoval)
+                .buttonStyle(.borderedProminent).tint(.primary).padding(.bottom, 16)
+                .accessibilityIdentifier("post-map.undo")
+        }
+    }
+
+    private func poiMarker(_ category: POICategory, focused: Bool) -> some View {
+        UserMapMarker(category: category)
+            .scaleEffect(focused ? 1.28 : 1)
+            .shadow(color: focused ? Color.black.opacity(0.3) : .clear, radius: 7, y: 3)
     }
 
     @ViewBuilder
     private func header(size: CGSize, safeAreaBottom: CGFloat) -> some View {
-        if let focusedJourney {
+        if inlineScope != nil {
+            let ownerID = inlineScope?.journey.userId ?? environment.currentUser.id
+            ZStack {
+                if let owner = (ownerID == environment.currentUser.id ? environment.currentUser : userProvider(ownerID)) {
+                    ProfileMapIdentityBadge(user: owner, title: inlineScope?.journey.title)
+                        .padding(.horizontal, 56)
+                        .accessibilityIdentifier("post-bubble.organizer")
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .overlay(alignment: .leading) {
+                Button {
+                    exitJourneyFocus(size: size, safeAreaBottom: safeAreaBottom)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.headline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.thinMaterial, in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Back")
+                .accessibilityIdentifier("map-journey-exit")
+            }
+            .overlay(alignment: .trailing) {
+                if let importPicker {
+                    Button {
+                        importSheet = importPicker()
+                        capsulePresentation.isPresented = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.down").font(.headline)
+                            .frame(width: 36, height: 36).background(.thinMaterial, in: Circle())
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Import check-ins").accessibilityIdentifier("post-map.import")
+                }
+            }
+            .padding(.horizontal, 16)
+        } else if let focusedJourney {
             let journeyScope = scope(for: focusedJourney)
             VStack(spacing: 6) {
                 MapJourneyNavigationHeader(
@@ -152,6 +304,7 @@ struct MyMapMapDestination: View {
                 }
             }
             .padding(.horizontal, 16)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("mymap.journey-header")
             .background {
                 Rectangle()
@@ -186,7 +339,7 @@ struct MyMapMapDestination: View {
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("MyMap")
+                Text("Your map")
                     .font(.headline.weight(.semibold))
                 Text("\(mapRecords.count) memories")
                     .font(.caption)
@@ -207,9 +360,7 @@ struct MyMapMapDestination: View {
 
         switch record.kind {
         case let .poi(rated):
-            UserMapMarker(category: rated.poi.category)
-                .scaleEffect(isFocused ? 1.28 : 1)
-                .shadow(color: isFocused ? Color.black.opacity(0.3) : .clear, radius: 7, y: 3)
+            poiMarker(rated.poi.category, focused: isFocused)
         case let .reel(reel):
             if let group = postPlaceGroups.first(where: { $0.posts.contains { $0.id == reel.id } }) {
                 PostPlaceMapMarker(post: group.latestPost, count: group.count,
@@ -397,7 +548,26 @@ struct MyMapMapDestination: View {
     private var experienceCapsule: some View {
         if sequenceItems.isEmpty {
             MapJourneyEmptyCapsule()
-        } else {
+        } else if let inlineScope {
+            // A tapped Bubble names exact visits, not aggregate landmark history.
+            // Use the same per-photo/video player as Home, even after expansion.
+            HomeBubbleContentView(scope: inlineScope,
+                selection: Binding(get: { sequenceSelection.wrappedValue }, set: {
+                    if let id = $0 { sequenceSelection.wrappedValue = id }
+                }),
+                isExpanded: capsulePresentation.isExpanded, isActive: scenePhase == .active,
+                onExpand: capsulePresentation.expand, onBack: { dismiss() }, onClose: { dismiss() },
+                onJourney: { _ in }, journeyProvider: { _ in nil }, userProvider: userProvider,
+                onRead: { _ in }, viewedKeys: [], showsNavigationHeader: false)
+                .environment(\.profileCardSheetMotion, nil)
+                .environment(\.sharedPostDidOpen, nil)
+                .environment(\.authorizedPostAncestor, inlinePostAuthority)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("published-bubble.member." + focusedRecord.id.uuidString)
+        } else { recordCapsule }
+    }
+
+    private var recordCapsule: some View {
             MapExperienceCapsule(
                 pager: .init(items: sequenceItems),
                 selection: sequenceSelection,
@@ -408,16 +578,30 @@ struct MyMapMapDestination: View {
                 onJourneyAvatarStackTap: openAttachedJourney,
                 postPlaceGroups: postPlaceGroups
             )
+            .environment(\.snapshotPostAuthority, SharedPostAuthority(focusedJourney))
             .environment(\.experienceLiveMediaHydrationEnabled,
                          focusedJourney?.isPublishedSnapshot != true)
-        }
+    }
+
+    private var inlinePostAuthority: SharedPostAuthority? {
+        if let frozen = SharedPostAuthority(inlineScope?.journey) { return frozen }
+        guard case let .real(post) = inlineScope?.storyItem(for: focusedRecord.id)?.source else { return nil }
+        return SharedPostAuthority(id: post.id, owner: post.userId)
     }
 
     private var publishedBubbleID: UUID? {
-        guard scenePhase == .active, let journey = focusedJourney,
+        guard inlineScope == nil, scenePhase == .active, let journey = focusedJourney,
               journey.isPublishedSnapshot else { return nil }
         return journey.id
     }
+
+    private var inlinePageID: UUID? {
+        guard scenePhase == .active, let inlineScope,
+              inlineScope.storyItem(for: focusedRecord.id) != nil else { return nil }
+        return focusedRecord.id
+    }
+
+    private struct InlinePageLoad: Hashable { let member: UUID?; let retry: Int }
 
     private func hydratePublishedBubble() async {
         guard let id = publishedBubbleID, let backend = environment.backend else { return }
@@ -451,7 +635,8 @@ struct MyMapMapDestination: View {
     }
 
     private func scope(for journey: JourneyPost) -> MapJourneyScope {
-        MapJourneyScope(journey: journey, userProvider: userProvider)
+        if let inlineScope, inlineScope.journey.id == journey.id { return inlineScope }
+        return MapJourneyScope(journey: journey, userProvider: userProvider)
     }
 
     private func storyRecords(for journey: JourneyPost) -> [UserMapRecord] {
@@ -475,7 +660,10 @@ struct MyMapMapDestination: View {
     }
 
     private var mapRecordGroups: [UserMapRecordPlaceGroup] {
-        UserMapRecordPlaceGroup.make(mapRecords, aggregatePosts: focusedJourney == nil)
+        if removePlace != nil {
+            return UserMapRecordPlaceGroup.attachmentPins(mapRecords) { environment.backend?.canonicalPlaceID(for: $0) ?? $0 }
+        }
+        return UserMapRecordPlaceGroup.make(mapRecords, aggregatePosts: focusedJourney == nil)
     }
 
     private var postPlaceGroups: [PostPlaceGroup] {
@@ -491,7 +679,8 @@ struct MyMapMapDestination: View {
             return scope(for: focusedJourney).sequenceItems
         }
 
-        return mapRecordGroups.flatMap(\.records).compactMap { record in
+        let ordered = mapRecordGroups.flatMap(\.records)
+        return ordered.compactMap { record in
             switch record.kind {
             case let .reel(reel):
                 return .init(id: record.id, mode: .real(reel, userProvider(reel.userId)))

@@ -1,19 +1,38 @@
 import SwiftUI
 
+private struct DemoSavedHistoryPlaceKey: EnvironmentKey {
+    static let defaultValue: UUID? = nil
+}
+
+extension EnvironmentValues {
+    var demoSavedHistoryPlaceID: UUID? {
+        get { self[DemoSavedHistoryPlaceKey.self] }
+        set { self[DemoSavedHistoryPlaceKey.self] = newValue }
+    }
+}
+
 /// Actions have explicit targets: save the place, like an exact attachment,
 /// and privately reply to its author. No action mutates the browsing cursor.
 struct POIStorySaveButton: View {
     let place: RatedPOI
     @Environment(\.appEnv) private var environment
-    @State private var demoSaved = false
+    @Environment(\.demoSavedHistoryPlaceID) private var demoSavedHistoryPlaceID
+    @State private var demoSaved: Bool?
 
     var body: some View {
         if let store = environment.backend {
             ConnectedPOISaveButton(store: store, placeID: place.id)
         } else {
-            Button { demoSaved.toggle() } label: { saveIcon(demoSaved) }
+            let inSavedHistory = demoSavedHistoryPlaceID == place.id
+            let saved = demoSaved ?? (inSavedHistory && !environment.myMapArchive.demoUnsavedPlaceIDs.contains(place.id))
+            Button {
+                demoSaved = !saved
+                guard inSavedHistory else { return }
+                if saved { environment.myMapArchive.unsaveDemoPlace(place.id) }
+                else { environment.myMapArchive.restoreDemoBookmark(place.id) }
+            } label: { saveIcon(saved) }
                 .buttonStyle(.plain)
-                .accessibilityLabel(demoSaved ? "Unsave place" : "Save place")
+                .accessibilityLabel(saved ? "Unsave place" : "Save place")
         }
     }
 
@@ -73,21 +92,37 @@ struct POIStoryMediaActions: View {
     let mediaID: UUID?
     @Environment(\.appEnv) private var environment
     @Environment(\.friendStoryChildPresentationChanged) private var childPresentationChanged
-    @State private var replyUser: User?
+    private struct ReplyTarget: Identifiable {
+        let user: User
+        let context: BackendMessageContext?
+        var id: UUID { user.id }
+    }
+    @State private var reply: ReplyTarget?
     @State private var presentationID = UUID()
     @State private var demoLiked = false
 
+    private var recipient: User? {
+        if let backend = environment.backend { return backend.messageRecipient(for: visit.userId) }
+        return visit.userId == environment.currentUser.id ? nil : environment.user(for: visit.userId)
+    }
+
     var body: some View {
         HStack(spacing: 4) {
-            if visit.userId != environment.currentUser.id,
-               let author = environment.user(for: visit.userId) {
-                Button { replyUser = author } label: {
+            if let author = recipient {
+                Button {
+                    // Freeze the exact frame and recipient before opening the
+                    // sheet; an advancing story must not retarget the reply.
+                    reply = ReplyTarget(user: author, context: mediaID.map {
+                        BackendMessageContext(memoryId: visit.id, mediaId: $0)
+                    })
+                } label: {
                     Image(systemName: "bubble.right")
                         .font(.system(size: 22))
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Message \(author.handle)")
+                .accessibilityIdentifier("poi.media.message")
             }
             if let mediaID {
                 if let store = environment.backend {
@@ -106,20 +141,19 @@ struct POIStoryMediaActions: View {
         .foregroundStyle(.white)
         .buttonStyle(.plain)
         .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
-        .sheet(item: $replyUser) { user in
+        .sheet(item: $reply) { target in
             NavigationStack {
-                ChatThreadView(user: user, replyContext: mediaID.map {
-                    BackendMessageContext(memoryId: visit.id, mediaId: $0)
-                })
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("Done") { replyUser = nil }
+                ChatThreadView(user: target.user, replyContext: target.context)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Done") { reply = nil }
+                        }
                     }
-                }
             }
+            .appEnvironment(environment)
             .environment(\.colorScheme, .light)
         }
-        .onChange(of: replyUser != nil) { _, presented in
+        .onChange(of: reply != nil) { _, presented in
             childPresentationChanged?(presentationID, presented)
         }
         .onDisappear { childPresentationChanged?(presentationID, false) }

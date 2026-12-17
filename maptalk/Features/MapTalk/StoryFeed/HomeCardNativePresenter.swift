@@ -8,6 +8,7 @@ struct HomeCardNativePresenter: UIViewControllerRepresentable {
     let compactFraction: CGFloat
     let expandedTopInset: CGFloat
     let selectedSource: MapTalkCardTransitionID?
+    var requiresExplicitExit = false
     let backgroundColor: UIColor
     let content: AnyView
     let onDismiss: () -> Void
@@ -15,14 +16,14 @@ struct HomeCardNativePresenter: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> Controller {
         Controller(presentation: presentation, compactFraction: compactFraction,
                    expandedTopInset: expandedTopInset, selectedSource: selectedSource,
-                   backgroundColor: backgroundColor,
+                   requiresExplicitExit: requiresExplicitExit, backgroundColor: backgroundColor,
                    content: AnyView(content.environment(\.self, context.environment)), onDismiss: onDismiss)
     }
 
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.update(compactFraction: compactFraction, expandedTopInset: expandedTopInset,
                           selectedSource: selectedSource,
-                          backgroundColor: backgroundColor,
+                          requiresExplicitExit: requiresExplicitExit, backgroundColor: backgroundColor,
                           content: AnyView(content.environment(\.self, context.environment)), onDismiss: onDismiss)
     }
 
@@ -40,6 +41,7 @@ struct HomeCardNativePresenter: UIViewControllerRepresentable {
         private var compactFraction: CGFloat
         private var expandedTopInset: CGFloat
         private var selectedSource: MapTalkCardTransitionID?
+        private var requiresExplicitExit: Bool
         private var backgroundColor: UIColor
         private var content: AnyView
         private var onDismiss: () -> Void
@@ -60,9 +62,10 @@ struct HomeCardNativePresenter: UIViewControllerRepresentable {
 
         init(presentation: MapTalkCardPresentation, compactFraction: CGFloat,
              expandedTopInset: CGFloat, selectedSource: MapTalkCardTransitionID?,
-             backgroundColor: UIColor = .clear,
+             requiresExplicitExit: Bool = false, backgroundColor: UIColor = .clear,
              content: AnyView, onDismiss: @escaping () -> Void) {
             self.presentation = presentation
+            self.requiresExplicitExit = requiresExplicitExit
             self.compactFraction = Self.validFraction(compactFraction)
             self.expandedTopInset = Self.validExpandedTopInset(expandedTopInset)
             self.selectedSource = selectedSource
@@ -100,9 +103,10 @@ struct HomeCardNativePresenter: UIViewControllerRepresentable {
         }
 
         func update(compactFraction: CGFloat, expandedTopInset: CGFloat,
-                    selectedSource: MapTalkCardTransitionID?, backgroundColor: UIColor = .clear,
+                    selectedSource: MapTalkCardTransitionID?, requiresExplicitExit: Bool = false, backgroundColor: UIColor = .clear,
                     content: AnyView,
                     onDismiss: @escaping () -> Void) {
+            self.requiresExplicitExit = requiresExplicitExit
             self.compactFraction = Self.validFraction(compactFraction)
             self.expandedTopInset = Self.validExpandedTopInset(expandedTopInset)
             self.selectedSource = selectedSource
@@ -183,7 +187,7 @@ struct HomeCardNativePresenter: UIViewControllerRepresentable {
                 else { sheet.animateChanges(apply) }
                 isApplyingNativeState = false
             }
-            host.isModalInPresentation = target == Self.expandedID
+            host.isModalInPresentation = requiresExplicitExit || target == Self.expandedID
             sheet.prefersGrabberVisible = true
         }
 
@@ -216,8 +220,10 @@ struct HomeCardNativePresenter: UIViewControllerRepresentable {
             }
             host.modalPresentationStyle = .pageSheet
             host.view.backgroundColor = backgroundColor
-            host.preferredTransition = .zoom { [weak self] _ in
-                self?.presentation.sources.sourceView()
+            if selectedSource != nil {
+                host.preferredTransition = .zoom { [weak self] _ in
+                    self?.presentation.sources.sourceView()
+                }
             }
             self.host = host
             guard let sheet = host.sheetPresentationController else {
@@ -239,7 +245,7 @@ struct HomeCardNativePresenter: UIViewControllerRepresentable {
             sheet.prefersScrollingExpandsWhenScrolledToEdge = true
             sheet.largestUndimmedDetentIdentifier = Self.expandedID
             sheet.selectedDetentIdentifier = presentation.current.isExpanded ? Self.expandedID : Self.compactID
-            host.isModalInPresentation = presentation.current.isExpanded
+            host.isModalInPresentation = requiresExplicitExit || presentation.current.isExpanded
             phase = .presenting
             presentation.nativePresentationBegan()
             present(host, animated: !UIAccessibility.isReduceMotionEnabled) { [weak self, weak host] in
@@ -311,7 +317,7 @@ struct HomeCardNativePresenter: UIViewControllerRepresentable {
             selectionRevision &+= 1
             let revision = selectionRevision
             let selectedIdentity = installedIdentity
-            host.isModalInPresentation = expanded
+            host.isModalInPresentation = requiresExplicitExit || expanded
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.isDetached, self.selectionRevision == revision,
                       self.identity == selectedIdentity, self.installedIdentity == selectedIdentity,
@@ -325,7 +331,7 @@ struct HomeCardNativePresenter: UIViewControllerRepresentable {
         }
 
         func presentationControllerShouldDismiss(_ presentationController: UIPresentationController) -> Bool {
-            host?.sheetPresentationController?.selectedDetentIdentifier != Self.expandedID
+            !requiresExplicitExit && host?.sheetPresentationController?.selectedDetentIdentifier != Self.expandedID
         }
 
         func presentationControllerWillDismiss(_ presentationController: UIPresentationController) {

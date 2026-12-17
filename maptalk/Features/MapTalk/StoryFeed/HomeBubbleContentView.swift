@@ -16,6 +16,8 @@ struct HomeBubbleContentView: View {
     let userProvider: (UUID) -> User?
     let onRead: (String) -> Void
     let viewedKeys: Set<String>
+    /// A full-screen replay map already owns its own Back button and member rail.
+    var showsNavigationHeader = true
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appEnv) private var environment
@@ -24,12 +26,12 @@ struct HomeBubbleContentView: View {
     @State private var activeChildPresentations: Set<UUID> = []
     @State private var isKeyboardVisible = false
     @State private var selectedPageID: UUID?
+    @State private var beforeFirst = UUID()
+    @State private var afterLast = UUID()
+    @State private var displayedSlot: UUID?
 
     private var items: [ExperienceDetailView.SequencePager.Item] { scope.sequenceItems }
     private var pages: [HomeBubblePage] { HomeBubblePage.pages(in: scope) }
-    private var pageItems: [ExperienceDetailView.SequencePager.Item] {
-        pages.map { .init(id: $0.id, mode: $0.mode) }
-    }
     private var currentPage: HomeBubblePage? {
         if let page = pages.first(where: { $0.id == selectedPageID }),
            page.memberID == selection { return page }
@@ -64,20 +66,47 @@ struct HomeBubbleContentView: View {
         let chromeSelection = currentPage?.id.uuidString ?? ""
         let chromeRun = FriendStoryPOIChromeRun(pages: chromePages, selectedID: chromeSelection)
         return Group {
-            if let currentPage, let motion {
-                ProfileSequencePager(items: pageItems,
-                    selection: Binding(get: { self.currentPage?.id ?? currentPage.id }, set: selectPage),
+            if let currentPage {
+                let realPages = pages
+                let items = realPages.map { ExperienceDetailView.SequencePager.Item(id: $0.id, mode: $0.mode) }
+                let wraps = items.count > 1
+                let slots = wraps ? [.init(id: beforeFirst, mode: items[items.count - 1].mode)]
+                    + items + [.init(id: afterLast, mode: items[0].mode)] : items
+                // Only the two visual neighbours are repeated. The map, progress
+                // and settled scroll position always use the original page ID.
+                let realID: (UUID) -> UUID = { id in
+                    if wraps, id == beforeFirst { return items[items.count - 1].id }
+                    if wraps, id == afterLast { return items[0].id }
+                    return id
+                }
+                if let motion {
+                    ProfileSequencePager(items: slots,
+                    selection: Binding(get: { currentPage.id }, set: { selectPage(realID($0)) }),
                     isExpanded: isExpanded, motion: motion, isActive: isActive,
                     background: { item in isPost(item) ? palette.background : .black }) { item in
-                    if let page = pages.first(where: { $0.id == item.id }) {
-                        pageContent(page, chromeRun: chromeRun)
+                        if let page = realPages.first(where: { $0.id == realID(item.id) }) {
+                            pageContent(page, chromeRun: chromeRun, isSelected: item.id == currentPage.id)
+                        }
+                    }
+                } else {
+                    TabView(selection: Binding(get: { displayedSlot ?? currentPage.id }, set: { id in
+                        displayedSlot = id
+                        selectPage(realID(id))
+                    })) {
+                        ForEach(slots) { item in
+                            if let page = realPages.first(where: { $0.id == realID(item.id) }) {
+                                pageContent(page, chromeRun: chromeRun, isSelected: item.id == currentPage.id)
+                                    .tag(item.id)
+                            }
+                        }
+                    }
+                    .tabViewStyle(.page(indexDisplayMode: .never))
+                    .onChange(of: currentPage.id) { _, id in
+                        var transaction = Transaction(animation: nil)
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) { displayedSlot = id }
                     }
                 }
-            } else if let currentPage {
-                TabView(selection: Binding(get: { self.currentPage?.id ?? currentPage.id }, set: selectPage)) {
-                    ForEach(pages) { page in pageContent(page, chromeRun: chromeRun).tag(page.id) }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
             } else {
                 MapJourneyEmptyCapsule()
             }
@@ -97,13 +126,14 @@ struct HomeBubbleContentView: View {
         }
         .ignoresSafeArea(.container, edges: .bottom)
         .environment(\.experienceLiveMediaHydrationEnabled, false)
+        .environment(\.snapshotPostAuthority, SharedPostAuthority(scope.journey))
         .environment(\.friendStoryPlaybackEnabled,
                      isActive && scenePhase == .active && activeChildPresentations.isEmpty)
         .environment(\.friendStoryChildPresentationChanged, { id, presented in
             if presented { activeChildPresentations.insert(id) }
             else { activeChildPresentations.remove(id) }
         })
-        .modifier(FriendStoryCardHeader(isEnabled: true, isVisible: canNavigate) {
+        .modifier(FriendStoryCardHeader(isEnabled: showsNavigationHeader, isVisible: canNavigate) {
                 navigationHeader
                     .environment(\.colorScheme, .dark)
                     .environment(\.appEnv, environment)
@@ -114,6 +144,7 @@ struct HomeBubbleContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             isKeyboardVisible = false
         }
+        .checkingSharedPost(SharedPostAuthority(scope.journey), active: isActive)
     }
 
     private var poiPlaybackFooter: AnyView? {
@@ -124,9 +155,8 @@ struct HomeBubbleContentView: View {
                 mediaID: currentPage.media?.id).id(currentPage.id))))
     }
 
-    private func pageContent(_ page: HomeBubblePage, chromeRun: FriendStoryPOIChromeRun?) -> some View {
+    private func pageContent(_ page: HomeBubblePage, chromeRun: FriendStoryPOIChromeRun?, isSelected: Bool) -> some View {
         let item = ExperienceDetailView.SequencePager.Item(id: page.id, mode: page.mode)
-        let isSelected = currentPage?.id == page.id
         let playbackActive = isActive && scenePhase == .active
             && activeChildPresentations.isEmpty && isSelected
         return Group {
@@ -167,6 +197,7 @@ struct HomeBubbleContentView: View {
         .environment(\.postCardPalette, isPost(item) ? palette : .white)
         .environment(\.colorScheme, isPost(item) ? palette.colorScheme : .dark)
         .environment(\.friendStoryPlaybackEnabled, playbackActive)
+        .environment(\.sharedPostPageSelected, isSelected)
         .background(isPost(item) ? palette.background : .black)
         .background(ExperiencePagerVerticalBounceGuard())
         .accessibilityHidden(!isSelected)
@@ -174,10 +205,15 @@ struct HomeBubbleContentView: View {
 
     private var bubblePOIHeading: ((UUID) -> AnyView?)? {
         { id in
-            guard let target = pages.first(where: {
-                if case let .poi(place) = $0.mode { return place.id == id }
+            func matches(_ page: HomeBubblePage) -> Bool {
+                if case let .poi(place) = page.mode { return place.id == id }
                 return false
-            }), case let .poi(place) = target.mode else { return nil }
+            }
+            // The same landmark can appear twice. Its expression must belong
+            // to the playing visit rather than the first matching map pin.
+            let active = currentPage.flatMap { matches($0) ? $0 : nil }
+            guard let target = active ?? pages.first(where: matches),
+                  case let .poi(place) = target.mode else { return nil }
             let currentVisit = currentPage?.memberID == target.memberID ? currentPage?.poiSelection?.checkIn : nil
             return AnyView(VStack(alignment: .leading, spacing: 8) {
                 POIStoryPlaceHeading(place: place,

@@ -1,4 +1,5 @@
 import Combine
+import CoreLocation
 import Foundation
 
 /// The destination a new memory takes at the moment it is made.
@@ -35,15 +36,48 @@ final class MyMapArchiveStore: ObservableObject {
 
     /// New public content that MapTalk can overlay on top of its read-only
     /// repository stream.
-    @Published private(set) var publicPOIOverlays: [RatedPOI]
+    @Published private(set) var publicPOIOverlays: [RatedPOI] { didSet { privateOnlyPOICache = nil } }
     @Published private(set) var publicReelOverlays: [RealPost]
+    // Demo repository seeds are immutable. Keep removals in the account's shared
+    // demo store so reopening Profile cannot bring a seed visit/bookmark back.
+    let demoRemovedVisitIDs = CurrentValueSubject<Set<UUID>, Never>([])
+    private(set) var demoUnsavedPlaceIDs = Set<UUID>()
+    /// A seeded Friends Post was actually shared, even though the public demo
+    /// profile correctly omits it. Used only for the owner's publication stamp.
+    private(set) var demoFriendSharedPostIDs = Set<UUID>()
+    private(set) var demoEditedPostIDs = Set<UUID>()
+
+    /// Change the existing demo original, never a map's display copy or its placement.
+    func updateDemoPost(_ id: UUID, change: (inout RealPost) -> Void) throws {
+        guard folderStorageURL == nil,
+              let index = privateReels.firstIndex(where: { $0.id == id && $0.userId == currentUserID }) else {
+            throw BackendClientError.message("This Post is no longer available.")
+        }
+        var post = privateReels[index]
+        change(&post)
+        demoEditedPostIDs.insert(id)
+        if post.visibility == .friendsOnly { demoFriendSharedPostIDs.insert(id) }
+        else { demoFriendSharedPostIDs.remove(id) }
+        privateReels[index] = post
+        // Notify the shared projection even when a seeded public Post becomes private.
+        var overlays = publicReelOverlays.filter { $0.id != id }
+        if post.visibility == .publicAll { overlays.append(post) }
+        publicReelOverlays = overlays
+    }
+    private var demoCheckInOrigins: [UUID: CLLocationCoordinate2D] = [:]
+    private(set) var demoEditedVisitIDs = Set<UUID>()
+    private lazy var demoSharedSeeds = PreviewData.profileRatedPOIs(for: PreviewData.chengsiPublishedProfile.user,
+        customPOIs: PreviewData.chengsiPublishedProfile.pois)
 
     /// Immutable Bubble snapshots reachable through a public Reel's capsule.
     @Published private(set) var publicBubbleCatalog: [JourneyPost]
 
     /// Everything the current person can revisit in MyMap, including items
     /// also present in the public overlays above.
-    @Published private(set) var privatePOIs: [RatedPOI] { didSet { publishPrivateSnapshot() } }
+    @Published private(set) var privatePOIs: [RatedPOI] {
+        didSet { privateOnlyPOICache = nil; publishPrivateSnapshot() }
+    }
+    private var privateOnlyPOICache: Set<UUID>?
     @Published private(set) var privateReels: [RealPost] { didSet { publishPrivateSnapshot() } }
     @Published private(set) var privateBubbleCatalog: [JourneyPost] { didSet { publishPrivateSnapshot() } }
     @Published private(set) var journeyFolders: [JourneyFolder] { didSet { publishPrivateSnapshot() } }
@@ -54,6 +88,8 @@ final class MyMapArchiveStore: ObservableObject {
     let legacyJourneyCatalog: [JourneyPost]
 
     let currentUserID: UUID
+    /// Personal map pins belong to this archive, never to a public feed, viewport, or profile.
+    let personalPOIPins: PersonalPOIPinStore
     private var folderStorageURL: URL?
 
     init(
@@ -73,6 +109,7 @@ final class MyMapArchiveStore: ObservableObject {
             // it. Their explicit identity bypasses every mock-data initializer below.
             let ownerID = currentUserID ?? seed?.user.id ?? PreviewData.currentUser.id
             self.currentUserID = ownerID
+            personalPOIPins = PersonalPOIPinStore(ownerID: ownerID, isDemo: false)
             legacyJourneyCatalog = []
             let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("BackendAccounts/\(ownerID.uuidString)", isDirectory: true)
@@ -85,8 +122,17 @@ final class MyMapArchiveStore: ObservableObject {
             let baseline = seed ?? PreviewData.chengsiPrivateArchive
             let ownerID = currentUserID ?? baseline.user.id
             self.currentUserID = ownerID
+            personalPOIPins = PersonalPOIPinStore(ownerID: ownerID, isDemo: true)
             legacyJourneyCatalog = baseline.journeys
             privatePOIs = PreviewData.profileRatedPOIs(for: baseline.user, customPOIs: baseline.pois)
+            // These synthetic visits take place at the seeded POI. Freeze the fixture GPS
+            // once, so correcting the landmark cannot widen the next correction radius.
+            for place in privatePOIs {
+                for visit in place.checkIns where visit.userId == ownerID {
+                    demoCheckInOrigins[visit.id] = place.poi.coordinate
+                }
+            }
+            demoFriendSharedPostIDs = Set(baseline.reels.filter { $0.userId == ownerID && $0.visibility == .friendsOnly }.map(\.id))
             privateReels = baseline.reels
             journeyFolders = baseline.journeyFolders.filter { $0.userId == ownerID }
         }
@@ -130,6 +176,31 @@ final class MyMapArchiveStore: ObservableObject {
         publicBubbleCatalog = publicBubbles
     }
 
+    /// A visibility acknowledgement is not an archive reload. Keep the entry's
+    /// position and immutable Bubble; retire only this parent's shared copies.
+    func withdrawServerPost(_ post: RealPost, bubble: JourneyPost?) {
+        guard post.userId == currentUserID, post.visibility == .privateOnly else { return }
+        withSnapshotUpdate {
+            if let index = privateReels.firstIndex(where: { $0.id == post.id }) {
+                privateReels[index] = post
+            } else {
+                let index = privateReels.firstIndex {
+                    post.activityDate == $0.activityDate ? post.id.uuidString < $0.id.uuidString : post.activityDate > $0.activityDate
+                } ?? privateReels.endIndex
+                privateReels.insert(post, at: index)
+            }
+            if publicReelOverlays.contains(where: { $0.id == post.id }) {
+                publicReelOverlays.removeAll { $0.id == post.id }
+            }
+            if let bubble, !privateBubbleCatalog.contains(where: { $0.id == bubble.id }) {
+                privateBubbleCatalog.append(bubble)
+            }
+            if publicBubbleCatalog.contains(where: { $0.id == post.id }) {
+                publicBubbleCatalog.removeAll { $0.id == post.id }
+            }
+        }
+    }
+
     private func persistFolders() {
         do {
             try writeFolders(journeyFolders)
@@ -152,6 +223,17 @@ final class MyMapArchiveStore: ObservableObject {
     /// replay it after a crash or a failed disk write.
     func remapPOIReference(from sourceID: UUID, to destinationID: UUID) throws {
         guard sourceID != destinationID else { return }
+        privateOnlyPOICache = nil
+        // An offline check-in can already be pinned when the server confirms its real place ID.
+        // A local map decoration must not prevent an already accepted check-in from completing.
+        var pinIssue: String?
+        if personalPOIPins.icon(for: sourceID) != nil {
+            do { try personalPOIPins.remap(from: sourceID, to: destinationID) }
+            catch {
+                pinIssue = "Your check-in was saved, but its map pin could not be updated on this device."
+                persistenceIssue = pinIssue
+            }
+        }
         let source = JourneyFolder.MemberReference.poi(sourceID)
         let destination = JourneyFolder.MemberReference.poi(destinationID)
         var changed = false
@@ -171,10 +253,39 @@ final class MyMapArchiveStore: ObservableObject {
             throw error
         }
         journeyFolders = updated
-        persistenceIssue = nil
+        persistenceIssue = pinIssue
     }
 
     @Published var persistenceIssue: String?
+
+    /// Metadata for the owner's map only. Unknown, pending without an audience, and
+    /// mixed visits cannot establish a private place. Never infer privacy from feed age.
+    func knownPrivateOnlyPOIIDs(canonicalID: (UUID) -> UUID) -> Set<UUID> {
+        if let privateOnlyPOICache { return privateOnlyPOICache }
+        // The demo's public overlays replace (rather than append to) its seed visits.
+        var demoShared: [UUID: Set<UUID>] = [:]
+        let isDemo = folderStorageURL == nil
+        if isDemo {
+            for place in demoSharedSeeds {
+                demoShared[place.id] = Set(place.checkIns.map(\.id))
+            }
+            for place in publicPOIOverlays {
+                demoShared[place.id] = Set(place.checkIns.map(\.id))
+            }
+        }
+        var knownPrivate = Set<UUID>(), ambiguous = Set<UUID>()
+        for place in privatePOIs {
+            let id = canonicalID(place.id)
+            for visit in place.checkIns where visit.userId == currentUserID {
+                let sharedInDemo = isDemo && demoShared[place.id]?.contains(visit.id) == true
+                let privateVisit = !sharedInDemo && (visit.ownerOnly ?? isDemo)
+                if privateVisit { knownPrivate.insert(id) } else { ambiguous.insert(id) }
+            }
+        }
+        knownPrivate.subtract(ambiguous)
+        privateOnlyPOICache = knownPrivate
+        return knownPrivate
+    }
 
     /// Saves the person's complete POI history to MyMap. A public publish must
     /// also provide a separately constructed projection containing only
@@ -202,6 +313,139 @@ final class MyMapArchiveStore: ObservableObject {
         }
 
         return privateVersion
+    }
+
+    func removeDemoVisit(_ visitID: UUID, at placeID: UUID) {
+        guard folderStorageURL == nil,
+              let index = privatePOIs.firstIndex(where: { $0.id == placeID }),
+              privatePOIs[index].checkIns.contains(where: { $0.id == visitID && $0.userId == currentUserID })
+        else { return }
+        func removingVisit(from place: RatedPOI) -> RatedPOI {
+            var copy = place
+            let removed = Set(copy.checkIns.filter { $0.id == visitID }.flatMap { $0.media.map(\.id) })
+            copy.checkIns.removeAll { $0.id == visitID }
+            let kept = Set(copy.checkIns.flatMap { $0.media.map(\.id) })
+            copy.media.removeAll { removed.contains($0.id) && !kept.contains($0.id) }
+            copy.refreshEndorsementSummary()
+            return copy
+        }
+        withSnapshotUpdate {
+            let remaining = removingVisit(from: privatePOIs[index])
+            if remaining.checkIns.isEmpty && !remaining.isFavoritedByCurrentUser {
+                removeFromPrivateArchive(.poi(placeID))
+            } else {
+                privatePOIs[index] = remaining
+            }
+            if let overlay = publicPOIOverlays.firstIndex(where: { $0.id == placeID }) {
+                publicPOIOverlays[overlay] = removingVisit(from: publicPOIOverlays[overlay])
+            }
+            demoRemovedVisitIDs.send(demoRemovedVisitIDs.value.union([visitID]))
+        }
+    }
+
+    func rememberDemoCheckInOrigin(_ id: UUID, coordinate: CLLocationCoordinate2D) {
+        guard folderStorageURL == nil, demoCheckInOrigins[id] == nil else { return }
+        demoCheckInOrigins[id] = coordinate
+    }
+
+    func demoEditableVisit(_ id: UUID) throws -> CheckInEditBaseline {
+        guard folderStorageURL == nil, !demoRemovedVisitIDs.value.contains(id),
+              let place = privatePOIs.first(where: { $0.checkIns.contains { $0.id == id && $0.userId == currentUserID } }),
+              let visit = place.checkIns.first(where: { $0.id == id }) else {
+            throw BackendClientError.message("This check-in is no longer available.")
+        }
+        let shared = publicPOIOverlays.first { $0.id == place.id } ?? demoSharedSeeds.first { $0.id == place.id }
+        return .init(id: id, placeID: place.id, name: place.poi.name, origin: demoCheckInOrigins[id],
+                     visibility: shared?.checkIns.contains { $0.id == id } == true ? "public" : "private",
+                     feeling: visit.endorsement?.rawValue ?? visit.customEmoji ?? "")
+    }
+
+    func editDemoVisit(_ draft: CheckInEditBaseline, place: POI?, visibility: String, feeling: String) throws {
+        let current = try demoEditableVisit(draft.id)
+        guard current.placeID == draft.placeID, current.feeling == draft.feeling, current.visibility == draft.visibility,
+              let source = privatePOIs.first(where: { $0.id == current.placeID }),
+              var visit = source.checkIns.first(where: { $0.id == draft.id }) else {
+            throw BackendClientError.message("This check-in changed. Reopen it to edit.")
+        }
+        let destination = place ?? source.poi
+        if destination.id != source.id {
+            guard let origin = current.origin, POISelectionPolicy.distance(from: origin, to: destination.coordinate) <= POISelectionPolicy.searchRadius else {
+                throw BackendClientError.message("Choose a place within 500 m of the original check-in.")
+            }
+        }
+        visit.endorsement = .init(rawValue: feeling)
+        visit.customEmoji = POICustomFeeling.normalized(feeling)
+        visit.ownerOnly = visibility == "private"
+        // Remove/replace only this attachment. Neither other visitors' media nor
+        // the original visit time belong to the edit.
+        func updated(_ base: RatedPOI, adding: Bool) -> RatedPOI {
+            var value = base
+            let removed = Set(value.checkIns.filter { $0.id == visit.id }.flatMap { $0.media.map(\.id) })
+            value.checkIns.removeAll { $0.id == visit.id }
+            if adding { value.checkIns.append(visit) }
+            let kept = Set(value.checkIns.flatMap { $0.media.map(\.id) })
+            value.media.removeAll { removed.contains($0.id) && !kept.contains($0.id) }
+            var seen = Set(value.media.map(\.id))
+            if adding { value.media.append(contentsOf: visit.media.filter { seen.insert($0.id).inserted }) }
+            value.refreshEndorsementSummary()
+            return value
+        }
+        func empty(_ poi: POI) -> RatedPOI {
+            var value = RatedPOI.bookmarkedLandmark(poi)
+            value.isFavoritedByCurrentUser = false
+            return value
+        }
+        let pins = source.id == destination.id ? [destination] : [source.poi, destination]
+        var mine = privatePOIs, shared = publicPOIOverlays
+        for pin in pins {
+            let personal = updated(mine.first { $0.id == pin.id } ?? empty(pin), adding: pin.id == destination.id)
+            if personal.checkIns.isEmpty && !personal.isFavoritedByCurrentUser { mine.removeAll { $0.id == pin.id } }
+            else { upsert(personal, into: &mine) }
+            let visible = shared.first { $0.id == pin.id } ?? demoSharedSeeds.first { $0.id == pin.id } ?? empty(pin)
+            upsert(updated(visible, adding: visibility == "public" && pin.id == destination.id), into: &shared)
+        }
+        demoEditedVisitIDs.insert(visit.id)
+        withSnapshotUpdate { privatePOIs = mine; publicPOIOverlays = shared }
+    }
+
+    /// A read-only demo repository may emit its old visit after an edit. Public
+    /// overlays carry the replacement; do not re-merge the old copy or its media.
+    func excludingEditedDemoSeeds(_ place: RatedPOI) -> RatedPOI {
+        guard !demoEditedVisitIDs.isEmpty, place.checkIns.contains(where: { demoEditedVisitIDs.contains($0.id) }) else { return place }
+        var value = place
+        let removed = Set(value.checkIns.filter { demoEditedVisitIDs.contains($0.id) }.flatMap { $0.media.map(\.id) })
+        value.checkIns.removeAll { demoEditedVisitIDs.contains($0.id) }
+        let kept = Set(value.checkIns.flatMap { $0.media.map(\.id) })
+        value.media.removeAll { removed.contains($0.id) && !kept.contains($0.id) }
+        value.refreshEndorsementSummary()
+        return value
+    }
+
+    func unsaveDemoPlace(_ placeID: UUID) {
+        guard folderStorageURL == nil else { return }
+        demoUnsavedPlaceIDs.insert(placeID)
+        if let index = privatePOIs.firstIndex(where: { $0.id == placeID && $0.isFavoritedByCurrentUser }) {
+            var place = privatePOIs[index]
+            place.isFavoritedByCurrentUser = false
+            place.favoritesCount = max(0, place.favoritesCount - 1)
+            privatePOIs[index] = place
+        } else {
+            publishPrivateSnapshot()
+        }
+    }
+
+    /// Undo an unsave in the open demo bookmark. Not a general-purpose save
+    /// or a way to insert a place/check-in into the personal archive.
+    func restoreDemoBookmark(_ placeID: UUID) {
+        guard folderStorageURL == nil, demoUnsavedPlaceIDs.remove(placeID) != nil else { return }
+        if let index = privatePOIs.firstIndex(where: { $0.id == placeID && !$0.isFavoritedByCurrentUser }) {
+            var place = privatePOIs[index]
+            place.isFavoritedByCurrentUser = true
+            place.favoritesCount += 1
+            privatePOIs[index] = place
+        } else {
+            publishPrivateSnapshot()
+        }
     }
 
     /// Demo feedback updates only its authored visit. Never promote a private
@@ -246,6 +490,7 @@ final class MyMapArchiveStore: ObservableObject {
         _ reel: RealPost,
         audience: MapPublishAudience
     ) -> RealPost {
+        if audience == .privateMyMap { demoFriendSharedPostIDs.remove(reel.id) }
         upsert(reel, into: &privateReels)
 
         if audience == .livePublic {

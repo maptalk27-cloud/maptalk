@@ -130,6 +130,19 @@ struct UserMapRecordPlaceGroup: Identifiable {
 
     var representative: UserMapRecord { records[0] }
 
+    /// One editable map pin per landmark, never per coordinate or display name.
+    static func attachmentPins(_ records: [UserMapRecord], canonicalID: (UUID) -> UUID) -> [Self] {
+        var order: [String] = [], members: [String: [UserMapRecord]] = [:], seen = Set<UUID>()
+        for record in records where seen.insert(record.id).inserted {
+            let key: String
+            if case let .poi(place) = record.kind { key = "place:\(canonicalID(place.id))" }
+            else { key = "record:\(record.id)" }
+            if members[key] == nil { order.append(key) }
+            members[key, default: []].append(record)
+        }
+        return order.map { Self(id: $0, records: members[$0]!) }
+    }
+
     static func make(_ records: [UserMapRecord], aggregatePosts: Bool = true) -> [Self] {
         var firstRecords: [UUID: UserMapRecord] = [:]
         for record in records where firstRecords[record.id] == nil {
@@ -448,7 +461,7 @@ private struct MyMapMemoryCanvas<Marker: View, Target: View>: View {
                     }
                 }
                 .accessibilityIdentifier("mymap.map-canvas")
-                .accessibilityLabel("MyMap map")
+                .accessibilityLabel("Your map")
                 .accessibilityValue(accessibilityValue)
                 .overlay {
                     MyMapMemoryHitLayer(data: data, mapProxy: mapProxy,
@@ -615,7 +628,7 @@ private struct MyMapRemovalConfirmation: ViewModifier {
         )
 
         content.confirmationDialog(
-            deletesPublishedPosts ? "Delete this memory?" : "Remove from MyMap?",
+            deletesPublishedPosts ? "Delete this memory?" : "Remove from your map?",
             isPresented: isPresented,
             titleVisibility: .visible,
             presenting: record
@@ -628,12 +641,12 @@ private struct MyMapRemovalConfirmation: ViewModifier {
         } message: { selectedRecord in
             if deletesPublishedPosts {
                 if case .poi = selectedRecord.kind {
-                    Text("Delete your visits to this place from MyMap and the feed. Other people's visits won't change.")
+                    Text("Delete your visits to this place from your profile and the feed. Other people's visits won't change.")
                 } else {
-                    Text("Delete this post from MyMap and the feed. This can't be undone.")
+                    Text("Delete this post from your profile and the feed. This can't be undone.")
                 }
             } else {
-                Text("This only removes the memory from your private MyMap.")
+                Text("This only removes the memory from your private map.")
             }
         }
     }
@@ -641,7 +654,7 @@ private struct MyMapRemovalConfirmation: ViewModifier {
 
 /// Preserve Button accessibility/disabled semantics, but require a real tap.
 /// A plain List Button can otherwise activate on an unsupported-direction swipe.
-private struct ArchiveRecordButtonStyle: PrimitiveButtonStyle {
+struct ArchiveRecordButtonStyle: PrimitiveButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -689,7 +702,7 @@ struct UserMapHomeView: View {
         case contents(UUID)
     }
 
-    fileprivate enum RecordType: String, CaseIterable, Identifiable, Hashable {
+    enum RecordType: String, CaseIterable, Identifiable, Hashable {
         case poi = "POI"
         case reel = "Reel"
 
@@ -702,7 +715,7 @@ struct UserMapHomeView: View {
         }
     }
 
-    fileprivate enum DatePreset: String, CaseIterable, Identifiable {
+    enum DatePreset: String, CaseIterable, Identifiable {
         case anyTime = "Any time"
         case today = "Today"
         case week = "Past week"
@@ -713,7 +726,7 @@ struct UserMapHomeView: View {
         var id: Self { self }
     }
 
-    fileprivate struct FilterState: Equatable {
+    struct FilterState: Equatable {
         var types = Set(RecordType.allCases)
         var cities: Set<String> = []
         var datePreset: DatePreset = .anyTime
@@ -725,9 +738,24 @@ struct UserMapHomeView: View {
                 && cities.isEmpty
                 && datePreset == .anyTime
         }
+
+        func includes(_ date: Date, calendar: Calendar = .current, now: Date = .now) -> Bool {
+            switch datePreset {
+            case .anyTime: return true
+            case .today: return calendar.isDate(date, inSameDayAs: now)
+            case .week: return date >= (calendar.date(byAdding: .day, value: -7, to: now) ?? .distantPast)
+            case .month: return date >= (calendar.date(byAdding: .month, value: -1, to: now) ?? .distantPast)
+            case .year: return date >= (calendar.date(byAdding: .year, value: -1, to: now) ?? .distantPast)
+            case .custom:
+                let start = calendar.startOfDay(for: min(customStartDate, customEndDate))
+                let endDay = calendar.startOfDay(for: max(customStartDate, customEndDate))
+                let end = calendar.date(byAdding: .day, value: 1, to: endDay) ?? endDay
+                return date >= start && date < end
+            }
+        }
     }
 
-    fileprivate enum FilterPresentation: String, Identifiable {
+    enum FilterPresentation: String, Identifiable {
         case all
         case type
         case date
@@ -765,6 +793,7 @@ struct UserMapHomeView: View {
     let onDeleteJourneyFolder: (UUID) -> Void
     let onRemoveFromMyMap: (JourneyFolder.MemberReference) -> Void
     let onMapUserNavigation: () -> Void
+    let onFinishOrganizing: (() -> Void)?
     let userProvider: (UUID) -> User?
 
     @Environment(\.appEnv) private var environment
@@ -857,6 +886,7 @@ struct UserMapHomeView: View {
         onDeleteJourneyFolder: @escaping (UUID) -> Void = { _ in },
         onRemoveFromMyMap: @escaping (JourneyFolder.MemberReference) -> Void = { _ in },
         onMapUserNavigation: @escaping () -> Void = {},
+        onFinishOrganizing: (() -> Void)? = nil,
         userProvider: @escaping (UUID) -> User?
     ) {
         self.user = user
@@ -875,7 +905,11 @@ struct UserMapHomeView: View {
         self.onDeleteJourneyFolder = onDeleteJourneyFolder
         self.onRemoveFromMyMap = onRemoveFromMyMap
         self.onMapUserNavigation = onMapUserNavigation
+        self.onFinishOrganizing = onFinishOrganizing
         self.userProvider = userProvider
+        let startsInOrganizer = onFinishOrganizing != nil && canEditJourneyFolders
+        _display = State(initialValue: startsInOrganizer ? .map : .list)
+        _isOrganizingMapJourneys = State(initialValue: startsInOrganizer)
         _cameraPosition = State(initialValue: .region(region))
         _mapRegionState = State(initialValue: MyMapRegionState(region: region))
         _mapCapsulePresentation = StateObject(
@@ -931,7 +965,7 @@ struct UserMapHomeView: View {
                         .padding(.bottom, 70)
                 }
 
-                if mapJourneyIsActive == false,
+                if onFinishOrganizing == nil, mapJourneyIsActive == false,
                    isSelectingCollectionMemories == false,
                    isListRecordFocusActive == false {
                     viewToggle
@@ -1040,6 +1074,13 @@ struct UserMapHomeView: View {
             }
 
             if display == .map, mapFocusedJourney == nil, isOrganizingMapJourneys {
+                if onFinishOrganizing != nil, canEditJourneyFolders {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Highlights", action: presentCollectionsDirectory)
+                            .disabled(isJourneyOrganizerTransactionActive)
+                            .accessibilityIdentifier("mymap.organizer.highlights")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: finishMapJourneyOrganization) {
                         Text("Done")
@@ -1052,6 +1093,7 @@ struct UserMapHomeView: View {
                     .buttonStyle(.plain)
                     .disabled(isJourneyOrganizerTransactionActive)
                     .opacity(isJourneyOrganizerTransactionActive ? 0.45 : 1)
+                    .accessibilityIdentifier("mymap.organizer.done")
                 }
             }
         }
@@ -1227,6 +1269,14 @@ struct UserMapHomeView: View {
         .onChange(of: journeyFolders) { _, _ in
             reconcileHighlightMap()
         }
+        .onChange(of: records.isEmpty, initial: true) { _, empty in
+            guard onFinishOrganizing != nil, isOrganizingMapJourneys,
+                  !hasPresentedMap, !empty else { return }
+            hasPresentedMap = true
+            if !hasUserNavigatedMap && !cameraPosition.positionedByUser {
+                focusMap(on: records)
+            }
+        }
         // Both the map markers and the folder dock participate in one drag.
         // Their hit frames must therefore use exactly the same coordinate
         // space as the UIKit recognizer, rather than each view's screen/global
@@ -1265,24 +1315,7 @@ struct UserMapHomeView: View {
     }
 
     private func matchesDate(_ date: Date, using filter: FilterState) -> Bool {
-        let calendar = Calendar.current
-        switch filter.datePreset {
-        case .anyTime:
-            return true
-        case .today:
-            return calendar.isDateInToday(date)
-        case .week:
-            return date >= (calendar.date(byAdding: .day, value: -7, to: .now) ?? .distantPast)
-        case .month:
-            return date >= (calendar.date(byAdding: .month, value: -1, to: .now) ?? .distantPast)
-        case .year:
-            return date >= (calendar.date(byAdding: .year, value: -1, to: .now) ?? .distantPast)
-        case .custom:
-            let start = calendar.startOfDay(for: min(filter.customStartDate, filter.customEndDate))
-            let endDay = calendar.startOfDay(for: max(filter.customStartDate, filter.customEndDate))
-            let end = calendar.date(byAdding: .day, value: 1, to: endDay) ?? endDay
-            return date >= start && date < end
-        }
+        filter.includes(date)
     }
 
     private var archiveRecordGroups: [UserMapRecordPlaceGroup] {
@@ -1307,7 +1340,7 @@ struct UserMapHomeView: View {
         if let target = collectionSelectionTarget {
             return "Add to \(target.title)"
         }
-        return isSelectingCollectionMemories ? "Select memories" : "MyMap"
+        return isSelectingCollectionMemories ? "Select memories" : onFinishOrganizing == nil ? "Your map" : "Organize map"
     }
 
     private var collectionSelectionTarget: JourneyFolder? {
@@ -1410,6 +1443,10 @@ struct UserMapHomeView: View {
         isCollectionPickerPresented = false
         collectionMemorySelection = nil
         selectedCollectionMemoryReferences.removeAll()
+        if onFinishOrganizing != nil, highlightMapSession == nil {
+            display = .map
+            isOrganizingMapJourneys = true
+        }
     }
 
     private func cancelCollectionMemorySelection() {
@@ -1457,6 +1494,9 @@ struct UserMapHomeView: View {
     }
 
     private func openHighlightOnMap(_ folder: JourneyFolder, returnsToDirectory: Bool = false) {
+        // The directory opens on top of the owner's organizer. Reading a
+        // highlight is not an edit gesture: suspend wiggle, drag and dock.
+        if onFinishOrganizing != nil { isOrganizingMapJourneys = false }
         mapOverviewPOIID = nil
         let waitsForDirectoryDismissal = isJourneyCollectionsPresented || isHighlightSheetDismissing
         isHighlightSheetDismissing = waitsForDirectoryDismissal
@@ -1582,7 +1622,15 @@ struct UserMapHomeView: View {
         mapFlightController.cancelActiveTransition()
         cameraPosition = .region(session.entryRegion)
         currentMapRegion = session.entryRegion
-        withAnimation(.easeOut(duration: 0.16)) { display = .list }
+        if isSelectingCollectionMemories { finishCollectionMemorySelection() }
+        withAnimation(.easeOut(duration: 0.16)) {
+            if onFinishOrganizing != nil {
+                display = .map
+                isOrganizingMapJourneys = true
+            } else {
+                display = .list
+            }
+        }
         if session.returnsToDirectory {
             requestHighlightSheet(.directory)
         } else {
@@ -1702,6 +1750,7 @@ struct UserMapHomeView: View {
         withAnimation(organizerChromeAnimation) {
             isOrganizingMapJourneys = false
         }
+        onFinishOrganizing?()
     }
 
     private func beginMapJourneyDrag(_ record: UserMapRecord, at location: CGPoint) {
@@ -2885,7 +2934,7 @@ struct UserMapHomeView: View {
                     Label(deletesPublishedPosts ? "Delete" : "Remove", systemImage: "trash")
                 }
                 .tint(.red)
-                .accessibilityLabel(deletesPublishedPosts ? "Delete from MyMap and feed" : "Remove from MyMap")
+                .accessibilityLabel(deletesPublishedPosts ? "Delete from your profile and feed" : "Remove from your map")
             }
         }
     }
@@ -3281,41 +3330,9 @@ struct UserMapHomeView: View {
 
     private var archiveControls: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                HStack(spacing: 9) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-
-                    TextField("Search memories", text: $searchText)
-                        .font(.subheadline)
-                        .focused($isSearchFocused)
-                        .submitLabel(.search)
-
-                    if searchText.isEmpty == false {
-                        Button { searchText = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 38)
-                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                Button {
-                    presentFilter(.all)
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(hasActiveFilters ? Color.white : Color.primary)
-                        .frame(width: 38, height: 38)
-                        .background(hasActiveFilters ? Color.black : Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Filter records")
-            }
+            ArchiveSearchFilterRow(searchText: $searchText, isSearchFocused: $isSearchFocused,
+                                   hasActiveFilters: hasActiveFilters, identifier: "mymap",
+                                   onFilter: { presentFilter(.all) })
 
             if hasActiveFilters {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -3411,7 +3428,7 @@ struct UserMapHomeView: View {
                             ? "Highlight"
                             : "Journey"
                     },
-                    exitAccessibilityLabel: isPrivateFolder ? "Back to MyMap" : "Back",
+                    exitAccessibilityLabel: isPrivateFolder ? "Back to your map" : "Back",
                     exitAccessibilityIdentifier: isPrivateFolder
                         ? "mymap.map-folder-exit"
                         : "map-journey-exit"
@@ -3472,7 +3489,7 @@ struct UserMapHomeView: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel(highlightMapSession?.returnsToDirectory == true ? "Back to highlights" : "Back to MyMap")
+            .accessibilityLabel(highlightMapSession?.returnsToDirectory == true ? "Back to highlights" : "Back to your map")
             .accessibilityIdentifier("mymap.map-folder-exit")
 
             VStack(alignment: .leading, spacing: 2) {
@@ -3945,6 +3962,8 @@ struct UserMapHomeView: View {
                 postPlaceGroups: mapPostPlaceGroups
             )
             .environment(\.personalPOIHistoryChronological, mapFocusedJourney == nil)
+            .environment(\.privateCheckInViewerID, mapFocusedJourney == nil && user.id == environment.currentUser.id ? user.id : nil)
+            .environment(\.snapshotPostAuthority, SharedPostAuthority(mapFocusedJourney))
             .environment(\.experienceLiveMediaHydrationEnabled,
                          mapFocusedJourney?.isPublishedSnapshot != true)
             .task(id: publishedMapBubbleID) {
@@ -4260,7 +4279,7 @@ struct UserMapHomeView: View {
     private static let listPreviewNavigationInset: CGFloat = 54
 
     private var viewToggle: some View {
-        Button {
+        ArchiveMapListToggle(isMap: display == .map) {
             let nextDisplay: Display = display == .list ? .map : .list
 
             if nextDisplay == .list {
@@ -4281,8 +4300,45 @@ struct UserMapHomeView: View {
                 hasPresentedMap = true
                 focusMap(on: filteredRecords)
             }
-        } label: {
-            Label(display == .list ? "Map" : "List", systemImage: display == .list ? "map" : "list.bullet")
+        }
+    }
+
+    private func sectionTitle(for record: UserMapRecord) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(record.timestamp) { return "Today" }
+        if calendar.isDate(record.timestamp, equalTo: .now, toGranularity: .weekOfYear) { return "This Week" }
+        return record.timestamp.formatted(.dateTime.month(.wide).year())
+    }
+}
+
+/// Only the original archive presents the legacy folder editor.
+struct ArchiveMapOrganizerButton: View {
+    let environment: AppEnvironment
+    @State private var organizing = false
+
+    var body: some View {
+        Divider()
+        Button { organizing = true } label: {
+            Label("Organize map", systemImage: "folder")
+                .font(.subheadline.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("profile-b.organize")
+        .fullScreenCover(isPresented: $organizing) {
+            UserMapView(viewModel: .init(environment: environment, context: .me, dataScope: .privateArchive),
+                        onFinishOrganizing: { organizing = false })
+        }
+    }
+}
+
+struct ArchiveMapListToggle: View {
+    let isMap: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label(isMap ? "List" : "Map", systemImage: isMap ? "list.bullet" : "map")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 17)
@@ -4293,15 +4349,7 @@ struct UserMapHomeView: View {
         }
         .buttonStyle(.plain)
         .contentShape(Capsule())
-        .allowsHitTesting(true)
-        .accessibilityLabel(display == .list ? "Show map" : "Show list")
-    }
-
-    private func sectionTitle(for record: UserMapRecord) -> String {
-        let calendar = Calendar.current
-        if calendar.isDateInToday(record.timestamp) { return "Today" }
-        if calendar.isDate(record.timestamp, equalTo: .now, toGranularity: .weekOfYear) { return "This Week" }
-        return record.timestamp.formatted(.dateTime.month(.wide).year())
+        .accessibilityLabel(isMap ? "Show list" : "Show map")
     }
 }
 
@@ -4643,7 +4691,7 @@ private struct JourneyFolderNamingSheet: View {
     }
 }
 
-private enum UserMapCity {
+enum UserMapCity {
     static func city(from locationLabel: String) -> String? {
         let city = String(locationLabel.split(separator: ",", maxSplits: 1).first ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4667,7 +4715,55 @@ private enum UserMapCity {
     }
 }
 
-private struct ArchiveActiveFilterToken: View {
+struct ArchiveSearchFilterRow: View {
+    @Binding var searchText: String
+    @FocusState.Binding var isSearchFocused: Bool
+    let hasActiveFilters: Bool
+    let identifier: String
+    var placeholder: LocalizedStringKey = "Search memories"
+    let onFilter: () -> Void
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 9) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                TextField(placeholder, text: $searchText)
+                    .font(.subheadline)
+                    .focused($isSearchFocused)
+                    .submitLabel(.search)
+                    .accessibilityIdentifier(identifier + ".search")
+
+                if searchText.isEmpty == false {
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            Button {
+                onFilter()
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(hasActiveFilters ? Color.white : Color.primary)
+                    .frame(width: 38, height: 38)
+                    .background(hasActiveFilters ? Color.black : Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Filter records")
+            .accessibilityIdentifier(identifier + ".filters")
+        }
+    }
+}
+
+struct ArchiveActiveFilterToken: View {
     let title: String
     let onOpen: () -> Void
     let onClear: () -> Void
@@ -4782,11 +4878,13 @@ private struct ArchiveDateHeader: View {
     }
 }
 
-private struct UserMapFilterSheet: View {
+struct UserMapFilterSheet: View {
     let presentation: UserMapHomeView.FilterPresentation
     let cities: [String]
     @Binding var filters: UserMapHomeView.FilterState
     let resultCount: Int
+    var includesTypeFacet = true
+    var archiveMonths: [Date]? = nil
     let onApply: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var citySearchText = ""
@@ -4845,7 +4943,7 @@ private struct UserMapFilterSheet: View {
     }
 
     private var showsType: Bool {
-        presentation == .all || presentation == .type
+        includesTypeFacet && (presentation == .all || presentation == .type)
     }
 
     private var showsDate: Bool {
@@ -4886,6 +4984,24 @@ private struct UserMapFilterSheet: View {
     private var dateSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             sectionHeading("When it happened", detail: "Use a quick window or choose exact dates.")
+
+            if let archiveMonths {
+                Menu {
+                    Button("This month") { selectMonth(.now) }
+                    Button("Last month") { selectMonth(Calendar.current.date(byAdding: .month, value: -1, to: .now) ?? .now) }
+                    let years = Dictionary(grouping: archiveMonths, by: { Calendar.current.component(.year, from: $0) })
+                    ForEach(years.keys.sorted(by: >), id: \.self) { year in
+                        Menu(String(year)) {
+                            ForEach((years[year] ?? []).sorted(by: >), id: \.self) { month in
+                                Button(month.formatted(.dateTime.month(.wide))) { selectMonth(month) }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Choose a month", systemImage: "calendar").font(.subheadline)
+                        .frame(minHeight: 40)
+                }.accessibilityIdentifier("profile-a.filter.month")
+            }
 
             LazyVGrid(
                 columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
@@ -5108,6 +5224,15 @@ private struct UserMapFilterSheet: View {
         case .custom: nil
         }
     }
+
+    private func selectMonth(_ date: Date) {
+        let cal = Calendar.current
+        guard let interval = cal.dateInterval(of: .month, for: date),
+              let lastDay = cal.date(byAdding: .day, value: -1, to: interval.end) else { return }
+        filters.customStartDate = interval.start
+        filters.customEndDate = lastDay
+        filters.datePreset = .custom
+    }
 }
 
 private struct ArchivePostPlaceRow<Page: View>: View {
@@ -5179,7 +5304,7 @@ private struct ArchivePostPlaceRow<Page: View>: View {
                 // Horizontal swipes page members. Keep the existing removal
                 // confirmation available without competing with that gesture.
                 Menu {
-                    Button(deletesPublishedPosts ? "Delete post" : "Remove from MyMap", systemImage: "trash", role: .destructive) {
+                    Button(deletesPublishedPosts ? "Delete post" : "Remove from your map", systemImage: "trash", role: .destructive) {
                         onRemove(records[selectedIndex])
                     }
                 } label: {

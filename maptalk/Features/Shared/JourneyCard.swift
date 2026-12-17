@@ -12,6 +12,7 @@ struct JourneyCard: View {
     let userProvider: (UUID) -> User?
     let onUserTap: ((User) -> Void)?
     let onAvatarStackTap: (() -> Void)?
+    @Environment(\.appEnv) private var environment
 
     init(
         journey: JourneyPost,
@@ -167,10 +168,9 @@ struct JourneyCard: View {
             Spacer(minLength: 12)
 
             HStack(spacing: 10) {
-                metricsPill(
-                    symbol: "heart.fill",
-                    text: ExperienceDetailView.formatCount(journey.likes.count)
-                )
+                if journey.isPublishedSnapshot || environment.backend == nil {
+                    PostLikeControls(postID: journey.id, seed: nil, demoIDs: journey.likes, tint: .white.opacity(0.9))
+                }
                 metricsPill(
                     symbol: "bubble.right.fill",
                     text: ExperienceDetailView.formatCount(journey.comments.count)

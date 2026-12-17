@@ -11,6 +11,30 @@ struct UserProfileView: View {
     private let showsCloseButton: Bool
     private let showsSettingsButton: Bool
 
+    @State private var explainingFriendPreview = false
+    @State private var ownerHeaderOffscreen = false
+    @State private var archiveHeaderHeight = ProfileArchiveLayout.tabHeight
+    /// Supplied by the owner tab only. Other people's profiles keep their
+    /// published-profile navigation and never construct a private archive.
+    struct PersonalArchive {
+        let isGuest: Bool
+        let usesSimpleProfile: Bool
+        let section: Binding<ProfileATrialKind>
+        let counts: [ProfileATrialKind: Int]
+        let toggleAudience: () -> Void
+        let openMap: () -> Void
+        let filterBar: ProfileATrialFilterBar?
+        let archive: (ScrollViewProxy) -> PersonalProfileArchive
+    }
+    private var personalArchive: PersonalArchive? = nil
+
+    init(viewModel: @autoclosure @escaping () -> UserProfileViewModel, personalArchive: PersonalArchive) {
+        _viewModel = StateObject(wrappedValue: viewModel())
+        self.personalArchive = personalArchive
+        showsCloseButton = false
+        showsSettingsButton = true
+    }
+
     init(
         viewModel: @autoclosure @escaping () -> UserProfileViewModel,
         showsCloseButton: Bool = false,
@@ -50,49 +74,29 @@ struct UserProfileView: View {
 
     @ViewBuilder
     private var profileChrome: some View {
-        if showsCloseButton {
+        if let personalArchive, !personalArchive.isGuest {
+            ownerArchiveScroll(personalArchive)
+                .toolbar(.hidden, for: .navigationBar)
+        } else if showsCloseButton {
             profileContent
                 .overlay(alignment: .topLeading) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 36, height: 36)
-                            .background(.thinMaterial, in: Circle())
-                            .overlay {
-                                Circle()
-                                    .stroke(Color(.separator).opacity(0.3), lineWidth: 1)
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Back")
-                    .padding(.top, 12)
-                    .padding(.leading, 24)
+                    profileBackButton { dismiss() }
                 }
                 .toolbar(.hidden, for: .navigationBar)
         } else if showsSettingsButton {
             profileContent
                 .overlay(alignment: .topTrailing) {
-                    NavigationLink {
-                        MySettingsView()
-                    } label: {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 36, height: 36)
-                            .background(.thinMaterial, in: Circle())
-                            .overlay {
-                                Circle()
-                                    .stroke(Color(.separator).opacity(0.3), lineWidth: 1)
-                            }
+                    if personalArchive?.isGuest != true {
+                        settingsButton
+                            .padding(.top, 8)
+                            .padding(.trailing, 20)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Settings")
-                    .accessibilityIdentifier("profile.settings")
-                    .padding(.top, 12)
-                    .padding(.trailing, 24)
+                }
+                .overlay(alignment: .topLeading) {
+                    if let personalArchive, personalArchive.isGuest {
+                        profileBackButton(action: personalArchive.toggleAudience)
+                            .accessibilityIdentifier("profile-b.audience")
+                    }
                 }
                 .toolbar(.hidden, for: .navigationBar)
         } else {
@@ -102,42 +106,223 @@ struct UserProfileView: View {
         }
     }
 
-    private var profileContent: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 28) {
-                profileHeader
-                statsRow
-                actionRow
-                historySection
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, showsCloseButton || showsSettingsButton ? 64 : 24)
-            .padding(.bottom, 40)
+    private func profileBackButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary)
+                .frame(width: 36, height: 36)
+                .background(.thinMaterial, in: Circle())
+                .overlay { Circle().stroke(Color(.separator).opacity(0.3), lineWidth: 1) }
         }
+        .buttonStyle(.plain).accessibilityLabel("Back")
+        .padding(.top,12).padding(.leading,24)
+    }
+
+    private var settingsButton: some View {
+        NavigationLink {
+            MySettingsView()
+        } label: {
+            profileToolIcon("gearshape")
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Settings")
+        .accessibilityIdentifier("profile.settings")
+    }
+
+    private enum ArchiveAnchor { case start }
+
+    private func ownerArchiveScroll(_ profile: PersonalArchive) -> some View {
+        GeometryReader { viewport in
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: !profile.usesSimpleProfile) {
+                    LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                Spacer()
+                                settingsButton
+                            }
+                            .padding(.horizontal, 20)
+                            if profile.usesSimpleProfile {
+                                simpleProfileHeader(profile).padding(.horizontal, 24)
+                            } else {
+                                profileHeader.padding(.horizontal, 24)
+                            }
+                        }
+                        .padding(.top, 8)
+                        .padding(.bottom, profile.usesSimpleProfile ? 23 : 33)
+                        .onScrollVisibilityChange(threshold: 0.01) { ownerHeaderOffscreen = !$0 }
+                        // Anchor the natural start, not the floating position of a pinned header.
+                        Color.clear.frame(height: 1).id(ArchiveAnchor.start).accessibilityHidden(true)
+                        Section {
+                            profile.archive(proxy)
+                                .environment(\.profilePinnedArchiveHeight, archiveHeaderHeight)
+                                .padding(.horizontal, 24)
+                                .padding(.top, profile.usesSimpleProfile ? 12 : 0)
+                                .padding(.bottom, profile.usesSimpleProfile ? 40 : 80)
+                                .frame(minHeight: max(0, viewport.size.height - archiveHeaderHeight), alignment: .topLeading)
+                        } header: {
+                            VStack(spacing: 0) {
+                                let beforeSwitch = {
+                                    if ownerHeaderOffscreen { proxy.scrollTo(ArchiveAnchor.start, anchor: .top) }
+                                }
+                                if profile.usesSimpleProfile {
+                                    simpleProfileTabs(profile, beforeSwitch: beforeSwitch)
+                                } else {
+                                    archiveTabs(profile, beforeSwitch: beforeSwitch)
+                                    profile.filterBar
+                                }
+                            }
+                            .padding(.horizontal, 24)
+                            .frame(maxWidth: .infinity)
+                            .background { Color(.systemBackground) }
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { archiveHeaderHeight = $0 }
+                        }
+                    }
+                }
+                .refreshable { await viewModel.refreshFromBackend() }
+            }
+        }
+        .clipped()
+        .coordinateSpace(name: ProfileArchiveLayout.viewport)
+        // This is in front of the scroll view, not a background behind its rows.
+        // Only the paint extends above the viewport; the system owns the status icons.
+        .overlay(alignment: .top) {
+            Color.clear.frame(height: 1)
+                .background(.background, ignoresSafeAreaEdges: .top)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .background(Color(.systemBackground))
+    }
+
+    private func profileToolIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(.primary)
+            .frame(width: 36, height: 36)
+            .background(.thinMaterial, in: Circle())
+            .overlay { Circle().stroke(Color(.separator).opacity(0.3), lineWidth: 1) }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+    }
+
+    private var usesArchiveLayout: Bool {
+        personalArchive?.usesSimpleProfile == false
+    }
+
+    private var profileContent: some View {
+        ScrollViewReader { proxy in profileScroll(proxy) }
+    }
+
+    private func profileScroll(_ proxy: ScrollViewProxy) -> some View {
+        ScrollView(showsIndicators: false) {
+            if let profile = personalArchive {
+                VStack(alignment: .leading, spacing: 28) {
+                    simpleProfileHeader(profile)
+                    profile.archive(proxy)
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 64)
+                .padding(.bottom, 40)
+            } else {
+                VStack(alignment: .leading, spacing: 28) {
+                    profileHeader
+                    statsRow
+                    actionRow
+                    historySection
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, showsCloseButton || showsSettingsButton ? 64 : 24)
+                .padding(.bottom, 40)
+            }
+        }
+        .coordinateSpace(name: ProfileArchiveLayout.viewport)
         .refreshable { await viewModel.refreshFromBackend() }
         .background(Color(.systemBackground))
+    }
+
+    private func simpleProfileHeader(_ profile: PersonalArchive) -> some View {
+        VStack(alignment: .leading, spacing: 28) {
+            profileHeader
+            publicStatsRow(.init(poi: profile.counts[.visit, default: 0], reels: profile.counts[.post, default: 0]))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(profile.isGuest ? "profile-b.friend-stats" : "profile-c.owner-stats")
+            VStack(spacing: 10) {
+                if profile.isGuest {
+                    Button { explainingFriendPreview = true } label: {
+                        ProfileActionLabel(title: "Message", systemImage: "message.fill", style: .quiet)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("profile-b.friend-message")
+                    .alert("Friend view", isPresented: $explainingFriendPreview) {
+                        Button("OK", role: .cancel) {}
+                    } message: { Text("This is a preview of your own profile.") }
+                }
+                Button(action: profile.openMap) {
+                    ProfileActionLabel(title: "View Map", systemImage: "map", style: .primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("profile-b.open-map")
+            }
+        }
+    }
+
+    private func simpleProfileTabs(_ profile: PersonalArchive, beforeSwitch: @escaping () -> Void) -> some View {
+        let selection = profile.section
+        return HStack(spacing: 0) {
+            ForEach([ProfileATrialKind.post, .visit, .saved], id: \.self) { kind in
+                let title: String = switch kind {
+                case .post: "Posts"
+                case .visit: "Visits"
+                case .saved: "Saved"
+                }
+                let selected = selection.wrappedValue == kind
+                Button {
+                    guard !selected else { return }
+                    beforeSwitch()
+                    selection.wrappedValue = kind
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(title)
+                            .font(.subheadline.weight(selected ? .medium : .regular))
+                            .foregroundStyle(selected ? Color.primary : Color.secondary)
+                        if kind != .post {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary.opacity(0.65))
+                        }
+                    }
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .overlay(alignment: .bottom) {
+                        if selected {
+                            Capsule().fill(.primary.opacity(0.72)).frame(width: 24, height: 1.5)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityValue(kind == .post ? "" : "Only you can see this list")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("profile-c.tab." + kind.rawValue)
+            }
+            profile.filterBar
+                .onChange(of: profile.filterBar?.state.facets) { _, _ in beforeSwitch() }
+        }
     }
 
     private var profileHeader: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center, spacing: 16) {
-                PlainProfileAvatar(user: viewModel.user, size: 78)
+                profileAvatar
 
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("@\(viewModel.user.handle)")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-
-                    if !viewModel.persona.baseCity.isEmpty {
-                        Text(viewModel.persona.baseCity)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                VStack(alignment: .leading, spacing: usesArchiveLayout ? 0 : 5) {
+                    profileName
+                    if let personalArchive, !personalArchive.usesSimpleProfile { archiveStats(personalArchive) }
+                    else { headerCity }
                 }
-
-                Spacer(minLength: 0)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if !viewModel.persona.bio.isEmpty {
@@ -150,44 +335,175 @@ struct UserProfileView: View {
         }
     }
 
+    @ViewBuilder private var headerCity: some View {
+        if !viewModel.persona.baseCity.isEmpty {
+            Text(viewModel.persona.baseCity)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder private var profileName: some View {
+        let name = Text("@\(viewModel.user.handle)")
+            .font(.title3.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+        if usesArchiveLayout, viewModel.canEditProfile {
+            HStack(spacing: 0) {
+                name
+                Button { isEditingProfile = true } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Edit profile")
+                .accessibilityIdentifier("profile.edit")
+            }
+        } else { name }
+    }
+
+    @ViewBuilder private var profileAvatar: some View {
+        let avatar = PlainProfileAvatar(user: viewModel.user, size: 78)
+        if let personalArchive, !personalArchive.isGuest {
+            Button(action: personalArchive.toggleAudience) { avatar.contentShape(Circle()) }
+                .buttonStyle(.plain)
+                .accessibilityLabel("View profile as a friend")
+                .accessibilityIdentifier("profile-b.audience")
+        } else { avatar }
+    }
+
     private var statsRow: some View {
-        let stats = viewModel.stats
+        publicStatsRow(viewModel.stats)
+    }
+
+    private func publicStatsRow(_ stats: UserProfileViewModel.ProfileStats) -> some View {
         return HStack(spacing: 0) {
-            ProfileStatCell(value: stats.following, title: "Following")
-            ProfileStatDivider()
             ProfileStatCell(value: stats.poi, title: "POI")
             ProfileStatDivider()
-            ProfileStatCell(value: stats.reels, title: "Reel")
+            ProfileStatCell(value: stats.reels, title: "Posts")
         }
         .padding(.vertical, 4)
     }
 
-    private var actionRow: some View {
-        VStack(spacing: 10) {
-            if viewModel.canEditProfile {
+    private func archiveStats(_ profile: PersonalArchive) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { archiveStatLabels(profile) }
+                .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 3) { archiveStatLabels(profile) }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("profile-b.owner-stats")
+    }
+
+    @ViewBuilder private func archiveStatLabels(_ profile: PersonalArchive) -> some View {
+        archiveStat(profile.counts[.post], "Published")
+        archiveStat(profile.counts[.visit], "Check-ins")
+    }
+
+    private func archiveStat(_ count: Int?, _ title: String) -> some View {
+        HStack(spacing: 3) {
+            Text(count?.formatted() ?? "—").foregroundStyle(.primary)
+            Text(title).foregroundStyle(.secondary)
+        }
+        .font(.footnote)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func archiveTabs(_ profile: PersonalArchive, beforeSwitch: @escaping () -> Void) -> some View {
+        HStack(spacing: 0) {
+            ForEach([ProfileATrialKind.visit, .post, .saved], id: \.self) { kind in
+                let label: String = switch kind {
+                case .post: "Posts"
+                case .visit: "Check-ins"
+                case .saved: "Saved"
+                }
+                let selected = kind == profile.section.wrappedValue
                 Button {
-                    isEditingProfile = true
+                    guard !selected else { return }
+                    beforeSwitch()
+                    profile.section.wrappedValue = kind
                 } label: {
-                    ProfileActionLabel(title: "Edit", systemImage: "square.and.pencil", style: .quiet)
+                    Group {
+                        switch kind {
+                        case .visit:
+                            Image(systemName: "sparkles")
+                        case .post:
+                            Image(systemName: selected ? "square.grid.2x2.fill" : "square.grid.2x2")
+                        case .saved:
+                            Image(systemName: selected ? "bookmark.fill" : "bookmark")
+                        }
+                    }
+                        .font(.system(size: 19, weight: .medium))
+                        .frame(width: 24, height: 24)
+                        .foregroundStyle(selected ? Color.primary : .secondary)
+                        .frame(maxWidth: .infinity, minHeight: ProfileArchiveLayout.tabHeight)
+                        .overlay(alignment: .bottom) {
+                            if selected {
+                                Capsule().fill(.primary)
+                                    .frame(height: 2)
+                                    .scaleEffect(x: 0.48, y: 1)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier("profile.edit")
-            } else if !viewModel.hasConnectedAccount {
-                HStack(spacing: 12) {
-                    NavigationLink {
-                        ChatThreadView(user: viewModel.user)
-                    } label: {
-                        ProfileActionLabel(title: "Message", systemImage: "message.fill", style: .quiet)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button { } label: {
-                        ProfileActionLabel(title: "Follow", systemImage: "plus", style: .quiet)
-                    }
-                    .buttonStyle(.plain)
-                }
+                .accessibilityLabel(label)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("profile-b.tab." + kind.rawValue)
             }
+        }
+    }
 
+    @ViewBuilder private var managementActions: some View {
+        if viewModel.canEditProfile {
+            Button {
+                isEditingProfile = true
+            } label: {
+                ProfileActionLabel(title: "Edit", systemImage: "square.and.pencil", style: .quiet)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("profile.edit")
+        } else if let recipient = viewModel.messageRecipient, let store = viewModel.environment.backend {
+            HStack(spacing: 12) {
+                NavigationLink {
+                    ChatThreadView(user: recipient)
+                        .appEnvironment(viewModel.environment)
+                } label: {
+                    ProfileActionLabel(title: "Message", systemImage: "message.fill", style: .quiet)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("profile.message")
+                FriendRelationshipAction(store: store, user: recipient, placement: .profile)
+                    .id(recipient.id)
+            }
+        } else if !viewModel.hasConnectedAccount {
+            friendActions()
+        }
+    }
+
+    private func friendActions() -> some View {
+        HStack(spacing: 12) {
+            NavigationLink {
+                ChatThreadView(user: viewModel.user)
+            } label: {
+                ProfileActionLabel(title: "Message", systemImage: "message.fill", style: .quiet)
+            }
+            .buttonStyle(.plain)
+            if PreviewData.sampleFriends.contains(where: { $0.id == viewModel.user.id }) {
+                ProfileActionLabel(title: "Friends", systemImage: "person.2", style: .quiet)
+                    .accessibilityIdentifier("profile.friend-status")
+            }
+        }
+    }
+
+    private var actionRow: some View {
+        VStack(spacing: 10) {
+            managementActions
             NavigationLink {
                 ProfileMapDestination(
                     environment: viewModel.environment,
@@ -258,7 +574,7 @@ struct UserProfileView: View {
 
 }
 
-private struct PlainProfileAvatar: View {
+struct PlainProfileAvatar: View {
     let user: User
     let size: CGFloat
 
@@ -297,12 +613,12 @@ private struct PlainProfileAvatar: View {
 }
 
 private struct ProfileStatCell: View {
-    let value: Int
+    let value: Int?
     let title: String
 
     var body: some View {
         VStack(spacing: 4) {
-            Text(value.formatted())
+            Text(value?.formatted() ?? "—")
                 .font(.headline.weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -326,7 +642,7 @@ private struct ProfileStatDivider: View {
     }
 }
 
-private struct ProfileActionLabel: View {
+struct ProfileActionLabel: View {
     enum Style {
         case primary
         case quiet
@@ -365,12 +681,28 @@ private enum ProfileHistoryLayout {
     static let textInset = coverSide + spacing
 }
 
-private struct HistoryActivityRow: View {
+struct HistoryActivityRow: View {
     let item: UserProfileViewModel.HistoryActivity
+    private let showsCover: Bool
+    private let reservesSubtitle: Bool
+
+    init(item: UserProfileViewModel.HistoryActivity) {
+        self.item = item
+        showsCover = true
+        reservesSubtitle = true
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    init(item: UserProfileViewModel.HistoryActivity, showsCover: Bool) {
+        self.item = item
+        self.showsCover = showsCover
+        reservesSubtitle = false
+    }
+    #endif
 
     var body: some View {
         HStack(spacing: ProfileHistoryLayout.spacing) {
-            RecentPreview(preview: item.preview)
+            if showsCover { RecentPreview(preview: item.preview) }
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title)
@@ -378,10 +710,12 @@ private struct HistoryActivityRow: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
 
-                Text(item.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if reservesSubtitle || !item.subtitle.isEmpty {
+                    Text(item.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
 
                 Text(item.timestamp.formatted(.relative(presentation: .named)))
                     .font(.caption2.weight(.medium))

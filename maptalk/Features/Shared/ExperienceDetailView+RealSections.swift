@@ -578,7 +578,10 @@ struct POIStoryViewer: View {
                             .font(usesQuietChrome ? .system(size: 16, weight: .semibold) : .headline.bold())
                             .foregroundStyle(.white)
                         if let timestamp = activeItem?.timestamp {
-                            Text(timestamp.formatted(.relative(presentation: .named)))
+                            HStack(spacing: 4) {
+                                if activeItem?.showsPrivateLock == true { POIPrivateVisitLock() }
+                                Text(timestamp.formatted(.relative(presentation: .named)))
+                            }
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.7))
                         }

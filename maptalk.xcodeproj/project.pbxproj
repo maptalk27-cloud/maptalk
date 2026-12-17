@@ -7,6 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		C1A551C00000000000000001 /* DesignLabs/PersonalHub/Photos/lake.jpg in Resources */ = {isa = PBXBuildFile; fileRef = C1A551C00000000000000003 /* DesignLabs/PersonalHub/Photos/lake.jpg */; };
+		C1A551C00000000000000002 /* DesignLabs/PersonalHub/Photos/beach.jpg in Resources */ = {isa = PBXBuildFile; fileRef = C1A551C00000000000000004 /* DesignLabs/PersonalHub/Photos/beach.jpg */; };
+		C1A551C00000000000000005 /* DesignLabs/PersonalHub/Photos/falls.jpg in Resources */ = {isa = PBXBuildFile; fileRef = C1A551C00000000000000008 /* DesignLabs/PersonalHub/Photos/falls.jpg */; };
+		C1A551C00000000000000006 /* DesignLabs/PersonalHub/Photos/flowers.jpg in Resources */ = {isa = PBXBuildFile; fileRef = C1A551C00000000000000009 /* DesignLabs/PersonalHub/Photos/flowers.jpg */; };
+		C1A551C00000000000000007 /* DesignLabs/PersonalHub/Photos/city.jpg in Resources */ = {isa = PBXBuildFile; fileRef = C1A551C0000000000000000A /* DesignLabs/PersonalHub/Photos/city.jpg */; };
 		D9A001000000000000000001 /* GoogleSignIn in Frameworks */ = {isa = PBXBuildFile; productRef = D9A001000000000000000011 /* GoogleSignIn */; };
 		D9A001000000000000000002 /* GoogleSignInSwift in Frameworks */ = {isa = PBXBuildFile; productRef = D9A001000000000000000012 /* GoogleSignInSwift */; };
 		D9A001000000000000000003 /* MapTalkWeChatSDK in Frameworks */ = {isa = PBXBuildFile; productRef = D9A001000000000000000013 /* MapTalkWeChatSDK */; };
@@ -33,6 +38,11 @@
 		362F4D332EA9F8FD00DBB4BE /* maptalk.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = maptalk.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		362F4D402EA9F8FE00DBB4BE /* maptalkTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = maptalkTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		362F4D4A2EA9F8FE00DBB4BE /* maptalkUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = maptalkUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		C1A551C00000000000000003 /* DesignLabs/PersonalHub/Photos/lake.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = DesignLabs/PersonalHub/Photos/lake.jpg; sourceTree = SOURCE_ROOT; };
+		C1A551C00000000000000004 /* DesignLabs/PersonalHub/Photos/beach.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = DesignLabs/PersonalHub/Photos/beach.jpg; sourceTree = SOURCE_ROOT; };
+		C1A551C00000000000000008 /* DesignLabs/PersonalHub/Photos/falls.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = DesignLabs/PersonalHub/Photos/falls.jpg; sourceTree = SOURCE_ROOT; };
+		C1A551C00000000000000009 /* DesignLabs/PersonalHub/Photos/flowers.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = DesignLabs/PersonalHub/Photos/flowers.jpg; sourceTree = SOURCE_ROOT; };
+		C1A551C0000000000000000A /* DesignLabs/PersonalHub/Photos/city.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = DesignLabs/PersonalHub/Photos/city.jpg; sourceTree = SOURCE_ROOT; };
 		D9A001000000000000000020 /* Config/AuthProviders.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config/AuthProviders.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -98,6 +108,11 @@
 		362F4D2A2EA9F8FC00DBB4BE = {
 			isa = PBXGroup;
 			children = (
+				C1A551C00000000000000003 /* DesignLabs/PersonalHub/Photos/lake.jpg */,
+				C1A551C00000000000000004 /* DesignLabs/PersonalHub/Photos/beach.jpg */,
+				C1A551C00000000000000008 /* DesignLabs/PersonalHub/Photos/falls.jpg */,
+				C1A551C00000000000000009 /* DesignLabs/PersonalHub/Photos/flowers.jpg */,
+				C1A551C0000000000000000A /* DesignLabs/PersonalHub/Photos/city.jpg */,
 				D9A001000000000000000020 /* Config/AuthProviders.xcconfig */,
 				362F4D352EA9F8FD00DBB4BE /* maptalk */,
 				362F4D432EA9F8FE00DBB4BE /* maptalkTests */,
@@ -243,6 +258,11 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C1A551C00000000000000001 /* DesignLabs/PersonalHub/Photos/lake.jpg in Resources */,
+				C1A551C00000000000000002 /* DesignLabs/PersonalHub/Photos/beach.jpg in Resources */,
+				C1A551C00000000000000005 /* DesignLabs/PersonalHub/Photos/falls.jpg in Resources */,
+				C1A551C00000000000000006 /* DesignLabs/PersonalHub/Photos/flowers.jpg in Resources */,
+				C1A551C00000000000000007 /* DesignLabs/PersonalHub/Photos/city.jpg in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -430,6 +450,14 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
+				"EXCLUDED_SOURCE_FILE_NAMES[sdk=iphoneos*]" = (
+					"$(inherited)",
+					lake.jpg,
+					beach.jpg,
+					falls.jpg,
+					flowers.jpg,
+					city.jpg,
+				);
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = maptalk/Resources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
@@ -473,6 +501,14 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
+				EXCLUDED_SOURCE_FILE_NAMES = (
+					"$(inherited)",
+					lake.jpg,
+					beach.jpg,
+					falls.jpg,
+					flowers.jpg,
+					city.jpg,
+				);
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = maptalk/Resources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;

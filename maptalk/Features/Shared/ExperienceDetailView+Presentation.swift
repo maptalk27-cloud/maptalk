@@ -29,6 +29,11 @@ extension ExperienceDetailView {
         guard liveMediaHydrationEnabled else { return mode }
         switch mode {
         case let .real(post, user):
+            if let current = verifiedDisplayPost, current.id == post.id, current.userId == post.userId {
+                var result = Self.mergingMedia(into: current, from: hydratedPosts[post.id])
+                result.attachments.removeAll { !verifiedMediaIDs.contains($0.id) }
+                return .real(result, user)
+            }
             return .real(Self.mergingMedia(into: post, from: hydratedPosts[post.id]), user)
         case let .poi(place):
             return .poi(Self.mergingMedia(into: place, from: hydratedPlaces[place.id]))
@@ -116,7 +121,7 @@ extension ExperienceDetailView {
                     isPOIContributorUnseen: isPOIContributorUnseen,
                     isPlaybackActive: isPlaybackActive,
                     usesNeutralAppearance: isClassicPostPreview,
-                    commentTarget: mode.commentTarget,
+                    commentTarget: isOwnerPlaceHistory ? nil : mode.commentTarget,
                     featuredPOIMedia: featuredPOIMedia ?? browsingPOIMedia(for: mode),
                     featuredPOIMediaContent: featuredPOIMediaContent
                 )
@@ -157,9 +162,9 @@ extension ExperienceDetailView {
                         .frame(width: size.width, height: size.height, alignment: .top)
                 }
             }
-            // This preview already uses the full measured width. The custom
-            // place overview must not inherit the legacy leftward sheet offset.
-            .padding(.horizontal, usesNeutralPreviewBackground || isClassicPOIMediaPreview
+            // Post previews already use the measured width. Switching from a poster
+            // to a playable video changes the backdrop, not the page's horizontal position.
+            .padding(.horizontal, isClassicPostPreview || isClassicPOIMediaPreview
                 || personalPOIBrowsingContext != nil || poiVisitorSummary != nil
                 || (usesUpdatedPOIStyle && data.poiInfo != nil)
                 ? 0 : -ExperienceSheetLayout.horizontalInset)
@@ -290,7 +295,7 @@ extension ExperienceDetailView {
         .overlay(alignment: .topLeading) {
             VStack(alignment: .leading, spacing: 8) {
                 POIStoryPlaceHeading(place: place,
-                    trailingAction: AnyView(POIStorySaveButton(place: place)))
+                    trailingAction: AnyView(POIPlaceOwnerActions(place: place)))
                 POIVisitExpression(visit: selection.checkIn, place: place)
                     .padding(.leading, 53)
                     .padding(.trailing, 44)
@@ -300,6 +305,7 @@ extension ExperienceDetailView {
         }
         .overlay(alignment: .bottom) {
             POIStoryPlaybackFooter(place: place, publishedAt: selection.checkIn.activityDate,
+                showsPrivateLock: selection.checkIn.isPrivate(to: privateCheckInViewerID),
                 trailingActions: AnyView(POIStoryMediaActions(visit: selection.checkIn,
                     mediaID: selection.media?.id).id(selection.checkIn.id.uuidString
                         + (selection.media?.id.uuidString ?? ""))))
@@ -414,8 +420,8 @@ extension ExperienceDetailView {
                 onUserSelected: openProfile,
                 onCapsuleTap: onJourneyAvatarStackTap
             )
-            .padding(.horizontal, usesNeutralPreviewBackground ? 0 : 12)
-            .padding(.top, usesNeutralPreviewBackground ? 0 : 12)
+            .padding(.horizontal, isClassicPostPreview || usesNeutralPreviewBackground ? 0 : 12)
+            .padding(.top, isClassicPostPreview || usesNeutralPreviewBackground ? 0 : 12)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
             collapsedPreviewBody(using: data)

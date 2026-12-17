@@ -10,6 +10,116 @@ struct FriendStoryFeedTests {
     private let bob = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
 
     @Test
+    func mountedPostRefreshesTextAndBubbleTogetherOnlyForItsOwner() {
+        var source = reel(id: 314, author: alice, ago: 1)
+        source.message = "Old text"
+        var row = record(id: 314, author: alice, kind: "reel", ago: 1)
+        row.title = "New title"
+        row.inlineBubbles = [.init(offset: 1, memberIds: [uuid(211)])]
+        let owner = FriendStoryContentView.refreshOwnerDocument(source, from: row, viewer: alice)
+        #expect(owner.message == "New title\n" + row.caption)
+        #expect(owner.inlineBubbles == row.inlineBubbles && owner.inlineBubbleBody == row.caption)
+        let guest = FriendStoryContentView.refreshOwnerDocument(source, from: row, viewer: bob)
+        #expect(guest.message == source.message && guest.inlineBubbles == nil)
+        row.inlineBubbles = nil
+        let cleared = FriendStoryContentView.refreshOwnerDocument(owner, from: row, viewer: alice)
+        #expect(cleared.inlineBubbles == nil && cleared.inlineBubbleBody == nil)
+    }
+
+    @Test
+    func ownRoadRailKeepsPendingAndPrivateWithoutLeakingToAnotherViewer() throws {
+        let pending = recordCopy(record(id: 301, author: alice, kind: "road", ago: 400,
+            media: [backendMedia(701, video: true)]), visibility: "private", moderation: "local_pending")
+        let saved = recordCopy(record(id: 302, author: alice, kind: "road", ago: 200,
+            media: [backendMedia(702, video: true)]), visibility: "private")
+        let old = recordCopy(record(id: 303, author: alice, kind: "road", ago: StoryReadKeys.freshWindow + 1,
+            media: [backendMedia(703, video: true)]), visibility: "private")
+        let published = record(id: 304, author: alice, kind: "road", ago: 50, media: [backendMedia(704, video: true)])
+        let friend = record(id: 305, author: bob, kind: "road", ago: 60, media: [backendMedia(705, video: true)])
+        let otherPrivate = recordCopy(friend, visibility: "private")
+        let all = [pending, saved, old, published, otherPrivate]
+        let roadPlaces = zip([301, 302, 303, 304, 305], all).map { id, row in
+            place(id: id, visits: [.init(id: row.id, userId: row.ownerId, createdAt: row.activityDate)])
+        }
+        func feed(_ viewer: UUID, _ publicRows: [BackendMemory]) -> [FriendStoryGroup] {
+            FriendStoryFeed.groups(reals: [], ratedPOIs: [], roadPlaces: roadPlaces, backendRecords: publicRows,
+                ownRoads: .init(viewerID: viewer, records: all), userProvider: { _ in nil }, now: now)
+        }
+        let mine = try #require(feed(alice, [published, friend]).first { $0.authorID == alice })
+        #expect(mine.pages.map(\.memoryID) == [pending.id, saved.id, published.id])
+        #expect(mine.pages.compactMap { p in
+            if case let .poi(_, visit, _) = p.content { return visit.ownerOnly }
+            return nil
+        } == [true, true, false])
+        // Even when supplied the same local source, another viewer cannot gain
+        // Alice's private or unconfirmed activity, or discover foreign public
+        // roads absent from that viewer's authorized feed.
+        let aliceFromBob = feed(bob, [published]).first { $0.authorID == alice }
+        #expect(aliceFromBob?.pages.map(\.memoryID) == [published.id])
+        #expect(feed(alice, []).allSatisfy { $0.authorID == alice })
+    }
+
+    @Test
+    func ownRoadAcknowledgementKeepsSelectedStoryAndExactVideoTarget() throws {
+        let confirmed = record(id: 306, author: alice, kind: "road", ago: 120,
+            media: [backendMedia(807, video: true)])
+        let pending = recordCopy(record(id: 306, author: alice, kind: "road", ago: 120,
+            media: [backendMedia(706, video: true)]), visibility: "private", moderation: "local_pending")
+        let places = [place(id: 306, visits: [.init(id: confirmed.id, userId: alice, createdAt: confirmed.activityDate)])]
+        func rail(_ original: BackendMemory, publicRows: [BackendMemory]) -> [FriendStoryGroup] {
+            FriendStoryFeed.groups(reals: [], ratedPOIs: [], roadPlaces: places, backendRecords: publicRows,
+                ownRoads: .init(viewerID: alice, records: [original]), userProvider: { _ in nil }, now: now)
+        }
+        var session = try #require(FriendStorySession(groups: rail(pending, publicRows: []), authorID: alice))
+        let selected = try #require(session.currentPage)
+        #expect(selected.mediaID == pending.media.first?.id)
+        session.reconcile(with: rail(confirmed, publicRows: [confirmed]), now: now)
+        #expect(session.currentPage?.id == selected.id)
+        #expect(session.currentPage?.readKey == selected.readKey)
+        #expect(session.currentPage?.mediaID == confirmed.media.first?.id)
+        #expect(session.currentGroup?.pages.count == 1)
+    }
+
+    @Test
+    func directMapTapReplaysOnlyTheSelectedHistoricalPrivateRoadWithoutAddingItToTheRail() throws {
+        let video = backendMedia(809, video: true)
+        var original = recordCopy(record(id: 308, author: alice, kind: "road",
+            ago: 3 * StoryReadKeys.freshWindow, media: [video]), visibility: "private")
+        original.roadTrace = [.init(latitude: 47.61, longitude: -122.31),
+                              .init(latitude: 47.62, longitude: -122.30)]
+        let road = try #require(RecordedRoadStore.mapRecord(original))
+        let rail = FriendStoryFeed.groups(reals: [], ratedPOIs: [], roadPlaces: FriendStoryFeed.roadStoryPlaces([road]),
+            backendRecords: [], ownRoads: .init(viewerID: alice, records: [original]), userProvider: { _ in nil }, now: now)
+        #expect(rail.isEmpty)
+
+        func open(_ row: BackendMemory, as viewer: UUID) -> FriendStoryGroup? {
+            FriendStoryFeed.mapRoadGroup(for: road, record: row, viewerID: viewer, user: nil, now: now)
+        }
+        let group = try #require(open(original, as: alice))
+        #expect(group.authorID == alice)
+        #expect(group.pages.count == 1)
+        let page = try #require(group.pages.first)
+        #expect(page.kind == .roadVideo)
+        #expect(page.memoryID == original.id)
+        #expect(page.mediaID == video.id)
+        #expect(page.publishedAt == original.activityDate)
+        guard case let .poi(_, visit, _) = page.content else {
+            Issue.record("A map-selected road should reuse the POI check-in card")
+            return
+        }
+        #expect(visit.ownerOnly == true)
+        // Keep the foreign privacy check independent of expiry.
+        var freshPrivate = recordCopy(record(id: 310, author: alice, kind: "road", ago: 30,
+                                            media: [video]), visibility: "private")
+        freshPrivate.roadTrace = original.roadTrace
+        let freshRoad = try #require(RecordedRoadStore.mapRecord(freshPrivate))
+        #expect(FriendStoryFeed.mapRoadGroup(for: freshRoad, record: freshPrivate, viewerID: bob,
+                                            user: nil, now: now) == nil)
+        let another = record(id: 309, author: alice, kind: "road", ago: 30, media: [video])
+        #expect(open(another, as: alice) == nil)
+    }
+
+    @Test
     func seattleMockMediaMatrixAppearsAsOnePublicPostFeedRun() throws {
         let groups = FriendStoryFeed.postGroups(reals: PreviewData.sampleReals,
             userProvider: PreviewData.user(for:))
@@ -440,10 +550,13 @@ struct FriendStoryFeedTests {
     func backendMetadataRefreshesCaptionOwnerAndPublicationRatherThanCachedValues() throws {
         var cached = reel(id: 201, author: alice, ago: 50)
         cached.message = "stale caption"
-        let metadata = record(id: 201, author: alice, kind: "reel", ago: 20)
+        var metadata = record(id: 201, author: alice, kind: "reel", ago: 20)
+        metadata.title = "Friday"
+        metadata.postLike = .init(liked: true, count: 2)
         let page = try #require(groups(reals: [cached], records: [metadata]).first?.pages.first)
         guard case let .reel(real) = page.content else { Issue.record("Missing Reel"); return }
-        #expect(real.message == "caption")
+        #expect(real.message == "Friday\ncaption")
+        #expect(real.postLike == metadata.postLike)
         #expect(page.publishedAt == metadata.publishedAt)
         #expect(page.expiresAt == metadata.publishedAt!.addingTimeInterval(StoryReadKeys.freshWindow))
         #expect(real.id == cached.id)

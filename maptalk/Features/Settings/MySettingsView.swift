@@ -6,6 +6,7 @@ struct MySettingsView: View {
     @State private var confirmsDeletion = false
     @State private var isDeleting = false
     @State private var deletionIssue: String?
+    @State private var showsInlineMemorySample = false
 #if DEBUG
     @Environment(\.mockAccountSignOut) private var mockAccountSignOut
 #endif
@@ -13,11 +14,22 @@ struct MySettingsView: View {
     @State private var isPrivateMap = false
     @State private var notificationsEnabled = true
     @State private var autoPlayReels = true
+    @AppStorage(MapDirectionsProvider.preferenceKey) private var directionsProvider: MapDirectionsProvider = .appleMaps
 
     var body: some View {
         List {
-            if let backend = environment.backend {
-                Section {
+            Section {
+                Picker(selection: $directionsProvider) {
+                    ForEach(MapDirectionsProvider.allCases) { provider in
+                        Text(provider.title).tag(provider)
+                    }
+                } label: {
+                    Label("Navigation app", systemImage: "location")
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("settings.directions-provider")
+
+                if let backend = environment.backend {
                     NavigationLink {
                         BackendSavedPlacesView(store: backend)
                     } label: {
@@ -57,9 +69,31 @@ struct MySettingsView: View {
                 }
             } footer: {
                 if environment.backend != nil {
-                    Text("Deleting a memory from MyMap also removes its public post. Deleting a place removes only your visits, not other people's. Highlights are stored only on this device.")
+                    Text("Deleting a memory from your profile also removes its public post. Deleting a place removes only your visits, not other people's. Highlights are stored only on this device.")
                 }
             }
+
+            Section("Try it") {
+                Button {
+                    showsInlineMemorySample = true
+                } label: {
+                    Label("Bubble preview", systemImage: "text.bubble")
+                }
+                .accessibilityIdentifier("settings.inline-memory-preview")
+            }
+
+#if DEBUG
+            if environment.backend == nil {
+              Section("Preview") {
+                NavigationLink {
+                    MapPostPublishingPreview()
+                } label: {
+                    Label("Post publishing", systemImage: "paperplane")
+                }
+                .accessibilityIdentifier("settings.post-publishing-preview")
+              }
+            }
+#endif
 
             Section {
                 if let url = BackendDeploymentConfiguration.publicURL(for: "MapTalkSupportURL") {
@@ -99,6 +133,12 @@ struct MySettingsView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Settings")
+        .sheet(isPresented: $showsInlineMemorySample) {
+            MapInlineMemoryTrial()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(30)
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .confirmationDialog("Permanently delete your account?", isPresented: $confirmsDeletion, titleVisibility: .visible) {

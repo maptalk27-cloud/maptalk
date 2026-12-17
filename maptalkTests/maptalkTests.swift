@@ -294,7 +294,7 @@ struct maptalkTests {
             now: now
         )
 
-        #expect(StoryReadKeys.freshWindow == 72 * 60 * 60)
+        #expect(StoryReadKeys.freshWindow == 24 * 60 * 60)
         #expect(items.map(\.id) == [fresh.id])
         let item = try #require(items.first)
         guard case let .poi(group) = item.source else {

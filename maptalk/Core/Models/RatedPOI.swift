@@ -108,6 +108,11 @@ struct RatedPOI: Identifiable, Hashable {
         var publishedAt: Date?
         var comment: String?
         var customEmoji: String?
+        /// The audience chosen for this specific visit; nil means not known.
+        var ownerOnly: Bool?
+        func isPrivate(to ownerID: UUID?) -> Bool {
+            ownerOnly == true && userId == ownerID
+        }
         /// Server-resolved calendar day at the place, independent of the viewer.
         var visitDay: String?
         var activityDate: Date { publishedAt ?? createdAt }
@@ -122,7 +127,8 @@ struct RatedPOI: Identifiable, Hashable {
             publishedAt: Date? = nil,
             comment: String? = nil,
             visitDay: String? = nil,
-            customEmoji: String? = nil
+            customEmoji: String? = nil,
+            ownerOnly: Bool? = nil
         ) {
             self.id = id
             self.userId = userId
@@ -134,6 +140,7 @@ struct RatedPOI: Identifiable, Hashable {
             self.comment = comment
             self.visitDay = visitDay
             self.customEmoji = endorsement == nil ? POICustomFeeling.normalized(customEmoji) : nil
+            self.ownerOnly = ownerOnly
         }
     }
 

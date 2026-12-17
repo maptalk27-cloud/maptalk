@@ -3,47 +3,46 @@ import Combine
 import UIKit
 
 struct AppRouter: View {
+    private enum Tab: Hashable { case map, chats, profile }
+
     @Environment(\.appEnv) private var environment
     @Environment(\.displayScale) private var displayScale
-    @State private var selectedTab = 0
+    @Environment(\.mapFlickChatRequest) private var pendingChat
+    @Environment(\.consumeMapFlickChatRequest) private var consumeChat
+    @State private var linkedPeer: User?
+    @State private var linkedFriend: User?
+    @State private var chatLinkIssue: String?
+#if DEBUG && targetEnvironment(simulator)
+    @State private var selectedTab: Tab = ProcessInfo.processInfo.arguments.contains("--profile-b-trial") ? .profile : .map
+#else
+    @State private var selectedTab: Tab = .map
+#endif
     @AppStorage("maptalk.map-layer") private var mapLayer: MapTalkMapLayer = .standard
     @State private var tabAvatarURL: URL?
     @State private var tabAvatar: UIImage?
 
     private var usesSatelliteChrome: Bool {
-        selectedTab == 0 && mapLayer == .satellite
+        selectedTab == .map && mapLayer == .satellite
     }
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            MapTalkView(viewModel: .init(environment: environment), isTabActive: selectedTab == 0)
+            MapTalkView(viewModel: .init(environment: environment), isTabActive: selectedTab == .map)
+                .environment(\.chatSurfaceActive, selectedTab == .map)
                 // Adapt only the native bar, not the map's cards or publishers.
                 .tint(.black)
                 .toolbarColorScheme(usesSatelliteChrome ? .dark : nil, for: .tabBar)
                 .toolbarBackgroundVisibility(usesSatelliteChrome ? .visible : .automatic, for: .tabBar)
                 .tabItem { Label(AppBrand.name, systemImage: "map") }
-                .tag(0)
+                .tag(Tab.map)
 
-            FriendsView(viewModel: .init(environment: environment))
+            FriendsView(viewModel: .init(environment: environment), isTabActive: selectedTab == .chats,
+                        linkedPeer: $linkedPeer)
                 .tabItem { Label("Chats", systemImage: "message") }
-                .tag(1)
+                .tag(Tab.chats)
 
-            UserMapView(
-                viewModel: .init(
-                    environment: environment,
-                    context: .me,
-                    dataScope: .privateArchive
-                )
-            )
-                .tabItem { Label("MyMap", systemImage: "square.stack.3d.up") }
-                .tag(2)
-
-            NavigationStack {
-                UserProfileView(
-                    viewModel: .init(environment: environment, context: .me),
-                    showsSettingsButton: true
-                )
-            }
+            personalTab
+                .environment(\.chatSurfaceActive, selectedTab == .profile)
                 .tabItem {
                     Label {
                         Text("Me")
@@ -53,9 +52,57 @@ struct AppRouter: View {
                     .labelStyle(.iconOnly)
                     .accessibilityLabel("Me")
                 }
-                .tag(3)
+                .tag(Tab.profile)
         }
         .tint(usesSatelliteChrome ? .white : .black)
+        .task(id: pendingChat?.id) {
+            guard let request = pendingChat else { return }
+            defer { consumeChat(request.id) }
+            guard let store = environment.backend, store.isActive else { return }
+            MapFlickChatLink.logResolution()
+            chatLinkIssue = nil
+            do {
+                if request.destination == .friendCard {
+                    guard try await store.mutualFriendsAvailable() else {
+                        if !Task.isCancelled { chatLinkIssue = "Friend cards aren’t available right now." }
+                        return
+                    }
+                    if request.peerID == store.user.id {
+                        if !Task.isCancelled { chatLinkIssue = "This is your own friend card." }
+                        return
+                    }
+                }
+                let peer = try await store.resolveChatContact(request.peerID)
+                try Task.checkCancellation()
+                guard store.isActive, peer.id == request.peerID, store.canMessage(peer.id) else { return }
+                selectedTab = .chats
+                switch request.destination {
+                case .chat:
+                    linkedFriend = nil
+                    linkedPeer = peer
+                case .friendCard:
+                    // Deliberately only present; no request or message is sent.
+                    linkedPeer = nil
+                    linkedFriend = peer
+                }
+                MapFlickChatLink.logOpened()
+            } catch {
+                guard !Task.isCancelled, store.isActive else { return }
+                chatLinkIssue = error is URLError
+                    ? "Couldn't connect. Open the link again when you're online."
+                    : (request.destination == .friendCard ? "This friend card isn’t available." : "This chat isn't available.")
+            }
+        }
+        .sheet(item: $linkedFriend) { peer in
+            if let store = environment.backend {
+                FriendContactCard(store: store, user: peer)
+                    .id(peer.id)
+            }
+        }
+        .alert("MapFlick", isPresented: Binding(get: { chatLinkIssue != nil },
+                                                set: { if !$0 { chatLinkIssue = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(chatLinkIssue ?? "") }
         .onReceive(environment.backend?.$user.eraseToAnyPublisher()
             ?? Just(environment.currentUser).eraseToAnyPublisher()) { user in
             guard tabAvatarURL != user.avatarURL else { return }
@@ -76,6 +123,19 @@ struct AppRouter: View {
                 tabAvatar = nil
             }
         }
+    }
+
+    @ViewBuilder private var personalTab: some View {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("--archive-component-harness") {
+            // Exercise the retained archive component independently of product navigation.
+            UserMapView(viewModel: .init(environment: environment, context: .me, dataScope: .privateArchive))
+        } else {
+            PersonalProfileView(environment: environment)
+        }
+        #else
+        PersonalProfileView(environment: environment)
+        #endif
     }
 
     // TabView reads icon metadata rather than rendering an ordinary view. Keep

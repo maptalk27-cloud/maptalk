@@ -1,7 +1,8 @@
 import Foundation
 
 enum StoryReadKeys {
-    static let freshWindow: TimeInterval = 60 * 60 * 72
+    /// Recent person stories last one day; saved place and Post history do not expire.
+    static let freshWindow: TimeInterval = 60 * 60 * 24
 
     static func real(_ real: RealPost) -> String {
         "real:\(real.id.uuidString):\(timestampToken(real.activityDate))"

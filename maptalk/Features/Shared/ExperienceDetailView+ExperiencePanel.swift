@@ -114,7 +114,7 @@ struct ExperiencePanel: View {
     }
 
     var body: some View {
-        if usesNeutralAppearance && isSingleVideoHero {
+        if usesNeutralAppearance && data.hero != nil {
             GeometryReader { geometry in
                 scrollContent(singleVideoViewportHeight: geometry.size.height)
             }
@@ -228,26 +228,8 @@ struct ExperiencePanel: View {
 
     private var postEngagementContent: some View {
         VStack(alignment: .leading, spacing: 24) {
-            Group {
-                if data.engagement.friendLikes.isEmpty {
-                    Text("No likes yet")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    LikesAvatarGrid(
-                        entries: data.engagement.friendLikes,
-                        iconName: "heart",
-                        storyContributors: [],
-                        accentColor: data.accentColor,
-                        onUserSelected: onUserSelected,
-                        onContributorViewed: onPOIContributorViewed,
-                        isContributorUnseen: isPOIContributorUnseen
-                    )
-                }
-            }
-            .id(PostEngagementSection.likes)
-
+            // The count now opens the actual audience-checked list. The
+            // expanded Post must not also show an unrelated stale mock list.
             if environment.backend == nil || commentTarget == nil {
                 Group {
                     if data.engagement.friendComments.isEmpty {
@@ -617,8 +599,10 @@ struct POIHeroStatsRow: View {
                 .allowsHitTesting(false)
             POIStatPill(icon: "text.bubble.fill", value: model.comments, commentTarget: model.commentTarget)
                 .allowsHitTesting(false)
-            POIStatPill(icon: "star.fill", value: model.favorites)
-                .allowsHitTesting(false)
+            if model.showsFavorites {
+                POIStatPill(icon: "star.fill", value: model.favorites)
+                    .allowsHitTesting(false)
+            }
         }
         .padding(.horizontal, 2)
     }

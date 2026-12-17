@@ -131,7 +131,11 @@ enum PreviewData {
 
     /// Everything Chengsi can revisit and organize inside MyMap, including unpublished memories.
     static let chengsiPrivateArchive: ChengsiMock = {
-        let referenceDate = Date()
+        var referenceDate = Date()
+        #if DEBUG && targetEnvironment(simulator)
+        // Leave space for the comparison's newest tiles without future timestamps.
+        if MyMapLayoutComparisonPreview.isRequested { referenceDate.addTimeInterval(-240) }
+        #endif
         let aurora = sampleFriends[0]
         let night = sampleFriends[1]
         let skyline = sampleFriends[2]
@@ -876,6 +880,24 @@ enum PreviewData {
             registerLocationLabel("Seattle, Washington, USA", for: post.id)
             posts.append(post)
         }
+        #if DEBUG && targetEnvironment(simulator)
+        if MyMapLayoutComparisonPreview.isRequested {
+            // Interleave private examples with the existing shared Posts. The
+            // friend projection excludes them by audience, not by fixture ID.
+            let examples: [(Int, TimeInterval, String, [RealPost.Attachment])] = [
+                (41_031, 210, "湖边的清晨", [photo(41_031, 3)]),
+                (41_032, 90, "穿过森林的那条路", [photo(41_032, 7), photo(41_032, 1)]),
+                (41_033, -90, "今天想慢一点，沿着海岸走回去。", [])
+            ]
+            for (seed, offset, title, media) in examples {
+                let date = referenceDate.addingTimeInterval(offset)
+                posts.append(RealPost(id: uuid(seed), userId: currentUser.id, center: seattlePostCoordinate,
+                    radiusMeters: 120, message: title, attachments: media, likes: [], comments: [],
+                    visibility: .privateOnly, createdAt: date, expiresAt: .distantFuture, publishedAt: date,
+                    locationName: seattlePostLocationName, locationID: seattlePostLocationID, albumTitle: title, albumBody: ""))
+            }
+        }
+        #endif
         return posts
     }
 

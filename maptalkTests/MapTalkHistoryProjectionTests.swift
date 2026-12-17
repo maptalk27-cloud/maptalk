@@ -23,9 +23,9 @@ struct MapTalkHistoryProjectionTests {
     }
 
     @Test
-    func exactlySeventyTwoHoursMovesBothKindsOutOfActiveContent() async {
+    func exactlyTwentyFourHoursMovesBothKindsOutOfActiveContent() async {
         let now = Date.now
-        let cutoff = now.addingTimeInterval(-72 * hour)
+        let cutoff = now.addingTimeInterval(-24 * hour)
         let justFreshPlace = place(visits: [visit(at: cutoff.addingTimeInterval(0.001))])
         let boundaryPlace = place(visits: [visit(at: cutoff)])
         let justFreshReel = reel(at: cutoff.addingTimeInterval(0.001))
@@ -45,13 +45,13 @@ struct MapTalkHistoryProjectionTests {
     }
 
     @Test
-    func fortyEightHourPostsAreActiveButOldReelsLeaveTheHomepageWithoutDeletingMemories() async {
+    func twentyFourToSeventyTwoHourRecordsLeaveRecentPresentationWithoutDeletingHistory() async {
         let now = Date.now
         let sources = Sources()
-        let freshReel = reel(at: now.addingTimeInterval(-48 * hour))
-        let oldReel = reel(at: now.addingTimeInterval(-73 * hour))
-        let freshPlace = place(visits: [visit(at: now.addingTimeInterval(-48 * hour))])
-        let oldPlace = place(visits: [visit(at: now.addingTimeInterval(-73 * hour))])
+        let freshReel = reel(at: now.addingTimeInterval(-12 * hour))
+        let oldReel = reel(at: now.addingTimeInterval(-48 * hour))
+        let freshPlace = place(visits: [visit(at: now.addingTimeInterval(-12 * hour))])
+        let oldPlace = place(visits: [visit(at: now.addingTimeInterval(-48 * hour))])
         sources.activePOIs.send([freshPlace, oldPlace])
         sources.mapPOIs.send([freshPlace, oldPlace])
         sources.reels.send([freshReel, oldReel])
@@ -62,7 +62,7 @@ struct MapTalkHistoryProjectionTests {
         await deliverRepositoryValues()
         model.refreshFreshness(asOf: now)
 
-        #expect(StoryReadKeys.freshWindow == 72 * hour)
+        #expect(StoryReadKeys.freshWindow == 24 * hour)
         #expect(Set(model.activeFeedItems.map(\.id)) == Set([freshPlace.id, freshReel.id]))
         #expect(model.mapRenderReels(retaining: nil).map(\.id) == [freshReel.id])
         #expect(model.mapRenderPOIs(retaining: nil).map(\.id) == [freshPlace.id])
@@ -72,6 +72,9 @@ struct MapTalkHistoryProjectionTests {
         #expect(archiveView.reels.contains { $0.id == oldReel.id })
         #expect(model.activityReels.contains { $0.id == oldReel.id },
                 "The active shelf's TTL must not delete the notification/revisit source")
+        #expect(FriendStoryFeed.postGroups(reals: [oldReel], userProvider: { _ in nil }, now: now)
+            .flatMap(\.pages).map(\.memoryID) == [oldReel.id],
+                "The durable Posts feed remains available beyond the recent-story window")
     }
 
     @Test
@@ -272,8 +275,8 @@ struct MapTalkHistoryProjectionTests {
     @Test
     func clockExpiryMovesAFeedOnlyPlaceToHistoryWithoutAnotherSearch() async throws {
         let now = Date.now
-        let recent = place(visits: [visit(at: now.addingTimeInterval(-71 * hour))])
-        let activeReel = reel(at: now.addingTimeInterval(-71 * hour))
+        let recent = place(visits: [visit(at: now.addingTimeInterval(-23 * hour))])
+        let activeReel = reel(at: now.addingTimeInterval(-23 * hour))
         let sources = Sources()
         sources.activePOIs.send([recent])
         sources.reels.send([activeReel])
@@ -333,9 +336,9 @@ struct MapTalkHistoryProjectionTests {
     }
 
     @Test
-    func anUnboundedCachedReelStillExpiresFromFeedAndMapAfterThreeDays() async {
+    func anUnboundedCachedReelStillExpiresFromFeedAndMapAfterOneDay() async {
         let now = Date.now
-        var stale = reel(at: now.addingTimeInterval(-73 * hour))
+        var stale = reel(at: now.addingTimeInterval(-25 * hour))
         stale.expiresAt = .distantFuture
         let sources = Sources()
         sources.reels.send([stale])
@@ -356,11 +359,11 @@ struct MapTalkHistoryProjectionTests {
         let now = Date.now
         var saved = reel(at: now.addingTimeInterval(-300 * hour))
         saved.expiresAt = .distantFuture
-        saved.publishedAt = now.addingTimeInterval(-48 * hour)
+        saved.publishedAt = now.addingTimeInterval(-12 * hour)
         #expect(StoryReadKeys.isActive(saved, asOf: now))
-        #expect(StoryReadKeys.expiresAt(for: saved) == now.addingTimeInterval(24 * hour))
+        #expect(StoryReadKeys.expiresAt(for: saved) == now.addingTimeInterval(12 * hour))
 
-        saved.publishedAt = now.addingTimeInterval(-72 * hour)
+        saved.publishedAt = now.addingTimeInterval(-24 * hour)
         saved.likes = [UUID()]
         saved.comments = [.init(userId: UUID(), text: "New discussion", createdAt: now)]
         #expect(!StoryReadKeys.isActive(saved, asOf: now))
@@ -372,7 +375,7 @@ struct MapTalkHistoryProjectionTests {
         let author = UUID()
         let older = RatedPOI.CheckIn(userId: author,
             createdAt: now.addingTimeInterval(-300 * hour),
-            publishedAt: now.addingTimeInterval(-71 * hour))
+            publishedAt: now.addingTimeInterval(-23 * hour))
         let newer = visit(userID: author, at: now.addingTimeInterval(-hour))
         let offscreen = place(visits: [older, newer])
         let sources = Sources()
@@ -399,7 +402,7 @@ struct MapTalkHistoryProjectionTests {
     @Test
     func resumingAfterExpiryReleasesTheRetainedPlaceIntoQuietHistory() async {
         let now = Date.now
-        let nearlyExpired = place(visits: [visit(at: now.addingTimeInterval(-71 * hour))])
+        let nearlyExpired = place(visits: [visit(at: now.addingTimeInterval(-23 * hour))])
         let sources = Sources()
         sources.activePOIs.send([nearlyExpired])
         sources.mapPOIs.send([nearlyExpired])
@@ -418,7 +421,7 @@ struct MapTalkHistoryProjectionTests {
     @Test
     func resumingAfterExpiryReleasesTheRetainedReelWithoutChangingOtherFeedItems() async {
         let now = Date.now
-        let nearlyExpired = reel(at: now.addingTimeInterval(-71 * hour))
+        let nearlyExpired = reel(at: now.addingTimeInterval(-23 * hour))
         let recent = reel(at: now.addingTimeInterval(-hour))
         let sources = Sources()
         sources.reels.send([nearlyExpired, recent])

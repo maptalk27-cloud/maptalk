@@ -82,6 +82,7 @@ struct MapTalkActivityFlow: View {
     let onVisible: () -> Void
 
     @State private var selectedRoute: MapTalkActivityRoute?
+    @State private var selectedFrozenSnapshot: JourneyPost?
     @State private var showsUnavailablePost = false
 
     var body: some View {
@@ -92,7 +93,16 @@ struct MapTalkActivityFlow: View {
                 showsUnavailablePost = true
                 return
             }
-            selectedRoute = route
+            if case let .bubble(journey) = route.content, journey.isPublishedSnapshot,
+               route.commentID == nil {
+                selectedFrozenSnapshot = journey
+            } else {
+                // A notification linked to a particular comment must still land there.
+                selectedRoute = route
+            }
+        }
+        .fullScreenCover(item: $selectedFrozenSnapshot) { journey in
+            PublishedLegacyBubbleReplay(snapshot: journey, userProvider: userProvider)
         }
         .sheet(item: $selectedRoute) { route in
             MapTalkActivityCapsule(
@@ -127,6 +137,7 @@ private struct MapTalkActivityCapsule: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var scrolledCommentID: UUID?
     @State private var journeyStack: [JourneySelection] = []
+    @State private var frozenChild: JourneyPost?
 
     private struct JourneySelection {
         var scope: MapJourneyScope
@@ -163,6 +174,9 @@ private struct MapTalkActivityCapsule: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(route.identifier)
+        .fullScreenCover(item: $frozenChild) { journey in
+            PublishedLegacyBubbleReplay(snapshot: journey, userProvider: userProvider)
+        }
         .task(id: scenePhase == .active ? journeyStack.last?.scope.journey.id : nil) {
             guard scenePhase == .active, let selectedJourney = journeyStack.last?.scope.journey,
                   selectedJourney.isPublishedSnapshot, let backend = environment.backend else { return }
@@ -220,12 +234,18 @@ private struct MapTalkActivityCapsule: View {
             )
             .id(journey.scope.journey.id)
             .environment(\.experienceLiveMediaHydrationEnabled, false)
+            .environment(\.snapshotPostAuthority, SharedPostAuthority(journey.scope.journey))
+            .checkingSharedPost(SharedPostAuthority(journey.scope.journey))
         } else {
             MapJourneyEmptyCapsule()
         }
     }
 
     private func openJourney(_ journey: JourneyPost) {
+        if journey.isPublishedSnapshot {
+            frozenChild = journey
+            return
+        }
         if let index = journeyStack.firstIndex(where: { $0.scope.journey.id == journey.id }) {
             journeyStack = Array(journeyStack.prefix(index + 1))
             return

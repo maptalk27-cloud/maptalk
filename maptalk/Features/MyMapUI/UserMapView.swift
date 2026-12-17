@@ -3,13 +3,40 @@ import SwiftUI
 
 struct UserMapView: View {
     @StateObject var viewModel: UserMapViewModel
+    private let onFinishOrganizing: (() -> Void)?
 
-    init(viewModel: @autoclosure @escaping () -> UserMapViewModel) {
+    init(viewModel: @autoclosure @escaping () -> UserMapViewModel, onFinishOrganizing: (() -> Void)? = nil) {
         _viewModel = StateObject(wrappedValue: viewModel())
+        self.onFinishOrganizing = onFinishOrganizing
     }
 
     var body: some View {
         NavigationStack {
+            if let onFinishOrganizing, !viewModel.canEditJourneyFolders {
+                ContentUnavailableView("Organizer unavailable", systemImage: "folder",
+                    description: Text("You can only organize your own map."))
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done", action: onFinishOrganizing)
+                        }
+                    }
+            } else {
+                archive
+            }
+        }
+        .onAppear { if onFinishOrganizing == nil { viewModel.requestInitialEmptyMapLocationIfNeeded() } }
+        .task { await viewModel.refreshFromBackend(force: false) }
+        .alert("Your map", isPresented: Binding(
+            get: { viewModel.issue != nil },
+            set: { if $0 == false { viewModel.issue = nil } }
+        )) {
+            Button("OK", role: .cancel) { viewModel.issue = nil }
+        } message: {
+            Text(viewModel.issue ?? "")
+        }
+    }
+
+    private var archive: some View {
             UserMapHomeView(
                 user: viewModel.identity.user,
                 region: viewModel.mapRegion,
@@ -43,20 +70,10 @@ struct UserMapView: View {
                     viewModel.removeFromMyMap(reference)
                 },
                 onMapUserNavigation: { viewModel.cancelInitialEmptyMapLocation() },
+                onFinishOrganizing: onFinishOrganizing,
                 userProvider: userProvider
             )
             .refreshable { await viewModel.refreshFromBackend() }
-        }
-        .onAppear { viewModel.requestInitialEmptyMapLocationIfNeeded() }
-        .task { await viewModel.refreshFromBackend(force: false) }
-        .alert("MyMap", isPresented: Binding(
-            get: { viewModel.issue != nil },
-            set: { if $0 == false { viewModel.issue = nil } }
-        )) {
-            Button("OK", role: .cancel) { viewModel.issue = nil }
-        } message: {
-            Text(viewModel.issue ?? "")
-        }
     }
 
     private var userProvider: (UUID) -> User? {
@@ -69,8 +86,8 @@ struct UserMapView: View {
 /// One native context menu shared by the existing MyMap and Profile rows.
 /// It does not change card layout or the separate MyMap swipe action.
 extension View {
-    func backendPostActions(for reference: JourneyFolder.MemberReference?, ownerID: UUID) -> some View {
-        modifier(BackendPostActions(reference: reference, ownerID: ownerID))
+    func backendPostActions(for reference: JourneyFolder.MemberReference?, ownerID: UUID, memoryID: UUID? = nil) -> some View {
+        modifier(BackendPostActions(reference: reference, ownerID: ownerID, memoryID: memoryID))
     }
 }
 
@@ -78,11 +95,12 @@ private struct BackendPostActions: ViewModifier {
     @Environment(\.appEnv) private var environment
     let reference: JourneyFolder.MemberReference?
     let ownerID: UUID
+    let memoryID: UUID?
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if let store = environment.backend, ownerID == store.user.id, let reference {
-            content.modifier(ConnectedPostActions(store: store, reference: reference))
+            content.modifier(ConnectedPostActions(store: store, reference: reference, memoryID: memoryID))
         } else {
             content
         }
@@ -96,21 +114,32 @@ final class BackendPostActionState: ObservableObject {
     @Published private(set) var memories: [BackendMemory] = []
     @Published private(set) var publishingIDs: Set<UUID> = []
     @Published private(set) var mutatingIDs: Set<UUID> = []
+    @Published private(set) var canRetry = false
     private var subscriptions = Set<AnyCancellable>()
 
-    init(store: BackendStore, reference: JourneyFolder.MemberReference) {
-        bind(store: store, reference: reference)
+    init(store: BackendStore, reference: JourneyFolder.MemberReference, memoryID: UUID? = nil) {
+        bind(store: store, reference: reference, memoryID: memoryID)
     }
 
-    func bind(store: BackendStore, reference: JourneyFolder.MemberReference) {
+    func bind(store: BackendStore, reference: JourneyFolder.MemberReference, memoryID: UUID? = nil) {
         subscriptions.removeAll()
-        store.manageableMemoriesPublisher(for: reference)
+        store.manageableMemoriesPublisher(for: reference, memoryID: memoryID)
             .sink { [weak self] memories in
                 guard let self else { return }
                 self.memories = memories
                 updateAvailability(publishing: Set(store.pendingPublications.keys), mutating: store.pendingMemoryMutations)
             }
             .store(in: &subscriptions)
+        if let memoryID {
+            store.$pendingPublications.map { statuses -> Bool in
+                if case .failed? = statuses[memoryID] { return true }
+                return false
+            }
+            .removeDuplicates().sink { [weak self] retry in
+                guard let self, self.canRetry != retry else { return }
+                self.canRetry = retry
+            }.store(in: &subscriptions)
+        } else if canRetry { canRetry = false }
         store.$pendingPublications.map { Set($0.keys) }.removeDuplicates()
             .sink { [weak self] in
                 self?.updateAvailability(publishing: $0, mutating: store.pendingMemoryMutations)
@@ -135,15 +164,17 @@ final class BackendPostActionState: ObservableObject {
 private struct ConnectedPostActions: ViewModifier {
     let store: BackendStore
     let reference: JourneyFolder.MemberReference
+    let memoryID: UUID?
     @StateObject private var actionState: BackendPostActionState
     @State private var pendingAction: PostAction?
     @State private var errorMessage: String?
     @State private var editingMemory: BackendMemory?
 
-    init(store: BackendStore, reference: JourneyFolder.MemberReference) {
+    init(store: BackendStore, reference: JourneyFolder.MemberReference, memoryID: UUID?) {
         self.store = store
         self.reference = reference
-        _actionState = StateObject(wrappedValue: BackendPostActionState(store: store, reference: reference))
+        self.memoryID = memoryID
+        _actionState = StateObject(wrappedValue: BackendPostActionState(store: store, reference: reference, memoryID: memoryID))
     }
 
     private struct PostAction {
@@ -153,7 +184,7 @@ private struct ConnectedPostActions: ViewModifier {
         var buttonTitle: String { deletes ? "Delete post" : "Make private" }
         var message: String {
             if deletes {
-                return "This permanently deletes this post from MyMap and the shared map. Other check-ins at this place are kept."
+                return "This permanently deletes this post from your map and the shared map. Other check-ins at this place are kept."
             }
             return "Only you will be able to access this post. It leaves the shared map and your public profile. This does not change other check-ins at this place."
         }
@@ -164,7 +195,10 @@ private struct ConnectedPostActions: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onChangeCompat(of: reference) { newReference in
-                actionState.bind(store: store, reference: newReference)
+                actionState.bind(store: store, reference: newReference, memoryID: memoryID)
+            }
+            .onChangeCompat(of: memoryID) { newID in
+                actionState.bind(store: store, reference: reference, memoryID: newID)
             }
             .contextMenu {
                 if memories.count == 1, let memory = memories.first {
@@ -178,6 +212,23 @@ private struct ConnectedPostActions: ViewModifier {
                                   systemImage: memory.visibility == "public" ? "globe" : "lock")
                         }
                     }
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if let memoryID, actionState.canRetry {
+                    Button {
+                        store.retryPendingPublications(id: memoryID)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .frame(width: 30, height: 30)
+                            .background(.regularMaterial, in: Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Retry publication")
                 }
             }
             .background {
@@ -196,7 +247,8 @@ private struct ConnectedPostActions: ViewModifier {
             .frame(width: 0, height: 0)
             .sheet(isPresented: Binding(get: { editingMemory != nil }, set: { if !$0 { editingMemory = nil } })) {
                 if let memory = editingMemory {
-                    BackendCaptionEditor(store: store, memory: memory, onSaved: { _ in })
+                    if memory.kind == "poi" { CheckInEditor(store: store, memoryID: memory.id) }
+                    else { BackendCaptionEditor(store: store, memory: memory, onSaved: { _ in }) }
                 }
             }
             .confirmationDialog(pendingAction?.title ?? "Post", isPresented: Binding(
@@ -227,6 +279,10 @@ private struct ConnectedPostActions: ViewModifier {
 
     @ViewBuilder
     private func actions(for memory: BackendMemory) -> some View {
+        if memory.kind == "poi" {
+            Button("Edit check-in", systemImage: "pencil") { editingMemory = memory }
+                .disabled(actionState.publishingIDs.contains(memory.id) || actionState.mutatingIDs.contains(memory.id))
+        }
         if memory.kind == "reel" {
             Button("Edit caption", systemImage: "pencil") { editingMemory = memory }
                 .disabled(actionState.publishingIDs.contains(memory.id) || actionState.mutatingIDs.contains(memory.id))
@@ -236,7 +292,7 @@ private struct ConnectedPostActions: ViewModifier {
         } else if memory.moderationStatus == "rejected" {
             Text("Not approved for sharing")
         }
-        if memory.visibility == "public" {
+        if memory.visibility == "public" && (memory.kind != "poi" || memory.editRevision == nil) {
             Button("Make private", systemImage: "lock") {
                 pendingAction = PostAction(memory: memory, deletes: false)
             }

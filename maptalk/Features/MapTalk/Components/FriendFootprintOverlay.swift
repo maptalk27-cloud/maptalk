@@ -128,7 +128,7 @@ enum FriendFootprintDensityStyle: Equatable {
     /// Compact history stays deliberately simple. Density is expressed by
     /// sampling, not by shrinking markers until they become visual noise.
     var compactMarkerSize: CGFloat {
-        12
+        HomePOIMarkerMetrics.footprint(isExpanded: false, isSelected: false).bodySize
     }
 
     var compactMarkerOpacity: Double {
@@ -1593,7 +1593,7 @@ private struct FriendVisitedPlaceMarker: View {
                         Color.white.opacity(isSelected ? 0.92 : 0.62),
                         lineWidth: isSelected ? 1.8 : 1.2
                     )
-                    .frame(width: markerSize + 5, height: markerSize + 5)
+                    .frame(width: metrics.ringSize, height: metrics.ringSize)
 
                 RoundedDiamond(cornerRadius: isSelected ? 4.5 : 4)
                     .fill(markerGradient)
@@ -1609,8 +1609,8 @@ private struct FriendVisitedPlaceMarker: View {
                     .shadow(color: .black.opacity(0.2), radius: 1, y: 0.5)
             }
 
-            if friendCount > 1 {
-                Text(friendCount > 9 ? "9+" : "\(friendCount)")
+            if let badge = metrics.peopleBadge(friendCount) {
+                Text(verbatim: badge)
                     .font(.system(size: 8.5, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                     .frame(minWidth: 15, minHeight: 15)
@@ -1643,9 +1643,8 @@ private struct FriendVisitedPlaceMarker: View {
         .frame(width: size, height: size)
     }
 
-    private var markerSize: CGFloat {
-        isSelected ? 32 : 28
-    }
+    private var metrics: HomePOIMarkerMetrics { .footprint(isExpanded: isExpanded, isSelected: isSelected) }
+    private var markerSize: CGFloat { metrics.bodySize }
 
     private var showsDetail: Bool {
         isExpanded || isSelected

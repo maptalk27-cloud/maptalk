@@ -477,10 +477,8 @@ final class PrivateHighlightsUITests: XCTestCase {
     private func launchMyMap() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        app.launch()
-        let tab = app.tabBars.buttons["MyMap"]
-        XCTAssertTrue(tab.waitForExistence(timeout: 5))
-        tab.tap()
+        app.launchArchiveComponentHarness()
+        app.enterArchiveComponentHarness()
         XCTAssertTrue(app.buttons["mymap.highlights-new"].waitForExistence(timeout: 5))
         return app
     }
@@ -611,7 +609,7 @@ final class PrivateHighlightsUITests: XCTestCase {
         XCTAssertTrue(delete.waitForExistence(timeout: 3))
         delete.tap()
         XCTAssertTrue(app.buttons["Delete highlight"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.staticTexts["The original POIs and Reels will stay in MyMap."].exists)
+        XCTAssertTrue(app.staticTexts["Your original check-ins and posts will stay in your profile."].exists)
     }
 
     @MainActor

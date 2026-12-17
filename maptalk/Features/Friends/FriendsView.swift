@@ -1,17 +1,33 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var chatSurfaceActive = true
+}
+
 struct FriendsView: View {
     private static let searchRevealHeight: CGFloat = 54
     private static let chatListStartID = "chats.list-start"
 
     @StateObject var viewModel: FriendsViewModel
-    @State private var composerDestination: ComposerDestination?
+    let isTabActive: Bool
+    @Binding private var linkedPeer: User?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showsFriends = false
     @State private var selectedChatUser: User?
     @State private var didPositionChatList = false
+    @State private var hasFriendRequests = false
     @FocusState private var isSearchFocused: Bool
 
-    init(viewModel: @autoclosure @escaping () -> FriendsViewModel) {
+    init(viewModel: @autoclosure @escaping () -> FriendsViewModel, isTabActive: Bool = true,
+         linkedPeer: Binding<User?> = .constant(nil)) {
         _viewModel = StateObject(wrappedValue: viewModel())
+        self.isTabActive = isTabActive
+        _linkedPeer = linkedPeer
+    }
+
+    private var shouldRefreshInbox: Bool {
+        viewModel.usesBackend && isTabActive && scenePhase == .active
+            && selectedChatUser == nil && !showsFriends
     }
 
     var body: some View {
@@ -41,42 +57,9 @@ struct FriendsView: View {
                                     }
                                 }
 
-                            LazyVStack(alignment: .leading, spacing: 14) {
-                                if viewModel.isLoading { ProgressView().frame(maxWidth: .infinity) }
-                                if let issue = viewModel.issue {
-                                    Text(issue)
-                                        .font(.footnote)
-                                        .foregroundStyle(.secondary)
-                                    Button("Try again") { Task { await viewModel.loadConversations() } }
-                                        .disabled(viewModel.isLoading)
-                                }
-                                if viewModel.filteredConversations.isEmpty == false {
-                                    conversationsCard
-                                }
-
-                                if viewModel.hasMoreConversations {
-                                    Button("Load older chats") {
-                                        Task { await viewModel.loadConversations(more: true) }
-                                    }
-                                    .disabled(viewModel.isLoading)
-                                    .frame(maxWidth: .infinity)
-                                }
-
-                                if viewModel.matchedPeople.isEmpty == false {
-                                    peopleSection
-                                }
-
-                                if viewModel.filteredConversations.isEmpty && viewModel.matchedPeople.isEmpty
-                                    && !viewModel.isLoading && viewModel.issue == nil {
-                                    Text(viewModel.searchText.isEmpty ? "No chats yet." : "No chats or people found.")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 30)
-                                }
-                            }
+                            inbox
                         }
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 20)
                         .frame(
                             minHeight: container.size.height + Self.searchRevealHeight,
                             alignment: .top
@@ -85,101 +68,125 @@ struct FriendsView: View {
                     .scrollDismissesKeyboard(.interactively)
                     .refreshable { await viewModel.loadConversations() }
                     .scrollIndicators(.hidden)
-                    .background(Color(.systemGroupedBackground))
+                    .background(Color(.systemBackground))
                     .opacity(didPositionChatList ? 1 : 0)
                 }
             }
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("Chats")
+            .toolbarTitleDisplayMode(.inlineLarge)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    composeMenu
+                    friendsButton
                 }
             }
-            .toolbarBackground(Color(.systemGroupedBackground), for: .navigationBar)
+            .toolbarBackground(Color(.systemBackground), for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
-            .task { await viewModel.loadConversations() }
+            .task(id: shouldRefreshInbox) {
+                guard shouldRefreshInbox else { return }
+                await viewModel.loadConversations(quiet: !viewModel.conversations.isEmpty)
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(viewModel.issue == nil ? 18 : 45)) }
+                    catch { return }
+                    // Don't repeatedly request the first page while someone's
+                    // paging through older conversations.
+                    if !viewModel.isBrowsingOlderChats { await viewModel.loadConversations(quiet: true) }
+                }
+            }
+            .task(id: shouldRefreshInbox) {
+                // One private, account-scoped check on entry/return. No
+                // directory request or ongoing second polling loop.
+                guard shouldRefreshInbox, let store = viewModel.environment.backend else { return }
+                do {
+                    guard try await store.mutualFriendsAvailable() else {
+                        if !Task.isCancelled { hasFriendRequests = false }
+                        return
+                    }
+                    let incoming = try await store.incomingFriendRequests()
+                    try Task.checkCancellation()
+                    hasFriendRequests = !incoming.isEmpty
+                } catch { if !Task.isCancelled { hasFriendRequests = false } }
+            }
             .navigationDestination(item: $selectedChatUser) { user in
                 ChatThreadView(user: user)
             }
-            .sheet(item: $composerDestination) { destination in
-                ChatPeoplePicker(
-                    destination: destination,
-                    people: viewModel.suggestedPeople
-                ) { user in
-                    composerDestination = nil
-                    DispatchQueue.main.async {
-                        selectedChatUser = user
-                    }
+            .sheet(isPresented: $showsFriends) {
+                if let store = viewModel.environment.backend {
+                    FriendDirectorySheet(store: store, onChat: openChat)
+                        .id(store.user.id)
+                } else {
+                    DemoFriendsSheet(people: PreviewData.sampleFriends, onChat: openChat)
                 }
             }
         }
+        .environment(\.chatSurfaceActive, isTabActive)
+        .onChange(of: isTabActive ? linkedPeer : nil, initial: true) { _, peer in
+            guard let peer else { return }
+            linkedPeer = nil
+            guard let backend = viewModel.environment.backend, backend.canMessage(peer.id) else { return }
+            showsFriends = false
+            isSearchFocused = false
+            selectedChatUser = peer
+        }
     }
 
-    private var conversationsCard: some View {
-        VStack(spacing: 0) {
-            ForEach(
-                Array(viewModel.filteredConversations.enumerated()),
-                id: \.element.id
-            ) { index, conversation in
-                NavigationLink {
-                    ChatThreadView(user: conversation.user)
-                } label: {
-                    HStack(spacing: 8) {
-                        ChatPreviewRow(conversation: conversation)
+    private func openChat(_ user: User) {
+        showsFriends = false
+        DispatchQueue.main.async { selectedChatUser = user }
+    }
 
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
+    private var inbox: some View {
+        let rows = viewModel.filteredConversations
+        let searching = !viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return LazyVStack(spacing: 0) {
+            if let issue = viewModel.issue {
+                VStack(spacing: 8) {
+                    Text(issue).font(.subheadline).foregroundStyle(.secondary)
+                    Button("Try again") { Task { await viewModel.loadConversations() } }
+                        .disabled(viewModel.isLoading)
+                }
+                .padding(.vertical, 16)
+            }
+            if rows.isEmpty {
+                if viewModel.isLoading {
+                    ProgressView().padding(.vertical, 28)
+                } else if viewModel.issue == nil {
+                    VStack(spacing: 10) {
+                        Text(searching ? "No matching chats" : "No conversations yet")
+                            .font(.title3.weight(.semibold))
+                        Text(searching ? "Try a name or a word from your chats." : "Your messages with people you know will appear here.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        if !searching {
+                            Button("Start a conversation") { showsFriends = true }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(.systemBackground))
+                                .padding(.horizontal, 18)
+                                .frame(minHeight: 44)
+                                .background(Color.primary, in: Capsule())
+                                .padding(.top, 6)
+                        }
                     }
+                    .frame(maxWidth: .infinity)
                     .padding(.horizontal, 12)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if index < viewModel.filteredConversations.count - 1 {
-                    Divider()
-                        .padding(.leading, 72)
-                        .padding(.trailing, 12)
+                    .padding(.top, 64)
                 }
             }
-        }
-        .background(
-            Color(.secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-        )
-    }
-
-    private var peopleSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("People")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-
-            VStack(spacing: 0) {
-                ForEach(
-                    Array(viewModel.matchedPeople.enumerated()),
-                    id: \.element.id
-                ) { index, user in
-                    Button {
-                        selectedChatUser = user
-                    } label: {
-                        PersonSearchRow(user: user, actionTitle: "Chat")
-                            .padding(.horizontal, 12)
+            ForEach(rows) { row in
+                VStack(spacing: 0) {
+                    Button { isSearchFocused = false; selectedChatUser = row.user } label: {
+                        ChatPreviewRow(conversation: row)
                     }
                     .buttonStyle(.plain)
-
-                    if index < viewModel.matchedPeople.count - 1 {
-                        Divider()
-                            .padding(.leading, 66)
-                            .padding(.trailing, 12)
-                    }
+                    if row.id != rows.last?.id { Divider().padding(.leading, 62) }
                 }
             }
-            .background(
-                Color(.secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-            )
+            if viewModel.hasMoreConversations {
+                Button("Load older chats") { Task { await viewModel.loadConversations(more: true) } }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(minHeight: 44)
+                    .disabled(viewModel.isLoading)
+            }
         }
     }
 
@@ -189,7 +196,7 @@ struct FriendsView: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
 
-            TextField("Search chats or people", text: $viewModel.searchText)
+            TextField("Search chats", text: $viewModel.searchText)
                 .font(.subheadline)
                 .focused($isSearchFocused)
                 .submitLabel(.search)
@@ -217,48 +224,26 @@ struct FriendsView: View {
         .frame(height: Self.searchRevealHeight)
     }
 
-    private var composeMenu: some View {
-        Menu {
-            Button {
-                composerDestination = .newChat
-            } label: {
-                Label("New chat", systemImage: "square.and.pencil")
-            }
-
-            if !viewModel.usesBackend {
-                Button {
-                    composerDestination = .addFriend
-                } label: {
-                    Label("Add friend", systemImage: "person.badge.plus")
+    private var friendsButton: some View {
+        Button {
+            isSearchFocused = false
+            showsFriends = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "person.2").accessibilityHidden(true)
+                Text("Friends")
+                if hasFriendRequests {
+                    Circle().fill(.primary).frame(width: 6, height: 6)
                 }
             }
-        } label: {
-            Image(systemName: "square.and.pencil")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .frame(width: 38, height: 38)
-                .background(
-                    Color(.secondarySystemBackground),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
+            .font(.subheadline.weight(.medium))
+            .padding(.horizontal, 4)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .tint(.black)
-        .accessibilityLabel("Start a chat")
-    }
-}
-
-private enum ComposerDestination: String, Identifiable {
-    case newChat
-    case addFriend
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .newChat: return "New chat"
-        case .addFriend: return "Add friend"
-        }
+        .tint(.primary)
+        .accessibilityLabel(hasFriendRequests ? "Friends, pending requests" : "Friends")
+        .accessibilityIdentifier("chats.friends")
     }
 }
 
@@ -266,64 +251,34 @@ private struct ChatPreviewRow: View {
     let conversation: ChatPreview
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             ChatAvatar(user: conversation.user, size: 48)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(conversation.user.handle)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                Text(conversation.lastMessage)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 8)
-
-            VStack(alignment: .trailing, spacing: 8) {
-                Text(conversation.shortTimestamp)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-
-                if conversation.unreadCount > 0 {
-                    Text(conversation.unreadCount.formatted())
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.white)
-                        .frame(minWidth: 17, minHeight: 17)
-                        .background(Color.black, in: Circle())
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(conversation.user.handle)
+                        .font(.body.weight(.semibold)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Text(conversation.shortTimestamp)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                HStack(spacing: 8) {
+                    Text(conversation.lastMessage)
+                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if conversation.unreadCount > 0 {
+                        Circle().fill(.primary).frame(width: 8, height: 8)
+                            .accessibilityLabel("\(conversation.unreadCount) unread")
+                    }
                 }
             }
         }
-        .padding(.vertical, 7)
+        .padding(.vertical, 12)
         .contentShape(Rectangle())
     }
 }
 
-private struct PersonSearchRow: View {
-    let user: User
-    let actionTitle: String
-
-    var body: some View {
-        HStack(spacing: 12) {
-            ChatAvatar(user: user, size: 42)
-            Text(user.handle)
-                .font(.headline)
-                .foregroundStyle(.primary)
-            Spacer()
-            Text(actionTitle)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-        }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-    }
-}
-
-private struct ChatAvatar: View {
+struct ChatAvatar: View {
     let user: User
     let size: CGFloat
 
@@ -346,84 +301,46 @@ private struct ChatAvatar: View {
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
-        .overlay {
-            Circle()
-                .stroke(Color(.separator).opacity(0.45), lineWidth: 1)
-        }
+        .accessibilityHidden(true)
     }
 
     private var fallback: some View {
-        Text(String(user.handle.prefix(2)).uppercased())
-            .font(.caption.weight(.bold))
+        Text(String(user.handle.trimmingCharacters(in: CharacterSet(charactersIn: "@")).prefix(2)).uppercased())
+            .font(.system(size: size * 0.34, weight: .semibold))
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.secondarySystemBackground))
     }
 }
 
-private struct ChatPeoplePicker: View {
+// Demo uses fixture friends only. A past chat alone never implies friendship.
+private struct DemoFriendsSheet: View {
     @Environment(\.dismiss) private var dismiss
-
-    let destination: ComposerDestination
     let people: [User]
-    let onStartChat: (User) -> Void
-
-    @State private var searchText = ""
-    @State private var addedFriendIDs: Set<UUID> = []
-
-    private var filteredPeople: [User] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard query.isEmpty == false else { return people }
-        return people.filter { $0.handle.localizedCaseInsensitiveContains(query) }
-    }
+    let onChat: (User) -> Void
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("Suggested") {
-                    ForEach(filteredPeople) { user in
-                        Button {
-                            select(user)
-                        } label: {
-                            PersonSearchRow(
-                                user: user,
-                                actionTitle: actionTitle(for: user)
-                            )
-                        }
-                        .buttonStyle(.plain)
+            List(people) { person in
+                Button { onChat(person) } label: {
+                    HStack(spacing: 14) {
+                        ChatAvatar(user: person, size: 44)
+                        Text(person.handle).font(.body.weight(.medium))
+                        Spacer()
                     }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
-            .listStyle(.insetGrouped)
-            .navigationTitle(destination.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $searchText, prompt: "Search people")
+            .listStyle(.plain)
+            .navigationTitle("Friends")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") {
-                        dismiss()
-                    }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Close", systemImage: "xmark") { dismiss() }
+                        .labelStyle(.iconOnly)
                 }
             }
-        }
-    }
-
-    private func actionTitle(for user: User) -> String {
-        switch destination {
-        case .newChat:
-            return "Chat"
-        case .addFriend:
-            return addedFriendIDs.contains(user.id) ? "Added" : "Add"
-        }
-    }
-
-    private func select(_ user: User) {
-        switch destination {
-        case .newChat:
-            dismiss()
-            onStartChat(user)
-        case .addFriend:
-            addedFriendIDs.insert(user.id)
         }
     }
 }

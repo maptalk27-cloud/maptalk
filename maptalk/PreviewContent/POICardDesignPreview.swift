@@ -533,7 +533,6 @@ struct POICardDesignPreview: View {
             showsVisitExpression: focusesOnFriend && context == .instant,
             showsPersonalVisitCount: focusesOnFriend && context == .instant,
             showsHeaderTimestamp: !(focusesOnFriend && context == .instant),
-            placeAuthors: mapPlaceAuthors(pages),
             allowsPOIMediaLightbox: !(focusesOnFriend && context == .instant),
             mediaDecoration: previewMediaDecoration)
             .environment(\.experienceLiveMediaHydrationEnabled, false)
@@ -542,15 +541,6 @@ struct POICardDesignPreview: View {
             .environment(\.experiencePOIRecentSharersVisible, usesOriginalPresentation)
             .environment(\.experiencePOIPlaybackActions,
                 design != .original ? playbackActions(for: current) : nil)
-    }
-
-    private func mapPlaceAuthors(_ pages: [FriendStoryPage]) -> [User] {
-        guard design == .inCard, context == .instant, scopedPlaceID != nil else { return [] }
-        var seen = Set<UUID>()
-        return pages.compactMap { page in
-            guard seen.insert(page.authorID).inserted else { return nil }
-            return originalUserProvider(page.authorID)
-        }
     }
 
     private var previewMediaDecoration: ((RatedPOI.Media) -> AnyView)? {
@@ -697,14 +687,12 @@ struct POICardDesignPreview: View {
 
     private func openMapPlace(_ id: UUID) {
         presentation.perform(in: .personStory) {
-            guard let place = fixtures.first(where: { $0.id == id }) else { return }
+            guard fixtures.contains(where: { $0.id == id }) else { return }
             resetBrowsing()
             scopedPlaceID = id
-            let cutoff = referenceDate.addingTimeInterval(-StoryReadKeys.freshWindow)
-            let hasRecentVisit = place.checkIns.contains { $0.activityDate > cutoff }
-            context = design == .inCard && hasRecentVisit ? .instant : .overview
-            // Map entry starts at the newest visit. History remains behind the
-            // place heading; opening an old place never invents a fresh story.
+            // Every map pin opens the same place overview, independent of how
+            // many people visited recently. Person stories remain their own flow.
+            context = .overview
             sliceIndex = 0
             presentation.poi.presentNewContent()
         }
@@ -955,22 +943,7 @@ struct POICardDesignPreview: View {
     }
 
     private func contributors(_ place: RatedPOI) -> [ExperienceDetailView.POIStoryContributor] {
-        place.checkInPeople().map { person in
-            .init(id: person.userID, userId: person.userID, user: originalUserProvider(person.userID),
-                  items: person.checkIns.flatMap { visit -> [ExperienceDetailView.POIStoryContributor.Item] in
-                      // Location-only fixtures remain playable without borrowing
-                      // an older visit's photo or dropping the person entirely.
-                      if visit.media.isEmpty {
-                          return [.init(id: visit.id,
-                              media: .init(id: visit.id, content: .emoji("📍")),
-                              timestamp: visit.activityDate, readKey: "preview-\(visit.id)-location")]
-                      }
-                      return visit.media.map { media in
-                          .init(id: media.id, media: mediaItem(media), timestamp: visit.activityDate,
-                                readKey: "preview-\(visit.id)-\(media.id)")
-                      }
-                  }, mostRecent: person.latest.activityDate)
-        }
+        POIPlaceHistoryPresentation.contributors(for: place, userProvider: originalUserProvider)
     }
 
     private func personName(_ id: UUID) -> String {

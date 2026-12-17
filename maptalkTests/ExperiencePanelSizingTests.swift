@@ -9,6 +9,37 @@ import UIKit
 @Suite(.serialized)
 struct ExperiencePanelSizingTests {
     @Test(.timeLimit(.minutes(1)))
+    func bubblePickerVisitVideoStartsWithoutASecondTap() async throws {
+        let url = try #require(Bundle.main.url(forResource: "istockphoto-1467181036-640_adpp_is", withExtension: "mp4")
+            ?? Bundle.main.url(forResource: "istockphoto-1467181036-640_adpp_is", withExtension: "mp4", subdirectory: "Mock"))
+        var place = try #require(PreviewData.sampleRatedPOIs.first)
+        let visit = RatedPOI.CheckIn(userId: UUID(), media: [.init(kind: .video(url: url, poster: nil))])
+        place.checkIns = [visit]
+        place.media = visit.media
+        let card = MapExperienceCapsule(pager: .init(items: [.init(id: visit.id, mode: .poi(place), previewVisit: visit)]),
+            selection: .constant(visit.id), isExpanded: false, usesClassicPostPreview: true, usesUpdatedPOIStyle: true)
+            .environment(\.experienceLiveMediaHydrationEnabled, false)
+            .environment(\.scenePhase, .active)
+        let host = UIHostingController(rootView: card)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 320)
+        window.rootViewController = host
+        window.isHidden = false
+        host.view.layoutIfNeeded()
+        defer { window.isHidden = true; window.rootViewController = nil; window.windowScene = nil }
+        let clock = SuspendingClock()
+        let deadline = clock.now.advanced(by: .seconds(8))
+        while clock.now < deadline {
+            if players(in: host.view).contains(where: { $0.timeControlStatus == .playing && $0.currentTime().seconds > 0.15 }) { return }
+            try await clock.sleep(for: .milliseconds(100))
+        }
+        let states = players(in: host.view).map { "rate=\($0.rate), status=\($0.timeControlStatus.rawValue), time=\($0.currentTime().seconds), error=\(String(describing: $0.currentItem?.error))" }
+        Issue.record("No selected video advanced on the compact visit card without tapping: \(states)")
+    }
+
+    @Test(.timeLimit(.minutes(1)))
     func resizingExpandedPanelKeepsItsVideoPlayer() async throws {
         let source = try await VideoTestFixture.makeVideo(duration: 10)
         defer { try? FileManager.default.removeItem(at: source) }

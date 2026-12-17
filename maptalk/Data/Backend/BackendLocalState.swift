@@ -61,6 +61,8 @@ nonisolated struct BackendLocalState: Codable, Sendable {
     var queued: [QueuedPublication] = []
     var deleted: Set<UUID> = []
     var privateOverrides: [BackendMemory] = []
+    /// Explicit archive hides aren't public-feed tombstones.
+    var organizerHiddenPostIDs: Set<UUID>? = nil
     var blocked: Set<UUID> = []
     // Missing in older caches. These are map-only negative lookups, not post
     // tombstones: a successful fresh public read can make an ID eligible again.
@@ -74,6 +76,7 @@ nonisolated struct BackendLocalState: Codable, Sendable {
     var poiFeedbackQueue: [QueuedPOIFeedback]? = nil
     var supportsPOIFeedback: Bool? = nil
     var supportsPOICustomFeelings: Bool? = nil
+    var supportsRoadVideos: Bool? = nil
 }
 
 nonisolated struct QueuedPOIFeedback: Codable, Sendable, Identifiable {
