@@ -278,7 +278,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         draft.caption = "A long afternoon by the water."
         context.editor.update(draft)
         XCTAssertFalse(profile.ownerPostGrid.contains { $0.post?.id == draft.id })
-        try await context.editor.setPostAudience(.privateOnly, id: draft.id, current: .privateOnly, fromProfile: false, in: environment)
+        try await context.editor.publish(draft.id, to: .privateOnly, in: environment)
         context.editor.close()
         let row = try XCTUnwrap(profile.ownerPostGrid.first { $0.post?.id == draft.id })
         XCTAssertEqual(row.title, "Trip diary")
@@ -340,7 +340,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         notebook.commitPendingEdits()
         XCTAssertFalse(profile.entries.contains { $0.post?.id == id })
         XCTAssertTrue(notebook.mapObservation.snapshot.recordIDs.contains(id))
-        try await notebook.setPostAudience(.privateOnly, id: id, current: .privateOnly, fromProfile: false, in: environment)
+        try await notebook.publish(id, to: .privateOnly, in: environment)
         let rows = profile.entries.filter { $0.post?.id == id }
         XCTAssertEqual(rows.count, 1)
         XCTAssertEqual(rows.first?.title, record.caption)
@@ -380,7 +380,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         edit.caption = "Owner caption"
         edit.photos = [.init(url: URL(fileURLWithPath: "/tmp/mapflick-owner-preview.jpg"))]
         notebook.update(edit)
-        try await notebook.setPostAudience(.privateOnly, id: privateID, current: .privateOnly, fromProfile: false, in: environment)
+        try await notebook.publish(privateID, to: .privateOnly, in: environment)
         notebook.close()
         let rows = source.entries.filter { $0.post?.id == privateID }
         XCTAssertEqual(rows.count, 1)

@@ -64,7 +64,7 @@ struct OwnerPostBubbleReplay: View {
               !backend.privateMapEditorDeletedIDs.contains(selection.parentID) else { return false }
         let parent = backend.ownedMemories[selection.parentID]
         if let parent, parent.ownerId != selection.owner || parent.owner.id != selection.owner ||
-               parent.visibility != "private" || parent.kind != "reel" { return false }
+               (parent.visibility != "private" && (authorImport == nil || !backend.supportsSharedPostEditing)) || parent.kind != "reel" { return false }
         if case .original = selection.source {
             guard retryAllowedIDs?.contains(selection.parentID) != false,
                   let parent, parent.cluster?.id == selection.parentID,

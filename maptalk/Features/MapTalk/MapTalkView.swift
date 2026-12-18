@@ -1272,9 +1272,7 @@ struct MapTalkView: View {
                         store: showsRecordedRoad ? environment.recordedRoads : nil, permitsTap: allowsRoadMemoryTap,
                         layers: layers)
                     nativeMap.mapStyle(mapLayer.mapStyle)
-                    .gesture(postEditor.hold(proxy: mapProxy, frame: geometry.frame(in: .global),
-                        top: geometry.frame(in: .global).minY
-                            + friendFootprintTopExclusion - geometry.safeAreaInsets.top))
+                    .gesture(postEditor.hold(proxy: mapProxy, frame: geometry.frame(in: .global)))
                     .modifier(RecordedRoadInteraction(store: environment.recordedRoads,
                         visible: showsRecordedRoad, permitsTap: allowsRoadMemoryTap, proxy: mapProxy) { road in
                         if environment.recordedRoads.mapPlaybackID == road.id {
@@ -1285,9 +1283,7 @@ struct MapTalkView: View {
                     })
                     .overlay {
                         if usesHomePostMap {
-                            postEditor.overlay(proxy: mapProxy, frame: geometry.frame(in: .global),
-                                top: geometry.frame(in: .global).minY
-                                    + friendFootprintTopExclusion - geometry.safeAreaInsets.top)
+                            postEditor.overlay(proxy: mapProxy, frame: geometry.frame(in: .global))
                                 .onChange(of: canBeginMapPostProbe) { _, allowed in
                                     if !allowed { postEditor.finishEditing() }
                                 }

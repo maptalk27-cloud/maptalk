@@ -1,18 +1,20 @@
 import SwiftUI
 
 /// Keep the gallery's page IDs stable if an upload receipt swaps a local ID
-/// for a server ID. Resolve the bytes against the current, still-private Post.
+/// for a server ID. Resolve the bytes against the same Post and audience.
 struct MapNotebookPhotoSession: Identifiable {
     let id: UUID
     let opening: UUID
+    private let audience: MapEditablePostAudience
     private let photos: [MapEditablePostPhoto]
     let editable: Bool
     let includesVideo: Bool
 
     init?(record: MapEditablePostRecord, opening: UUID, includesVideo: Bool = false, editable: Bool = false) {
         let images = record.photos.filter { includesVideo || !$0.isVideo }
-        guard !record.isPlacementOnly, images.contains(where: { $0.id == opening }) else { return nil }
+        guard editable || !record.isPlacementOnly, images.contains(where: { $0.id == opening }) else { return nil }
         id = record.id
+        audience = record.audience
         self.opening = opening
         self.editable = editable
         self.includesVideo = includesVideo
@@ -20,7 +22,7 @@ struct MapNotebookPhotoSession: Identifiable {
     }
 
     func pages(in record: MapEditablePostRecord?) -> [MapEditablePostPhoto] {
-        guard let record, record.id == id, !record.isPlacementOnly else { return [] }
+        guard let record, record.id == id, record.audience == audience, editable || !record.isPlacementOnly else { return [] }
         var live = record.photos.filter { includesVideo || !$0.isVideo }
         var pages: [MapEditablePostPhoto] = []
         for photo in photos {
@@ -39,6 +41,7 @@ struct MapNotebookPhotoSession: Identifiable {
 
 struct MapNotebookPhotoViewer: View {
     let session: MapNotebookPhotoSession
+    let revision: MapEditablePostRecord?
     @ObservedObject var store: MapPostStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -48,17 +51,19 @@ struct MapNotebookPhotoViewer: View {
     @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.16))) private var pull: CGFloat = 0
     @State private var releasedPull: CGFloat?
 
-    init(session: MapNotebookPhotoSession, store: MapPostStore,
+    init(session: MapNotebookPhotoSession, store: MapPostStore, revision: MapEditablePostRecord? = nil,
          replace: @escaping (UUID) -> Void = { _ in }, remove: @escaping (UUID) -> Void = { _ in }) {
         self.session = session
         self.store = store
+        self.revision = revision
         self.replace = replace
         self.remove = remove
         _selection = State(initialValue: session.opening)
     }
 
     var body: some View {
-        let photos = session.pages(in: store.selectedRecord)
+        let row = revision ?? store.selectedRecord
+        let photos = session.pages(in: row)
         ZStack {
             Color.black.ignoresSafeArea()
             Group {
@@ -78,8 +83,7 @@ struct MapNotebookPhotoViewer: View {
         .contentShape(Rectangle())
         .simultaneousGesture(pullToClose)
         .overlay(alignment: .topLeading) {
-            if session.editable, let row = store.selectedRecord, row.id == session.id,
-               !row.isPlacementOnly, row.audience == .privateOnly,
+            if session.editable, let row, row.id == session.id,
                let shown = photos.first(where: { $0.id == selection }),
                let current = row.photos.first(where: { $0.id == selection || (shown.url.isFileURL && $0.url == shown.url) }) {
                 Menu {

@@ -17,10 +17,12 @@ nonisolated struct BackendPrivatePostEdit: Codable, Sendable {
     var inlineBubbles: [MapPostInlineBubble]? = nil
     var legacyBubbleMemberIds: [UUID]? = nil
     var postCompleted: Bool? = nil
+    /// A precondition, never an instruction to change visibility. Omitted means private only.
+    var expectedAudience: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, expectedRevision, location, locationId, locationName, caption, mediaIds, capturedAt, title, inlineBubbles
-        case legacyBubbleMemberIds, postCompleted
+        case legacyBubbleMemberIds, postCompleted, expectedAudience
     }
 
     func encode(to encoder: Encoder) throws {
@@ -38,6 +40,7 @@ nonisolated struct BackendPrivatePostEdit: Codable, Sendable {
         try values.encodeIfPresent(inlineBubbles, forKey: .inlineBubbles)
         try values.encodeIfPresent(legacyBubbleMemberIds, forKey: .legacyBubbleMemberIds)
         try values.encodeIfPresent(postCompleted, forKey: .postCompleted)
+        try values.encodeIfPresent(expectedAudience, forKey: .expectedAudience)
     }
 }
 

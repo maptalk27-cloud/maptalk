@@ -425,7 +425,6 @@ struct ProfileMapView: View {
 
     private func archiveMap(_ vp: MapCameraViewport, frame: CGRect) -> some View {
         let editor = postEditor
-        let top = frame.minY + 50
         return MapReader { proxy in
             Map(position:$position, interactionModes: ownerPinDrag.isActive ? [] : .all) {
                 if !index.roads.isEmpty {
@@ -451,11 +450,11 @@ struct ProfileMapView: View {
             }
             .mapStyle(.standard(elevation:.flat))
             .mapControls {}
-            .gesture(editor?.hold(proxy: proxy, frame: frame, top: top)
+            .gesture(editor?.hold(proxy: proxy, frame: frame)
                 ?? MapPostCreationLongPress(isEnabled: false, onBegan: { _, _, _ in }))
             .overlay {
                 if let editor {
-                    editor.overlay(proxy: proxy, frame: frame, top: top)
+                    editor.overlay(proxy: proxy, frame: frame)
                     editor.folder
                 }
             }

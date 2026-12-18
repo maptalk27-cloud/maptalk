@@ -54,7 +54,7 @@ struct MapPostOrganizer {
     func liftFromFolder(_ record: MapEditablePostRecord, remainder: MapEditablePostRecord?,
                         at point: CGPoint, in window: UIWindow, sourceFrame: CGRect,
                         targets projectedTargets: [Target],
-                        bounds: CGRect, canvasFrame: CGRect, using mapProxy: MapProxy,
+                        bounds: CGRect, dropSurface: CGRect, using mapProxy: MapProxy,
                         allows: @escaping (CLLocationCoordinate2D) -> Bool) {
         // The tile doesn't recenter under the initial press. Keep the user's
         // actual grab point, even when the finger lands on a corner or caption.
@@ -74,7 +74,7 @@ struct MapPostOrganizer {
             targets: targets, bounds: bounds,
             isCardLift: true, remainingCover: remainder?.mapPinArtwork(usingPlaceName: usesPlaceNames), isFolderLift: true,
             travelBounds: window.bounds.insetBy(dx: 42, dy: 42),
-            folderDropSurface: CGRect(x: canvasFrame.minX, y: bounds.minY, width: canvasFrame.width, height: bounds.height)) { point in
+            folderDropSurface: dropSurface) { point in
                 guard let coordinate = mapProxy.convert(point, from: .global) else { return false }
                 return allows(coordinate)
             }

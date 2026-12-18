@@ -18,7 +18,12 @@ final class MapNotebookExtractToMapUITests: XCTestCase {
     }
 
     @MainActor
-    private func extract(multiPage: Bool, alreadyOrganizing: Bool = true) throws {
+    func testHoldAndPullUpFromBrowsingFolder() throws {
+        try extract(multiPage: false, alreadyOrganizing: false, upward: true)
+    }
+
+    @MainActor
+    private func extract(multiPage: Bool, alreadyOrganizing: Bool = true, upward: Bool = false) throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--map-recommendation-preview", "--map-inline-post-preview",
@@ -53,7 +58,7 @@ final class MapNotebookExtractToMapUITests: XCTestCase {
         // cover past the glass to exposed map, clear of both pins and tab bar.
         let start = tile.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.36))
         let end = app.coordinate(withNormalizedOffset: .zero).withOffset(.init(
-            dx: start.screenPoint.x - app.frame.minX, dy: app.frame.height * 0.77))
+            dx: start.screenPoint.x - app.frame.minX, dy: app.frame.height * (upward ? 0.22 : 0.77)))
         start.press(forDuration: alreadyOrganizing ? 0.04 : 0.33, thenDragTo: end,
                     withVelocity: .fast, thenHoldForDuration: 0.1)
 
@@ -67,7 +72,7 @@ final class MapNotebookExtractToMapUITests: XCTestCase {
         else { XCTAssertEqual(remaining.label, "Boardwalk") }
         XCTAssertEqual(separate.frame.midX, end.screenPoint.x, accuracy: 15)
         XCTAssertEqual(separate.frame.maxY, end.screenPoint.y, accuracy: 55)
-        XCTAssertGreaterThan(separate.frame.midY - sourceRect.midY, 40)
+        XCTAssertGreaterThan((separate.frame.midY - sourceRect.midY) * (upward ? -1 : 1), 40)
         XCTAssertTrue(done.exists)
     }
 }

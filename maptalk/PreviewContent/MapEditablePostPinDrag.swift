@@ -119,29 +119,26 @@ final class MapEditablePostPinDrag {
         if isFolderLift && !hasExitedNotebookFolder {
             // Until the finger crosses the glass edge this is only a pickup.
             // Once the glass is gone its previous rectangle is just map.
-            if !sourceFolderFrame.isEmpty && sourceFolderFrame.insetBy(dx: -4, dy: -4).contains(finger) {
+            if !movedFinger || sourceFolderFrame.insetBy(dx: -4, dy: -4).contains(finger) {
                 tip = Self.clamp(proposed, to: travelBounds)
                 target = nil
                 canDrop = false
                 hasMoved = movedFinger
-            return
+                return
             }
             hasExitedNotebookFolder = true
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
         }
-        // An extracted card must travel out of its sheet first. This is a
-        // preview, not a new map coordinate; releasing here returns it intact.
-        // The exposed side gutter may be narrower than the thumbnail's inset.
-        // A finger on visible map can drop there; keep the pin itself on-screen.
-        // The header, tab bar and geographic eligibility rules are unchanged.
-        let sideDrop = hasExitedNotebookFolder && folderDropSurface.contains(finger)
-            && (bounds.minY..<bounds.maxY).contains(proposed.y)
-            && (proposed.x < bounds.minX || proposed.x >= bounds.maxX)
-        if isCardLift && !bounds.contains(proposed) && !sideDrop {
+        // A folder tile leaves through any edge. Test the finger against exposed
+        // map, then clamp the artwork independently of where it was grabbed.
+        let onMap = isFolderLift && !folderDropSurface.isEmpty
+            ? folderDropSurface.contains(finger) : bounds.contains(proposed)
+        if isCardLift && !onMap {
             tip = Self.clamp(proposed, to: travelBounds)
             target = nil
             canDrop = false
             hasMoved = movedFinger
-                return
+            return
         }
         let screenTip = Self.clamp(proposed, to: bounds)
         // Eight points distinguish a tap/drop, not when the artwork begins

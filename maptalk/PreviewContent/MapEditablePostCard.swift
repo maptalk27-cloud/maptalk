@@ -94,7 +94,7 @@ struct MapEditablePostCard: View {
     private var isTyping: Bool { focusedField != nil || inlineCaptionFocus != nil }
 
     private func usesInlineEditor(_ record: MapEditablePostRecord) -> Bool {
-        return record.hasAttachedBubble != true && (store.supportsInlinePostBubbles || record.inlineBubbles?.isEmpty == false)
+        return record.hasAttachedBubble != true && (notebook.supportsInlinePostBubbles || record.inlineBubbles?.isEmpty == false)
     }
 
     private func setEditorFocus(_ field: Field?) {
@@ -122,6 +122,8 @@ struct MapEditablePostCard: View {
     }
 
     private var isCardLiftActive: Bool { drag?.isCardLift == true }
+    // MyMap's layout rows are for paging only. All owner actions use the original notebook.
+    private var notebook: MapPostStore { managesOriginals ? environment.mapPostNotebook : store }
     private var allowsContentEditing: Bool { originalProvider == nil && drag?.isEditingMap != true }
     private var visibleRecords: [MapEditablePostRecord] {
         if let orderedPosts { return orderedPosts }
@@ -132,9 +134,8 @@ struct MapEditablePostCard: View {
                                             selectedID: store.selectedID, retained: publishedHere)
     }
     private func canEditContent(_ record: MapEditablePostRecord) -> Bool {
-        if pendingEdit?.id == record.id {
-            return environment.backend == nil || (record.audience == .privateOnly && !record.isPlacementOnly)
-        }
+        // MyMap edits an owner revision. Placement-only applies to background map writes, not this editor.
+        if pendingEdit?.id == record.id { return true }
         return allowsContentEditing && !record.isPlacementOnly && record.audience == .privateOnly
             && (record.hasAttachedBubble != true || store.canShareOriginalBubble(record))
             && (store.publicationAudience(for: record) ?? .privateOnly) == .privateOnly
@@ -176,7 +177,7 @@ struct MapEditablePostCard: View {
                   field == .title(row.id) || field == .place(row.id) else { return }
             onExpand()
         }
-        .task { await store.preparePublicationActionsIfNeeded() }
+        .task { await notebook.preparePublicationActionsIfNeeded() }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
             keyboardVisible = true
         }
@@ -289,7 +290,7 @@ struct MapEditablePostCard: View {
                 chooseMedia(recordID: next.record, replacing: next.photo)
             }
         }) { session in
-            MapNotebookPhotoViewer(session: session, store: store, replace: { media in
+            MapNotebookPhotoViewer(session: session, store: store, revision: pendingEdit, replace: { media in
                 viewerReplacement = (session.id, media); photoSession = nil
             }, remove: { media in
                 guard let row = editableRow(session.id), store.selectedID == session.id else { return }
@@ -308,7 +309,6 @@ struct MapEditablePostCard: View {
     private func deleteOriginal(_ id: UUID) async throws {
         guard let selected = store.selectedRecord, selected.id == id,
               managesOriginals || allowsContentEditing else { throw CancellationError() }
-        let notebook = managesOriginals ? environment.mapPostNotebook : store
         var target = selected
         if managesOriginals {
             guard let original = originalProvider?(id) else { throw CancellationError() }
@@ -471,10 +471,11 @@ struct MapEditablePostCard: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 if editing {
-                    if store.supportsEntryTitle { notebookTitleField(row, albumStyle: true) } else { placeField(row, albumStyle: true) }
+                    if notebook.supportsEntryTitle { notebookTitleField(row, albumStyle: true) } else { placeField(row, albumStyle: true) }
                 } else { Text(row.title ?? row.placeName).font(.title3.weight(.semibold)).lineLimit(1) }
                 Spacer(minLength: 0)
                 if pendingEdit?.id == row.id {
+                    if row.audience == .privateOnly { PostPrivateLock() }
                     Button(action: saveRevision) {
                         Image(systemName: "checkmark").font(.body.weight(.semibold))
                             .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -492,7 +493,7 @@ struct MapEditablePostCard: View {
             .frame(minHeight: 44).padding(.horizontal, 16).padding(.top, 8)
             .gesture(readerLift(for: row))
             PostAlbumNotebookContent(count: photos.count, editing: editing, expanded: isExpanded, text: caption ?? "") {
-                albumCaption(row, text: caption, editing: editing || pendingEdit?.id == row.id)
+                albumCaption(row, text: caption, editing: editing)
             } grid: { n, side, append in
                 albumGrid(row, photos: photos, n: n, side: side, append: append, editing: editing)
             } footer: {
@@ -515,7 +516,9 @@ struct MapEditablePostCard: View {
     }
 
     @ViewBuilder private func albumCaption(_ row: MapEditablePostRecord, text: String?, editing: Bool) -> some View {
-        if editing && isExpanded && (inlineCaptionFocus == row.id || focusedField == .caption(row.id)) {
+        // Keep the editor mounted so a tap can place the cursor even after
+        // switching to the title or dismissing the keyboard.
+        if editing && isExpanded {
             captionField(row, albumStyle: true)
             if let issue = PrivatePostTextIssue.issue(in: row) { Text(issue.localizedDescription).font(.caption) }
         } else if editing {
@@ -783,7 +786,7 @@ struct MapEditablePostCard: View {
                 .environment(\.classicOwnerPostReader, post.id)
                 .environment(\.allowsPostManagementMenu, false)
                 .environment(\.postCompactViewportSize, canvas)
-                .environment(\.postOwnerMenuGutter, audience == nil ? 0 : (managesOriginals ? 44 : audienceMenuGutter))
+                .environment(\.postOwnerMenuGutter, audience == nil ? 0 : (managesOriginals && audience != .privateOnly ? 44 : audienceMenuGutter))
                 .environment(\.friendStoryPlaybackEnabled, store.selectedID == record.id && !isCardLiftActive)
                 .background(ExperiencePagerVerticalBounceGuard())
                 .mapNotebookPublishedPickup(readerLift(for: record), organizing: drag?.isEditingMap == true)
@@ -918,23 +921,23 @@ struct MapEditablePostCard: View {
 
     private func publicationMenu(_ record: MapEditablePostRecord, audience: MapEditablePostAudience,
                                  overVideo: Bool = false) -> some View {
-        let notebook = managesOriginals ? environment.mapPostNotebook : store
         let demo = managesOriginals && environment.backend == nil
-        let canRevise = managesOriginals && (demo || audience == .privateOnly || record.inlineBubbles?.isEmpty != false)
+        let source = managesOriginals && !demo ? notebook.records.first { $0.id == record.id } : record
         let canDelete = managesOriginals || (!store.isTransientDraft(record.id) &&
             (record.isPlacementOnly || store.canDeleteEntry(record.id)))
         return MapPostPublicationMenu(audience: audience, overVideo: overVideo,
             canPublish: !managesOriginals && record.isDraft && audience == .privateOnly,
-            supportsFriends: demo || (notebook.supportsFriendsPublication &&
-                (record.hasAttachedBubble != true || notebook.canShareOriginalBubble(record))),
-            edit: canRevise ? {
+            supportsFriends: demo || (notebook.supportsFriendsPublication && source.map {
+                $0.hasAttachedBubble != true || notebook.canShareOriginalBubble($0)
+            } == true),
+            edit: managesOriginals ? {
                 guard let post = originalProvider?(record.id), store.selectedID == record.id else { return }
-                var revision = MapPostStore.layoutRecords([post], at: record.locationID, owner: environment.currentUser.id).first
-                revision?.caption = post.inlineBubbleBody ?? post.albumBody ?? post.message ?? ""
-                if environment.backend != nil, audience == .privateOnly {
-                    revision = notebook.records.first { $0.id == post.id && $0.audience == audience }
+                var revision = source
+                if demo {
+                    revision = MapPostStore.layoutRecords([post], at: record.locationID, owner: environment.currentUser.id).first
+                    revision?.caption = post.inlineBubbleBody ?? post.albumBody ?? post.message ?? ""
                 }
-                guard let revision else { publicationIssue = "Reopen this Post after syncing."; return }
+                guard let revision, revision.audience == audience else { publicationIssue = "Reopen this Post after syncing."; return }
                 editBaseline = revision
                 pendingEdit = revision
                 onExpand()
@@ -961,13 +964,15 @@ struct MapEditablePostCard: View {
         let live = managesOriginals ? originalProvider?(id).map { MapEditablePostAudience($0.visibility) }
             : store.publicationAudience(for: selected)
         guard live == current else { return }
-        let notebook = managesOriginals ? environment.mapPostNotebook : store
         finishAlbumRemoval()
         if !includesOriginalPosts { publishedHere.insert(id) }
         performAction(id) {
-            try await notebook.setPostAudience(next, id: id, current: current,
-                                               fromProfile: managesOriginals, in: environment)
-            if !managesOriginals, store.selectedID == id { close() }
+            if managesOriginals {
+                try await notebook.changeVisibility(id, from: current, to: next, in: environment)
+            } else {
+                try await notebook.publish(id, to: next, in: environment)
+                if store.selectedID == id { close() }
+            }
         }
     }
 
@@ -1008,7 +1013,7 @@ struct MapEditablePostCard: View {
               !store.importingRecordIDs.contains(row.id) else { return }
         if row == baseline { endEditing(); return }
         performAction(row.id) {
-            try await environment.mapPostNotebook.saveRevision(row, original: baseline, in: environment)
+            try await notebook.saveRevision(row, original: baseline, in: environment)
             if pendingEdit?.id == row.id { endEditing() }
         }
     }
@@ -1114,7 +1119,7 @@ struct MapEditablePostCard: View {
     }
 
     private func readableLegacyIDs(_ record: MapEditablePostRecord, editing: Bool) -> [UUID]? {
-        guard record.audience == .privateOnly, record.hasAttachedBubble == true || record.legacyBubbleMemberIDs != nil,
+        guard record.audience == .privateOnly || editing, record.hasAttachedBubble == true || record.legacyBubbleMemberIDs != nil,
               let backend = environment.backend, let original = backend.ownedMemories[record.id],
               original.ownerId == environment.currentUser.id,
               let frozen = backend.readableOwnerLegacyMemberIDs(in: original) else { return nil }
@@ -1127,7 +1132,7 @@ struct MapEditablePostCard: View {
             guard let ids = readableLegacyIDs(record, editing: editing) else { return false }
             return editing || !ids.isEmpty
         }
-        return editing ? store.supportsInlinePostBubbles : record.inlineBubbles?.isEmpty == false
+        return editing ? notebook.supportsInlinePostBubbles : record.inlineBubbles?.isEmpty == false
     }
 
     @ViewBuilder private func notebookBubble(_ record: MapEditablePostRecord, editing: Bool) -> some View {
@@ -1135,7 +1140,7 @@ struct MapEditablePostCard: View {
             legacyBubble(record, editing: editing)
         } else {
             MapPostAuthorBubbleControl(parentID: record.id, parentTitle: record.notebookDisplayTitle, document: inlineDocument(record.id),
-                editing: editing, canChange: editing && canEditContent(record) && store.supportsInlinePostBubbles,
+                editing: editing, canChange: editing && canEditContent(record) && notebook.supportsInlinePostBubbles,
                 dark: palette.colorScheme == .dark, coordinate: record.coordinate, onOpen: { setEditorFocus(nil) })
         }
     }
@@ -1143,7 +1148,7 @@ struct MapEditablePostCard: View {
     @ViewBuilder private func legacyBubble(_ record: MapEditablePostRecord, editing: Bool) -> some View {
         if let ids = readableLegacyIDs(record, editing: editing), let backend = environment.backend,
            let parent = backend.ownedMemories[record.id], parent.ownerId == environment.currentUser.id,
-           parent.visibility == "private", let cluster = parent.cluster, cluster.id == record.id {
+           parent.visibility == record.audience.rawValue, let cluster = parent.cluster, cluster.id == record.id {
             MapOriginalBubbleControl(parentID: record.id, parentTitle: record.notebookDisplayTitle, cluster: cluster, ids: ids, editing: editing,
                                      enabled: canEditContent(record), backend: backend, coordinate: record.coordinate) { updated in
                 guard store.selectedID == record.id, let current = editableRow(record.id),
@@ -1453,6 +1458,7 @@ private struct MapPostPublicationMenu: View {
 
     var body: some View {
         HStack(spacing: 2) {
+            if edit != nil && audience == .privateOnly { PostPrivateLock() }
             if isChanging {
                 ProgressView().controlSize(.small)
             } else {

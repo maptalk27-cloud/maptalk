@@ -79,7 +79,7 @@ struct MapEditablePostRecord: Identifiable, Codable, Equatable {
     var inlineBubbles: [MapPostInlineBubble]? = nil
     /// nil means no editable snapshot membership was authorized. [] is an existing empty Bubble.
     var legacyBubbleMemberIDs: [UUID]? = nil
-    // Legacy private writing has no completion receipt. Visibility alone never finishes it.
+    // Completion is one-way. Private describes the audience, not a return to drafting.
     var postCompleted: Bool? = nil
     var isDraft: Bool { audience == .privateOnly && postCompleted != true }
     var isPublishedMapReference: Bool { audience != .privateOnly }
@@ -431,43 +431,49 @@ final class MapPostStore: ObservableObject {
         return record.audience
     }
 
-    func setPostAudience(_ next: MapEditablePostAudience, id: UUID, current: MapEditablePostAudience,
-                         fromProfile: Bool, in environment: AppEnvironment) async throws {
-        guard accountID == environment.currentUser.id, !isDeletedNotebookEntry(id),
+    func publish(_ id: UUID, to audience: MapEditablePostAudience, in environment: AppEnvironment) async throws {
+        guard accountID == environment.currentUser.id, let row = selectedRecord, row.id == id, row.isDraft,
+              !row.isPlacementOnly, !isTransientDraft(id), !productionLoadFailed, !isDeletedNotebookEntry(id),
+              !importingRecordIDs.contains(id), audience == .privateOnly || audience == .friends,
+              let index = records.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
+        if let issue = PrivatePostTextIssue.issue(in: row) { throw issue }
+        if environment.backend == nil, !previewsPublication {
+            environment.myMapArchive.saveReel(row.mapPost(ownerID: environment.currentUser.id), audience: .privateMyMap)
+            try saveDemoAudience(audience, id: id, in: environment)
+        } else if audience == .friends {
+            try await changePublication(to: audience, for: id)
+            return
+        }
+        records[index].audience = audience
+        records[index].postCompleted = true
+        hasPendingSave = true
+        commitPendingEdits()
+        if hasPendingSave {
+            records[index] = row
+            publishMapSnapshot()
+            throw BackendClientError.message(syncIssue ?? "Couldn't save this Post on this phone.")
+        }
+    }
+
+    func changeVisibility(_ id: UUID, from current: MapEditablePostAudience,
+                          to next: MapEditablePostAudience, in environment: AppEnvironment) async throws {
+        guard accountID == environment.currentUser.id, !isDeletedNotebookEntry(id), next != current,
               next == .privateOnly || next == .friends else { throw CancellationError() }
-        if environment.backend == nil, !previewsPublication, environment.mapPostNotebook === self {
-            let archive = environment.myMapArchive
+        if environment.backend == nil, !previewsPublication {
+            try saveDemoAudience(next, id: id, in: environment)
             if let index = records.firstIndex(where: { $0.id == id }) {
-                guard !importingRecordIDs.contains(id), !isTransientDraft(id),
-                      fromProfile || (selectedID == id && records[index].isDraft) else { throw CancellationError() }
-                if !fromProfile {
-                    archive.saveReel(records[index].mapPost(ownerID: environment.currentUser.id), audience: .privateMyMap)
-                }
                 records[index].audience = next
-                records[index].postCompleted = true
                 hasPendingSave = true
                 commitPendingEdits()
             }
-            try environment.myMapArchive.updateDemoPost(id) { post in
-                post.visibility = next == .friends ? .friendsOnly : .privateOnly
-            }
-        } else if !fromProfile, current == .privateOnly, next == .privateOnly {
-            guard selectedID == id, let index = records.firstIndex(where: { $0.id == id }),
-                  records[index].isDraft, !importingRecordIDs.contains(id),
-                  !isTransientDraft(id), !productionLoadFailed else { throw CancellationError() }
-            let row = records[index]
-            guard !row.isPlacementOnly else { throw CancellationError() }
-            if let issue = PrivatePostTextIssue.issue(in: row) { throw issue }
-            records[index].postCompleted = true
-            hasPendingSave = true
-            commitPendingEdits()
-            if hasPendingSave {
-                records[index] = row
-                publishMapSnapshot()
-                throw BackendClientError.message(syncIssue ?? "Couldn't save this Post on this phone.")
-            }
         } else {
-            try await changePublication(to: next, for: id, fromProfile: fromProfile ? current : nil)
+            try await changePublication(to: next, for: id, fromProfile: current)
+        }
+    }
+
+    private func saveDemoAudience(_ audience: MapEditablePostAudience, id: UUID, in environment: AppEnvironment) throws {
+        try environment.myMapArchive.updateDemoPost(id) { post in
+            post.visibility = audience == .friends ? .friendsOnly : .privateOnly
         }
     }
 
@@ -482,7 +488,7 @@ final class MapPostStore: ObservableObject {
         // Profile and home page independently. Acting on a profile Post must
         // not change the home selection, or save whatever is open there.
         func target() -> MapEditablePostRecord? {
-            if let expected { return records.first { $0.id == id && $0.audience == expected } }
+            if let expected { return records.first { $0.id == id && !$0.isDraft && $0.audience == expected } }
             return selectedRecord?.id == id ? selectedRecord : nil
         }
         guard let backend, backend.isActive, let tapped = target(),
@@ -538,8 +544,7 @@ final class MapPostStore: ObservableObject {
         if audience == .privateOnly, selectedID == id { hydrateProductionSelection() }
     }
 
-    /// Only copy authored text back onto the original. The profile row can
-    /// have a different pin, folder and thumbnail URLs than the stored Post.
+    /// Copy only authored content. The map layout and audience still belong to the original.
     func saveRevision(_ edit: MapEditablePostRecord, original: MapEditablePostRecord, in environment: AppEnvironment) async throws {
         let unavailable = BackendClientError.message("This Post changed. Reopen it before editing.")
         guard edit.id == original.id, edit.audience == original.audience,
@@ -550,29 +555,36 @@ final class MapPostStore: ObservableObject {
         guard hasContent(edit) || edit.hasAttachedBubble == true else {
             throw BackendClientError.message("Keep a title, text or media in this Post.")
         }
-        if environment.backend != nil, edit.audience == .privateOnly, var row = records.first(where: { $0.id == edit.id }),
-           !row.isPlacementOnly {
-            guard row.title == original.title, row.caption == original.caption,
-                  row.photos.map(\.id) == original.photos.map(\.id), row.inlineBubbles == original.inlineBubbles,
-                  row.legacyBubbleMemberIDs == original.legacyBubbleMemberIDs else { throw unavailable }
+        if let backend = environment.backend {
+            guard backend.isActive, self.backend === backend, !productionLoadFailed,
+                  var row = records.first(where: { $0.id == edit.id }), !row.isDraft,
+                  PrivateMapPostSyncQueue.sameContent(row, original) else { throw unavailable }
             let existing = Dictionary(uniqueKeysWithValues: row.photos.map { ($0.id, $0) })
             row.photos = edit.photos.map { existing[$0.id] ?? $0 }
             row.legacyBubbleMemberIDs = edit.legacyBubbleMemberIDs
             row.title = edit.title
             row.caption = edit.caption
             row.inlineBubbles = edit.inlineBubbles
-            update(row)
-            guard let saved = records.first(where: { $0.id == edit.id }),
-                  saved.caption == row.caption, saved.inlineBubbles == row.inlineBubbles, saved.photos == row.photos,
-                  saved.legacyBubbleMemberIDs == row.legacyBubbleMemberIDs,
-                  saved.title == PostCaption.visibleText(row.title) || saved.title == row.title else { throw unavailable }
-            commitPendingEdits()
-        } else if let backend = environment.backend {
-            guard backend.isActive, let current = backend.ownedMemories[edit.id],
-                  current.ownerId == accountID, current.visibility == edit.audience.rawValue,
-                  current.title == edit.title, edit.photos == original.photos,
-                  edit.inlineBubbles == original.inlineBubbles else { throw unavailable }
-            _ = try await backend.updateCaption(memoryID: edit.id, caption: edit.caption)
+            if row.audience == .privateOnly {
+                // Only private changes can be durably queued for offline autosave.
+                update(row)
+                guard let saved = records.first(where: { $0.id == row.id }),
+                      PrivateMapPostSyncQueue.sameContent(saved, row) else { throw unavailable }
+                commitPendingEdits()
+                if hasPendingSave { throw BackendClientError.message(syncIssue ?? "Couldn't save this Post.") }
+            } else {
+                if !backend.supportsSharedPostEditing { try await backend.preparePrivateMapEditor() }
+                guard backend.supportsSharedPostEditing else {
+                    throw BackendClientError.message("Shared Post editing is temporarily unavailable. Try saving again later.")
+                }
+                guard let ack = productionQueue.acknowledged[row.id], !productionQueue.needsSync(original),
+                      productionQueue.samePublicationContent(original, ack.record) else { throw unavailable }
+                let generation = productionGeneration
+                let posts = try await preparePostEdits([row], revisions: [row.id: ack.revision], backend: backend, generation: generation)
+                _ = try await backend.applyPrivateMapEdits(mutationID: UUID(), posts: posts)
+                guard productionGeneration == generation else { throw CancellationError() }
+                mergeProductionSnapshot()
+            }
         } else {
             try environment.myMapArchive.updateDemoPost(edit.id) { post in
                 if edit.photos != original.photos {
@@ -1339,9 +1351,7 @@ final class MapPostStore: ObservableObject {
         edited.audience = .privateOnly
         edited.hasAttachedBubble = original.hasAttachedBubble
         edited.photos = Self.validPhotos(edited.photos)
-        if !supportsEntryTitle || edited.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
-            edited.title = nil
-        }
+        if !supportsEntryTitle { edited.title = nil }
         if supportsNotebookEditing,
            edited.title != original.title || edited.caption != original.caption || edited.photos != original.photos || edited.inlineBubbles != original.inlineBubbles || edited.legacyBubbleMemberIDs != original.legacyBubbleMemberIDs,
            hasContent(edited) || isNotebookEntry(original) {
@@ -2143,7 +2153,14 @@ extension MapPostStore {
         var updated = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var changed = false
         for entry in incoming where entry.id != deletingEntryID {
-            let server = productionRecord(entry, previous: updated[entry.id])
+            var server = productionRecord(entry, previous: updated[entry.id])
+            // An autosave receipt trims the space between typing two words.
+            // Keep the editor's spelling only for the same acknowledged text.
+            if selectedID == entry.id, let live = updated[entry.id], live.isDraft,
+               productionQueue.acknowledged[entry.id]?.revision == entry.revision,
+               PostCaption.visibleText(live.title) == server.title {
+                server.title = live.title
+            }
             // There is no operation that converts a snapshot Post to an
             // ordinary draft. Missing cluster metadata in a partial read
             // must never arm the ordinary content writer on that same ID.
@@ -2251,7 +2268,9 @@ extension MapPostStore {
             createdAt: memory.createdAt,
             hasAttachedBubble: memory.cluster == nil ? nil : true, inlineBubbles: memory.inlineBubbles,
             legacyBubbleMemberIDs: backend?.editableLegacyMemberIDs(in: memory),
-            postCompleted: memory.postCompleted)
+            // Older servers omit completion. Keep known finished Posts in MyMap
+            // without promoting old private drafts whose history is unknown.
+            postCompleted: memory.postCompleted ?? (memory.visibility == "private" && previous?.isDraft == false ? true : nil))
     }
 
     /// Play only the selected owner's cached movie. A placeholder is an identity,
@@ -2346,6 +2365,39 @@ extension MapPostStore {
         }
     }
 
+    private func preparePostEdits(_ rows: [MapEditablePostRecord], revisions: [UUID: Int],
+                                  backend: BackendStore, generation: UUID) async throws -> [BackendPrivatePostEdit] {
+        for record in rows {
+            for photo in record.photos where productionQueue.uploadedMedia[photo.id] == nil {
+                let media = try await backend.uploadPrivateMapMedia(localID: photo.id,
+                    url: photo.url, videoURL: photo.videoURL)
+                guard productionGeneration == generation, backend.isActive, !Task.isCancelled else { throw CancellationError() }
+                productionQueue.uploadedMedia[photo.id] = media
+                guard persistProductionState() else { throw BackendClientError.message(syncIssue ?? "Could not save media.") }
+            }
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return try rows.map { record in
+            let mediaIDs = try record.photos.map { photo -> UUID in
+                guard let media = productionQueue.uploadedMedia[photo.id] else {
+                    throw BackendClientError.message("This media is still being prepared. Your edit is saved on this phone.")
+                }
+                return media.id
+            }
+            return .init(id: record.id, expectedRevision: revisions[record.id],
+                location: .init(latitude: record.latitude, longitude: record.longitude),
+                locationId: record.locationID, locationName: record.placeName,
+                caption: record.caption, mediaIds: mediaIDs,
+                capturedAt: formatter.string(from: record.createdAt),
+                title: backend.supportsPostTitles ? record.title ?? "" : nil,
+                inlineBubbles: record.inlineBubbles,
+                legacyBubbleMemberIds: record.legacyBubbleMemberIDs,
+                postCompleted: record.audience == .privateOnly && backend.supportsPostCompletion ? record.postCompleted : nil,
+                expectedAudience: record.audience == .privateOnly ? nil : record.audience.rawValue)
+        }
+    }
+
     private func startSyncIfNeeded(only targetID: UUID? = nil) {
         guard deletingEntryID == nil, syncTask == nil, let backend, backend.isActive,
               productionNamespace != nil, !productionLoadFailed, productionQueue.conflict == nil else { return }
@@ -2375,9 +2427,8 @@ extension MapPostStore {
                 while self.productionGeneration == generation, self.deletingEntryID == nil, backend.isActive, !Task.isCancelled {
                     self.syncingRecordIDs.removeAll()
                     if self.productionQueue.inFlight == nil {
-                        // An older server cannot acknowledge completion. Keep the
-                        // pending edit on disk without blocking unrelated drafts.
-                        let available = self.recordsForPersistence.filter { backend.supportsPostCompletion || $0.postCompleted != true }
+                        // Gate only the completion field on the wire, never the Post itself.
+                        let available = self.recordsForPersistence
                         let changes = available.filter {
                             (targetID == nil || $0.id == targetID) && self.isReadyForProductionSync($0)
                                 && self.productionQueue.needsSync($0)
@@ -2437,34 +2488,8 @@ extension MapPostStore {
                                 return
                             }
                         }
-                        for record in mutation.records {
-                            for photo in record.photos where self.productionQueue.uploadedMedia[photo.id] == nil {
-                                let media = try await backend.uploadPrivateMapMedia(localID: photo.id,
-                                    url: photo.url, videoURL: photo.videoURL)
-                                guard self.productionGeneration == generation, backend.isActive, !Task.isCancelled else { return }
-                                self.productionQueue.uploadedMedia[photo.id] = media
-                                guard self.persistProductionState() else { return }
-                            }
-                        }
-                        let formatter = ISO8601DateFormatter()
-                        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                        mutation.posts = try mutation.records.map { record in
-                            let mediaIDs = try record.photos.map { photo -> UUID in
-                                guard let media = self.productionQueue.uploadedMedia[photo.id] else {
-                                    throw BackendClientError.message("This media is still being prepared. Your edit is saved on this phone.")
-                                }
-                                return media.id
-                            }
-                            return .init(id: record.id, expectedRevision: mutation.expectedRevisions[record.id],
-                                location: .init(latitude: record.latitude, longitude: record.longitude),
-                                locationId: record.locationID, locationName: record.placeName,
-                                caption: record.caption, mediaIds: mediaIDs,
-                                capturedAt: formatter.string(from: record.createdAt),
-                                title: backend.supportsPostTitles ? record.title ?? "" : nil,
-                                inlineBubbles: record.inlineBubbles,
-                                legacyBubbleMemberIds: record.legacyBubbleMemberIDs,
-                                postCompleted: backend.supportsPostCompletion ? record.postCompleted : nil)
-                        }
+                        mutation.posts = try await self.preparePostEdits(mutation.records, revisions: mutation.expectedRevisions,
+                                                                         backend: backend, generation: generation)
                         self.productionQueue.inFlight = mutation
                         guard self.persistProductionState() else { return }
                     }

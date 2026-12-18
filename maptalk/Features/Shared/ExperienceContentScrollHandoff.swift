@@ -115,13 +115,15 @@ struct ExperienceContentScrollHandoff: UIViewRepresentable {
 struct MapNotebookVerticalScroll<Content: View>: View {
     let allowsScrolling: Bool
     @ViewBuilder let content: () -> Content
+    @Environment(\.isScrollEnabled) private var parentScrollEnabled
     @State private var overflows = false
 
     var body: some View {
         ScrollView {
-            content()
-                .background(ExperienceContentScrollHandoff(isScrollable: allowsScrolling && overflows))
+            // Only gate this page, not its nested media or text editor.
+            content().environment(\.isScrollEnabled, parentScrollEnabled)
         }
+        .scrollDisabled(!allowsScrolling || !overflows)
         .onScrollGeometryChange(for: Bool.self) { geometry in
             geometry.contentSize.height + geometry.contentInsets.top + geometry.contentInsets.bottom
                 > geometry.containerSize.height + 1

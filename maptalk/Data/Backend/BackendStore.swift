@@ -67,6 +67,7 @@ final class BackendStore: ObservableObject {
     private(set) var supportsPostLikes: Bool?
     lazy var postReactions = PostReactionStore(backend: self)
     private(set) var supportsPostTitles = false
+    private(set) var supportsSharedPostEditing = false
     private(set) var supportsBubblePostWithdrawal = false
     private(set) var supportsLegacyBubbleEditing = false
     private(set) var supportsInlinePostBubbles = false
@@ -1677,7 +1678,7 @@ final class BackendStore: ObservableObject {
     /// Reading a cached, verified owner snapshot doesn't require network
     /// availability or the separate capability to change its membership.
     func readableOwnerLegacyMemberIDs(in row: BackendMemory) -> [UUID]? {
-        guard isActive, row.visibility == "private", isOrganizerPost(row),
+        guard isActive, isOrganizerPost(row), row.visibility == "private" || supportsSharedPostEditing,
               !deletedMemoryIDs.contains(row.id), !blockedUserIDs.contains(row.ownerId),
               localState.organizerHiddenPostIDs?.contains(row.id) != true else { return nil }
         return validatedCluster(in: row)?.members.map(\.id)
@@ -1785,6 +1786,7 @@ final class BackendStore: ObservableObject {
         supportsPostCompletion = capabilities.features?.postCompletion == true
         supportsPostLikes = capabilities.features?.postLikes == true
         supportsPostTitles = capabilities.features?.postTitles == true
+        supportsSharedPostEditing = capabilities.features?.sharedPostEditing == true
         supportsBubblePostWithdrawal = capabilities.features?.bubblePostWithdrawal == true
         let inlineAvailable = capabilities.features?.inlinePostBubbles == true
         let legacyAvailable = capabilities.features?.legacyBubbleEditing == true
@@ -2125,17 +2127,24 @@ final class BackendStore: ObservableObject {
         var originalClusters: [UUID: BackendCluster] = [:]
         for edit in posts {
             let existing = ownedMemories[edit.id] ?? knownMemories[edit.id]
+            if let audience = edit.expectedAudience {
+                guard supportsSharedPostEditing, ["friends", "public"].contains(audience), edit.postCompleted == nil,
+                      let existing, isOrganizerPost(existing), existing.visibility == audience,
+                      edit.expectedRevision == (existing.editRevision ?? 0) else {
+                    throw BackendClientError.message("This Post changed. Reopen it before editing.")
+                }
+            } else if let existing, !isWritablePrivatePost(existing) {
+                throw BackendClientError.message("This Post is no longer private.")
+            }
             if let members = edit.legacyBubbleMemberIds {
-                guard let existing, isWritablePrivatePost(existing), supportsLegacyBubbleEditing,
+                guard let existing, supportsLegacyBubbleEditing,
                       let cluster = existing.cluster, cluster.id == edit.id, edit.expectedRevision != nil, edit.inlineBubbles == nil,
                       members.count <= 50, !members.contains(edit.id), Set(members).count == members.count else {
                     throw BackendClientError.message("This original Bubble is not available to edit. Your draft is kept.")
                 }
                 originalClusters[edit.id] = cluster
-            } else if let existing {
-                guard isWritablePrivatePost(existing), existing.cluster == nil else {
-                    throw BackendClientError.message("Only your private Posts can be edited here.")
-                }
+            } else if existing?.cluster != nil {
+                throw BackendClientError.message("Reopen this Post to edit its Bubble.")
             }
         }
         pendingMemoryMutations.formUnion(ids)
@@ -2163,20 +2172,22 @@ final class BackendStore: ObservableObject {
               ids.isDisjoint(with: deletedMemoryIDs), posts.allSatisfy({ edit in
                   guard let saved = byID[edit.id], let revision = saved.editRevision else { return false }
                   return saved.ownerId == user.id && saved.owner.id == user.id && saved.kind == "reel"
-                      && saved.visibility == "private"
+                      && saved.visibility == (edit.expectedAudience ?? "private")
+                      && (edit.expectedAudience == nil || (revision == (edit.expectedRevision ?? 0) + 1
+                          && saved.media.map(\.id) == edit.mediaIds))
                       && (edit.postCompleted != true || saved.postCompleted == true)
                       && confirmsSnapshot(edit, saved, revision: revision)
                       && (revision != (edit.expectedRevision ?? 0) + 1 || edit.inlineBubbles == nil ||
                           ((saved.inlineBubbles ?? []) == edit.inlineBubbles && (edit.inlineBubbles?.isEmpty == true || saved.caption == edit.caption)))
                       && (revision != (edit.expectedRevision ?? 0) + 1 || edit.title == nil ||
                           PostCaption.visibleText(saved.title) == PostCaption.visibleText(edit.title))
-                      && (saved.locationId != nil || (edit.legacyBubbleMemberIds != nil && saved.id == edit.locationId))
+                      && (saved.locationId != nil || ((edit.expectedAudience != nil || edit.legacyBubbleMemberIds != nil) && saved.id == edit.locationId))
                       && saved.media.count <= 9
                       && Set(saved.media.map(\.id)).count == saved.media.count
                       && revision > (edit.expectedRevision ?? 0)
                       && CLLocationCoordinate2DIsValid(.init(latitude: saved.location.latitude, longitude: saved.location.longitude))
               }) else {
-            throw BackendClientError.message("The server didn't confirm this private edit. Your draft is still on this phone.")
+            throw BackendClientError.message("The server didn't confirm this edit. Check the Post and try again.")
         }
         // Receipt replay returns the current server record, not necessarily the
         // first reply. Never roll back a newer revision already read locally.
@@ -2187,7 +2198,7 @@ final class BackendStore: ObservableObject {
                 throw BackendClientError.message("The edit changed the Post's original time. Refresh before retrying.")
             }
             if (current.editRevision ?? 0) > (saved.editRevision ?? 0) {
-                guard current.ownerId == user.id, current.visibility == "private", current.kind == "reel",
+                guard current.ownerId == user.id, current.visibility == saved.visibility, current.kind == "reel",
                       current.cluster?.id == saved.cluster?.id else {
                     throw BackendClientError.message("This Post changed elsewhere. Your draft is still on this phone.")
                 }
@@ -2195,30 +2206,7 @@ final class BackendStore: ObservableObject {
             }
             return saved
         }
-        publicContentRevision += 1
-        invalidateRefresh()
-        invalidatePostReads()
-        let acceptedByID = Dictionary(uniqueKeysWithValues: accepted.map { ($0.id, $0) })
-        localState.mine.removeAll { ids.contains($0.id) }
-        localState.mine.append(contentsOf: accepted)
-        // A private edit can never create or retain a public-feed projection.
-        localState.profile.removeAll { ids.contains($0.id) }
-        localState.feed.removeAll { ids.contains($0.id) }
-        localState.posts?.removeAll { ids.contains($0.id) }
-        for (id, saved) in acceptedByID {
-            knownMemories[id] = saved
-            if privateOverrides[id] != nil { privateOverrides[id] = saved }
-        }
-        rebuildLocalProjections()
-        publicContentChanges.send(ids)
-        do { try await persistLocalState() }
-        catch {
-            // The server already committed. Keep this outcome distinct from a
-            // failed edit; the editor also owns its durable acknowledged state.
-            issue = "Your private edit is saved. Its offline copy will update when you reconnect."
-        }
-        try requireActive()
-        return accepted
+        return try await adoptPostEdits(accepted)
     }
 
     /// Moves only existing records. A successful response replaces the rows
@@ -2276,25 +2264,34 @@ final class BackendStore: ObservableObject {
             moved.editRevision = saved.editRevision
             byID[edit.id] = moved
         }
+        return try await adoptPostEdits(posts.map { byID[$0.id]! })
+    }
+
+    /// Replace existing projections in place. An edit never inserts a feed item.
+    private func adoptPostEdits(_ accepted: [BackendMemory]) async throws -> [BackendMemory] {
         publicContentRevision += 1
         mapCacheRevision += 1
         invalidateRefresh()
         invalidatePostReads()
-        localState.mine = localState.mine.map { byID[$0.id] ?? $0 }
-        localState.profile = localState.profile.map { byID[$0.id] ?? $0 }
-        localState.feed = localState.feed.map { byID[$0.id] ?? $0 }
-        localState.posts = localState.posts?.map { byID[$0.id] ?? $0 }
-        let accepted = posts.map { byID[$0.id]! }
+        let byID = Dictionary(uniqueKeysWithValues: accepted.map { ($0.id, $0) })
+        let hidden = Set(accepted.filter { $0.visibility == "private" }.map(\.id))
+        func projected(_ row: BackendMemory) -> BackendMemory? {
+            hidden.contains(row.id) ? nil : byID[row.id] ?? row
+        }
+        let existing = Set(localState.mine.map(\.id))
+        localState.mine = localState.mine.map { byID[$0.id] ?? $0 } + accepted.filter { !existing.contains($0.id) }
+        localState.profile = localState.profile.compactMap(projected)
+        localState.feed = localState.feed.compactMap(projected)
+        localState.posts = localState.posts?.compactMap(projected)
         for saved in accepted {
             knownMemories[saved.id] = saved
             if privateOverrides[saved.id] != nil { privateOverrides[saved.id] = saved }
         }
         rebuildLocalProjections()
-        // publicContentChanges means "withdraw these IDs" to the map/feed
-        // subscribers. A spatial edit must never withdraw a published Post.
+        // Content and position changes are never withdrawal events.
         organizerArchiveChanges.send(())
         do { try await persistLocalState() }
-        catch { issue = "Your move is saved. Its offline copy will update when you reconnect." }
+        catch { issue = "Your edit is saved. Its offline copy will update when you reconnect." }
         try requireActive()
         return accepted
     }

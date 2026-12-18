@@ -420,6 +420,18 @@ struct ProfileBPlaceRow: View {
     }
 }
 
+struct PostPrivateLock: View {
+    var body: some View {
+        Image(systemName: "lock.fill")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 24, height: 24)
+            .background(.black.opacity(0.60), in: Circle())
+            .accessibilityLabel("Only me")
+            .allowsHitTesting(false)
+    }
+}
+
 /// A Post has the same cover in both profiles. Only the owner can see
 /// private tiles; the presence of a lock is not used for access control.
 private struct ProfilePostTile: View {
@@ -464,14 +476,7 @@ private struct ProfilePostTile: View {
                     .allowsHitTesting(false)
             }
             .overlay(alignment: .topLeading) {
-                if showsLock {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 24, height: 24)
-                        .background(.black.opacity(0.60), in: Circle())
-                        .padding(8)
-                }
+                if showsLock { PostPrivateLock().padding(8) }
             }
             .background {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)

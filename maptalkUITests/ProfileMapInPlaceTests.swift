@@ -28,6 +28,13 @@ final class ProfileMapInPlaceTests: XCTestCase {
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
         caption.typeText("xyz")
         XCTAssertTrue((caption.value as? String)?.contains("xyz") == true)
+        let title = app.textFields["maptalk.editable-post.title"].firstMatch
+        title.tap()
+        title.typeText("Trip note")
+        XCTAssertTrue((title.value as? String)?.contains("Trip note") == true)
+        caption.tap()
+        caption.typeText("abc")
+        XCTAssertTrue((caption.value as? String)?.contains("abc") == true)
         let grip = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: app.frame.midX, dy: save.frame.minY + 2))
         grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0, dy: app.frame.height * 0.45)))
         let discard = app.buttons["Discard Changes"].firstMatch

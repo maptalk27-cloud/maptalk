@@ -154,7 +154,7 @@ struct MapPostEditor {
         MapPostOrganizer.hit(at: point, in: targets(proxy), openedCollection: drag.openFolderID)
     }
 
-    func hold(proxy: MapProxy, frame: CGRect, top: CGFloat) -> MapPostCreationLongPress {
+    func hold(proxy: MapProxy, frame: CGRect) -> MapPostCreationLongPress {
         guard canEdit else { return MapPostCreationLongPress(isEnabled: false, onBegan: { _, _, _ in }) }
         let editing = drag.isEditingMap
         return MapPostCreationLongPress(isEnabled: (enabled() || drag.isActive) && !drag.isCardLift,
@@ -186,26 +186,27 @@ struct MapPostEditor {
         ) { point, window, offset in
             guard enabled() else { return }
             if let target = drag.pressedTarget ?? hit(point, proxy) {
-                lift(target, at: point, window: window, offset: offset, proxy: proxy, frame: frame, top: top)
+                lift(target, at: point, window: window, offset: offset, proxy: proxy, frame: frame)
             } else if !drag.isEditingMap, let coordinate = proxy.convert(point, from: .global) {
                 create?(coordinate)
             }
         }
     }
 
-    private func bounds(_ frame: CGRect, top: CGFloat) -> CGRect {
+    private func bounds(_ frame: CGRect) -> CGRect {
         let measured = drag.sheetFrame.minY
         let bottom = sheetVisible()
             ? (measured > frame.minY && measured < frame.maxY ? measured
                 : frame.minY + frame.height * (1 - ProfileCardPagingLayout.postFraction))
             : frame.maxY - 72
-        let y = max(frame.minY, top) + 82
-        return CGRect(x: frame.minX + 42, y: y, width: max(0, frame.width - 84), height: max(0, bottom - 34 - y))
+        // The story strip overlays the map; its height must not move a dragged Post.
+        return CGRect(x: frame.minX + 42, y: frame.minY, width: max(0, frame.width - 84),
+                      height: max(0, bottom - 34 - frame.minY))
     }
 
     private func lift(_ target: Target, at point: CGPoint, window: UIWindow?, offset: CGSize,
-                      proxy: MapProxy, frame: CGRect, top: CGFloat) {
-        let area = bounds(frame, top: top)
+                      proxy: MapProxy, frame: CGRect) {
+        let area = bounds(frame)
         guard !expanded(), !area.isEmpty, !drag.isActive else { return }
         let data = store()
         guard let id = snapshot().places.first(where: { $0.id == target.locationID })?.cover.id,
@@ -217,11 +218,11 @@ struct MapPostEditor {
     }
 
     private func liftOne(_ id: UUID, at point: CGPoint, window: UIWindow, tile: CGRect?,
-                         proxy: MapProxy, frame: CGRect, top: CGFloat) {
+                         proxy: MapProxy, frame: CGRect) {
         guard enabled(), !drag.isActive, !expanded() else { return }
         let data = store()
         guard let record = data.records.first(where: { $0.id == id }), !data.isTransientDraft(id) else { return }
-        let area = bounds(frame, top: top)
+        let area = bounds(frame)
         guard !area.isEmpty else { return }
         let remainder = data.mapObservation.snapshot.records.filter {
             $0.locationID == record.locationID && $0.id != id
@@ -229,15 +230,16 @@ struct MapPostEditor {
         if let tile {
             guard !sheetVisible(), drag.openFolderID == record.locationID else { return }
             beforeLift()
+            let surface = CGRect(origin: frame.origin, size: CGSize(width: frame.width, height: max(0, frame.height - 72)))
             organizer.liftFromFolder(record, remainder: remainder, at: point, in: window, sourceFrame: tile,
-                targets: targets(proxy), bounds: area, canvasFrame: frame, using: proxy, allows: permits)
+                targets: targets(proxy), bounds: area, dropSurface: surface, using: proxy, allows: permits)
         } else {
             guard sheetVisible(), previewID() == id else { return }
             beforeLift()
             let tip = CGPoint(x: point.x, y: point.y + PostPlaceMapMarker.markerSize.height / 2)
-            let travel = CGRect(x: window.bounds.minX + 42, y: window.safeAreaInsets.top + 82,
+            let travel = CGRect(x: window.bounds.minX + 42, y: window.bounds.minY,
                 width: max(1, window.bounds.width - 84),
-                height: max(1, window.bounds.height - window.safeAreaInsets.top - 116))
+                height: max(1, window.bounds.height - 34))
             drag.begin(record: record, postCount: 1, finger: point, tip: tip, targets: targets(proxy), bounds: area,
                 isCardLift: true, remainingCover: remainder?.mapPinArtwork(usingPlaceName: usesPlaceNames),
                 travelBounds: travel) { [permits] point in
@@ -277,15 +279,15 @@ struct MapPostEditor {
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
     }
 
-    private func connect(_ proxy: MapProxy, frame: CGRect, top: CGFloat) {
+    private func connect(_ proxy: MapProxy, frame: CGRect) {
         if !canEdit { drag.clearCardLiftActions() }
         drag.projectPlace = { proxy.convert($0, to: .global) }
         guard canEdit else { return }
         drag.cardLiftBegan = { id, point, window in
-            liftOne(id, at: point, window: window, tile: nil, proxy: proxy, frame: frame, top: top)
+            liftOne(id, at: point, window: window, tile: nil, proxy: proxy, frame: frame)
         }
         drag.folderLiftBegan = { id, point, window, source in
-            liftOne(id, at: point, window: window, tile: source, proxy: proxy, frame: frame, top: top)
+            liftOne(id, at: point, window: window, tile: source, proxy: proxy, frame: frame)
         }
         drag.cardLiftChanged = { [weak drag] point in
             guard let drag, drag.isCardLift else { return }
@@ -298,7 +300,7 @@ struct MapPostEditor {
         drag.cardLiftCancelled = { [weak drag] _ in drag?.cancel() }
     }
 
-    func overlay(proxy: MapProxy, frame: CGRect, top: CGFloat) -> some View {
+    func overlay(proxy: MapProxy, frame: CGRect) -> some View {
         MapEditablePostDragOverlay(drag: drag, ownerID: ownerID, places: snapshot().places)
             .modifier(MapPostPrompt(target: Binding(
                 get: { drag.deletionTarget.map(MapPostConfirmation.delete) },
@@ -306,13 +308,13 @@ struct MapPostEditor {
             )) { action in
                 if case .delete(let entry) = action { try await deleteOriginal(entry.id) }
             })
-            .onAppear { connect(proxy, frame: frame, top: top) }
-            .onChange(of: frame) { _, next in connect(proxy, frame: next, top: top) }
-            .onChange(of: top) { _, next in connect(proxy, frame: frame, top: next) }
-            .onChange(of: enabled()) { _, _ in connect(proxy, frame: frame, top: top) }
-            .onChange(of: drag.openFolderID) { _, _ in connect(proxy, frame: frame, top: top) }
-            .onChange(of: sheetVisible()) { _, _ in connect(proxy, frame: frame, top: top) }
-            .onChange(of: snapshot().recordIDs) { _, _ in connect(proxy, frame: frame, top: top) }
+            .onAppear { connect(proxy, frame: frame) }
+            .onChange(of: frame) { _, next in connect(proxy, frame: next) }
+
+            .onChange(of: enabled()) { _, _ in connect(proxy, frame: frame) }
+            .onChange(of: drag.openFolderID) { _, _ in connect(proxy, frame: frame) }
+            .onChange(of: sheetVisible()) { _, _ in connect(proxy, frame: frame) }
+            .onChange(of: snapshot().recordIDs) { _, _ in connect(proxy, frame: frame) }
             .onDisappear { drag.clearCardLiftActions(); drag.cancel() }
     }
 }

@@ -282,6 +282,26 @@ struct MapEditablePostPinDragTests {
     }
 
     @Test
+    func folderPullUpFollowsGrabOffsetAcrossStoryRow() {
+        let drag = MapEditablePostPinDrag()
+        drag.folderFrame = CGRect(x: 45, y: 240, width: 302, height: 340)
+        drag.begin(record: record(), postCount: 1, finger: .init(x: 100, y: 290),
+                   tip: .init(x: 100, y: 320), targets: [],
+                   bounds: CGRect(x: 42, y: 0, width: 309, height: 720),
+                   isCardLift: true, isFolderLift: true,
+                   folderDropSurface: CGRect(x: 0, y: 0, width: 393, height: 754),
+                   allowsTip: { _ in true })
+        drag.update(finger: .init(x: 100, y: 245))
+        #expect(!drag.hasExitedNotebookFolder && !drag.canDrop)
+        drag.update(finger: .init(x: 100, y: 95))
+        #expect(drag.hasExitedNotebookFolder && drag.canDrop && drag.dropTip.y == 125)
+        drag.update(finger: .init(x: 100, y: 65))
+        #expect(drag.canDrop && drag.tip.y == 95 && drag.dropTip == drag.tip)
+        drag.update(finger: .init(x: 100, y: 195))
+        #expect(drag.canDrop && drag.dropTip.y == 225)
+    }
+
+    @Test
     func notebookDragOnlyTreatsTheGlassAsABoundaryWhileItIsVisible() {
         let drag = MapEditablePostPinDrag()
         let originalFrame = CGRect(x: 80, y: 130, width: 100, height: 70)

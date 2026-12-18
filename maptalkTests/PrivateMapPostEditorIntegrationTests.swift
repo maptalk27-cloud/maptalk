@@ -460,6 +460,26 @@ struct PrivateMapPostEditorIntegrationTests {
     }
 
     @Test
+    func autosaveDoesNotEatTheSpaceBeforeTheNextWord() async throws {
+        let c = PrivateEditorContext()
+        defer { c.finish() }
+        c.fixture.titlesAvailable = true
+        let first = c.fixture.record()
+        try await c.seed([first])
+        c.editor.select(first.id)
+        var row = try #require(c.editor.selectedRecord)
+        row.title = "New "
+        c.editor.update(row)
+        try await waitUntil { c.backend.ownedMemories[first.id]?.title == "New" && !c.editor.isSyncing }
+        row = try #require(c.editor.selectedRecord)
+        #expect(row.title == "New " && !c.editor.hasUnconfirmedChanges(row))
+        row.title?.append("York")
+        c.editor.update(row)
+        c.editor.close()
+        try await waitUntil { c.backend.ownedMemories[first.id]?.title == "New York" }
+    }
+
+    @Test
     func clearedOptionalTitleKeepsBodyAndReopensInReadingMode() async throws {
         let context = PrivateEditorContext()
         defer { context.finish() }
@@ -802,6 +822,66 @@ struct PrivateMapPostEditorIntegrationTests {
     }
 
     @Test
+    func sharedEditKeepsIdentityAudienceAndPublicationTime() async throws {
+        let c = PrivateEditorContext()
+        defer { c.finish() }
+        c.fixture.publicationAvailable = true
+        c.fixture.titlesAvailable = true
+        var post = c.fixture.record()
+        post.editRevision = 0
+        try await c.seed([post])
+        await c.editor.preparePublicationActionsIfNeeded()
+        let env = AppEnvironment.connected(to: c.backend)
+        env.mapPostNotebook = c.editor
+        c.editor.select(post.id)
+        try await c.editor.publish(post.id, to: .friends, in: env)
+        c.editor.close()
+        let original = try #require(c.editor.records.first)
+        let published = c.fixture.records.first?.publishedAt
+        var edit = original
+        edit.title = "A new title"
+        edit.caption = "Updated"
+        try await c.editor.saveRevision(edit, original: original, in: env)
+        let saved = try #require(c.fixture.records.first)
+        #expect(saved.title == edit.title && saved.caption == edit.caption)
+        #expect(saved.id == original.id && saved.publishedAt == published && saved.visibility == "friends")
+        #expect(c.fixture.publications.count == 1 && c.fixture.records.count == 1)
+        #expect(c.editor.mapObservation.snapshot.recordIDs.isEmpty)
+        try await c.editor.changeVisibility(post.id, from: .friends, to: .privateOnly, in: env)
+        await #expect(throws: (any Error).self) { try await c.editor.saveRevision(edit, original: original, in: env) }
+        try await c.editor.changeVisibility(post.id, from: .privateOnly, to: .friends, in: env)
+        #expect(c.editor.records.first?.title == edit.title)
+    }
+
+    @Test
+    func privateCompletionAndSharingStayInMyMapOnLegacyServer() async throws {
+        let c = PrivateEditorContext()
+        defer { c.finish() }
+        c.fixture.publicationAvailable = true
+        c.fixture.legacyCompletion = true
+        let post = c.fixture.record(), draft = c.fixture.record()
+        try await c.seed([post, draft])
+        let env = AppEnvironment.connected(to: c.backend)
+        env.mapPostNotebook = c.editor
+        let profile = ProfileArchiveSource(environment: env)
+        c.editor.select(post.id)
+        try await c.editor.publish(post.id, to: .privateOnly, in: env)
+        c.editor.close()
+        try await waitUntil { !c.fixture.edits.isEmpty && !c.editor.isSyncing }
+        #expect(c.fixture.edits.first?.posts.first?.postCompleted == nil)
+        #expect(c.fixture.publications.isEmpty)
+        for next in [MapEditablePostAudience.friends, .privateOnly, .friends] {
+            let current = try #require(c.editor.records.first { $0.id == post.id })
+            #expect(!current.isDraft)
+            #expect(profile.ownerPostGrid.compactMap { $0.post?.id } == [post.id])
+            #expect(c.editor.mapObservation.snapshot.recordIDs == [draft.id])
+            try await c.editor.changeVisibility(post.id, from: current.audience, to: next, in: env)
+        }
+        #expect(c.fixture.publications.map(\.visibility) == ["friends", "private", "friends"])
+        #expect(c.fixture.records.count == 2)
+    }
+
+    @Test
     func privateCompletionSeparatesHomeAndProfileAcrossSyncAndRelaunch() async throws {
         let context = PrivateEditorContext()
         defer { context.finish() }
@@ -815,7 +895,7 @@ struct PrivateMapPostEditorIntegrationTests {
         #expect(editor.mapObservation.snapshot.recordIDs == [first.id, second.id])
         #expect(profile.ownerPostGrid.isEmpty)
         editor.select(first.id)
-        try await editor.setPostAudience(.privateOnly, id: first.id, current: .privateOnly, fromProfile: false, in: environment)
+        try await editor.publish(first.id, to: .privateOnly, in: environment)
         #expect(editor.mapObservation.snapshot.recordIDs == [second.id])
         #expect(profile.ownerPostGrid.compactMap { $0.post?.id } == [first.id])
         try await waitUntil { !editor.isSyncing && context.backend.ownedMemories[first.id]?.postCompleted == true }
@@ -995,6 +1075,8 @@ final class PrivateEditorTransport: @unchecked Sendable {
     private var _forceConflict = false
     private var _spatialAvailable = false
     private var _publicationAvailable = false
+    private var _legacyCompletion = false
+    var legacyCompletion: Bool { get { lock.withLock { _legacyCompletion } } set { lock.withLock { _legacyCompletion = newValue } } }
     private var _titlesAvailable = false
     var titlesAvailable: Bool { get { lock.withLock { _titlesAvailable } } set { lock.withLock { _titlesAvailable = newValue } } }
     private var _legacyBubbleEditing = false
@@ -1045,7 +1127,8 @@ final class PrivateEditorTransport: @unchecked Sendable {
             if operation.request.url?.path == "/health" {
                 operation.respond(data: try JSONSerialization.data(withJSONObject: ["features":
                     ["privatePostEditing": true, "postLocationOrganizing": spatialAvailable, "postPublication": publicationAvailable,
-                     "bubblePostWithdrawal": publicationAvailable, "postTitles": titlesAvailable, "postCompletion": true,
+                     "bubblePostWithdrawal": publicationAvailable, "postTitles": titlesAvailable, "postCompletion": !legacyCompletion,
+                     "postFriendsAudience": legacyCompletion || titlesAvailable, "sharedPostEditing": titlesAvailable,
                      "legacyBubbleEditing": legacyBubbleEditing, "inlinePostBubbles": inlineACK != nil]]))
                 return
             }
@@ -1079,7 +1162,7 @@ final class PrivateEditorTransport: @unchecked Sendable {
                         cluster: old.cluster, locationName: old.locationName, locationId: old.locationId,
                         editRevision: change.expectedRevision + 1)
                     saved.title = old.title
-                    saved.postCompleted = change.visibility == "private" ? true : nil
+                    saved.postCompleted = change.visibility == "private" && !_legacyCompletion ? true : nil
                     saved.inlineBubbles = old.inlineBubbles
                     saved.inlinePlaceCategories = old.inlinePlaceCategories
                     if _inlineACK == .membersHidden { saved.inlineBubbles = nil; saved.inlinePlaceCategories = nil }
@@ -1151,7 +1234,7 @@ final class PrivateEditorTransport: @unchecked Sendable {
                 let prior = stored[edit.id]
                 let date = prior?.createdAt ?? formatter.date(from: edit.capturedAt)!
                 let priorMedia = Dictionary(uniqueKeysWithValues: (prior?.media ?? []).map { ($0.id, $0) })
-                var saved = BackendMemory(id: edit.id, ownerId: user.id, owner: user, kind: "reel", visibility: "private",
+                var saved = BackendMemory(id: edit.id, ownerId: user.id, owner: user, kind: "reel", visibility: prior?.visibility ?? "private",
                     location: edit.location, caption: edit.caption, media: edit.mediaIds.compactMap { priorMedia[$0] }, createdAt: date,
                     publishedAt: prior?.publishedAt, expiresAt: date.addingTimeInterval(86400),
                     cluster: prior?.cluster, locationName: edit.locationName, locationId: edit.locationId,

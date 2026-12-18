@@ -405,6 +405,7 @@ final class BackendAPI {
             var postFriendsAudience: Bool? = nil
             var postLikes: Bool? = nil
             var postTitles: Bool? = nil
+            var sharedPostEditing: Bool? = nil
             var bubblePostWithdrawal: Bool? = nil
             var legacyBubbleEditing: Bool? = nil
             var inlinePostBubbles: Bool? = nil
