@@ -255,7 +255,7 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
     }
 
     @MainActor
-    func testSwipeToAddAndBackKeepsTheKeyboardClosedAndTheSavedPostInReadingMode() {
+    func testSwipingPastTheFirstPostStaysInReadingMode() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--map-recommendation-preview", "--map-inline-post-preview",
@@ -273,9 +273,6 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
         let left = origin.withOffset(.init(dx: app.frame.width * 0.16, dy: y))
         let right = origin.withOffset(.init(dx: app.frame.width * 0.84, dy: y))
         left.press(forDuration: 0.05, thenDragTo: right, withVelocity: .slow, thenHoldForDuration: 0.05)
-        XCTAssertTrue(draft.waitForExistence(timeout: 4))
-        XCTAssertFalse(app.keyboards.firstMatch.exists)
-        right.press(forDuration: 0.05, thenDragTo: left, withVelocity: .slow, thenHoldForDuration: 0.05)
         XCTAssertTrue(reader.waitForExistence(timeout: 4))
         XCTAssertEqual(reader.label, title)
         XCTAssertFalse(draft.exists)
@@ -537,7 +534,8 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
             app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
                 "maptalk.mock-post.marker.", title)).firstMatch
         }
-        let left = marker("Coffee stop"), right = marker("Weekend")
+        let left = marker("Coffee stop"), right = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND value == %@", "maptalk.mock-post.marker.", "2 entries")).firstMatch
         XCTAssertTrue(left.waitForExistence(timeout: 5))
         XCTAssertTrue(right.waitForExistence(timeout: 5))
         // Between these two fixture pins is empty map inside the current viewer's allowed area.
@@ -557,7 +555,7 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
     }
 
     @MainActor
-    func testPageDotsReachTheDraftAndReturnToTheSameSavedEntry() throws {
+    func testSinglePostHasNoExtraPageOrDots() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--map-recommendation-preview", "--map-inline-post-preview",
@@ -574,17 +572,7 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
             .matching(NSPredicate(format: "label == %@", "Coffee stop")).firstMatch
         let dots = app.descendants(matching: .any).matching(identifier: "maptalk.editable-post.page-control").firstMatch
         XCTAssertTrue(saved.waitForExistence(timeout: 5))
-        XCTAssertTrue(dots.waitForExistence(timeout: 4), app.debugDescription)
-        dots.coordinate(withNormalizedOffset: .init(dx: 0.26, dy: 0.5)).tap()
-        XCTAssertTrue(app.textFields["maptalk.editable-post.title"].firstMatch.waitForExistence(timeout: 4))
-        dots.coordinate(withNormalizedOffset: .init(dx: 0.74, dy: 0.5)).tap()
-        XCTAssertTrue(saved.waitForExistence(timeout: 4))
-        // The selected draft exposes its editor only after the scrub settles;
-        // merely moving the visible scroll position is not enough.
-        let current = dots.coordinate(withNormalizedOffset: .init(dx: 0.76, dy: 0.5))
-        let draft = dots.coordinate(withNormalizedOffset: .init(dx: 0.19, dy: 0.5))
-        current.press(forDuration: 0.55, thenDragTo: draft, withVelocity: .slow, thenHoldForDuration: 0.12)
-        XCTAssertTrue(app.textFields["maptalk.editable-post.title"].firstMatch.waitForExistence(timeout: 4))
+        XCTAssertFalse(dots.exists)
     }
 }
 #endif

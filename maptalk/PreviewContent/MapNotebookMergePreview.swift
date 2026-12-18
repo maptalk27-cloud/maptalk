@@ -29,8 +29,9 @@ enum MapNotebookMergePreview {
             MKMapPoint(x: anchor.x + east * unit, y: anchor.y + 1_200 * unit).coordinate
         }
         let left = point(-430), right = point(430)
-        func note(_ title: String, _ text: String, _ photo: Int, at coordinate: CLLocationCoordinate2D) -> MapEditablePostRecord? {
-            store.openNew(at: coordinate)
+        func note(_ title: String, _ text: String, _ photo: Int, at coordinate: CLLocationCoordinate2D? = nil) -> MapEditablePostRecord? {
+            if let coordinate { store.openNew(at: coordinate) }
+            else if store.openSampleSibling() == nil { return nil }
             guard var row = store.selectedRecord else { return nil }
             row.title = title
             row.caption = text
@@ -39,20 +40,9 @@ enum MapNotebookMergePreview {
             store.update(row)
             return row
         }
-        guard let first = note("Boardwalk", "An afternoon by the water.", 0, at: right),
-              let second = note("Trail", "Through the trees.", 1, at: right) else { return nil }
-        store.movePost(second.id, to: right, joining: first.locationID)
-        // Only this opt-in in-memory preview needs enough entries to cross
-        // two page boundaries; keep the ordinary two-entry fixture intact.
-        if requested && ProcessInfo.processInfo.arguments.contains("--preview-notebook-pages") {
-            for index in 3...20 {
-                guard let row = note("Moment \(index)", "Weekend memory \(index).", index % 4, at: right)
-                else { return nil }
-                store.movePost(row.id, to: right, joining: first.locationID)
-            }
-        }
-        _ = store.renameNotebookCollection(first.locationID, to: "Weekend")
-        guard note("Coffee stop", "Our morning coffee.", 3, at: left) != nil else { return nil }
+        guard note("Boardwalk", "An afternoon by the water.", 0, at: right) != nil,
+              note("Trail", "Through the trees.", 1) != nil,
+              note("Coffee stop", "Our morning coffee.", 3, at: left) != nil else { return nil }
         store.close()
         return MKCoordinateRegion(center: point(0), latitudinalMeters: 1_650, longitudinalMeters: 1_650)
     }
@@ -68,8 +58,7 @@ enum MapNotebookMergePreview {
         older.title = "A quiet morning"
         older.caption = "Just the gulls and the sound of the tide."
         store.update(older)
-        store.openNew(at: point)
-        guard var post = store.selectedRecord else { return nil }
+        guard store.openSampleSibling() != nil, var post = store.selectedRecord else { return nil }
         post.placeName = older.placeName
         post.title = openingTitle
         post.caption = "We stayed until the light slipped off the water."
@@ -93,7 +82,6 @@ enum MapNotebookMergePreview {
         }
         if ProcessInfo.processInfo.arguments.contains("--preview-empty-map") { post.inlineBubbles = [] }
         store.update(post)
-        store.movePost(post.id, to: point, joining: older.locationID)
         store.close()
         return .init(center: .init(latitude: point.latitude - 0.0031, longitude: point.longitude),
                      latitudinalMeters: 1_500, longitudinalMeters: 1_500)

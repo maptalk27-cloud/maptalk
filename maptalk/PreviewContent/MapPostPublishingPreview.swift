@@ -101,7 +101,8 @@ private final class PublishingSample: ObservableObject {
         store.configure(accountID: UUID())
 
         func entry(_ title: String, body: String, media: [MapEditablePostPhoto]) -> MapEditablePostRecord? {
-            store.openNew(at: Self.coordinate)
+            if store.selectedID == nil { store.openNew(at: Self.coordinate) }
+            else if store.openSampleSibling() == nil { return nil }
             guard var note = store.selectedRecord else { return nil }
             note.title = title
             note.caption = body
@@ -112,9 +113,6 @@ private final class PublishingSample: ObservableObject {
         let older = entry("The usual spot", body: "Same pier, a different afternoon.", media: [])
         let media = video.map { [MapEditablePostPhoto(url: thumbnail ?? $0, videoURL: $0)] } ?? []
         let latest = entry("Friday with friends", body: "One of those small moments worth keeping.", media: media)
-        if let older, let latest {
-            store.movePost(latest.id, to: Self.coordinate, joining: older.locationID)
-        }
         openingID = latest?.id ?? older?.id
         store.close()
     }

@@ -18,7 +18,7 @@ extension EnvironmentValues {
 struct PersonalProfileArchive: View {
     @ObservedObject var source: ProfileArchiveSource
     let isGuest: Bool
-    @Binding var section: ProfileKind
+    let section: ProfileKind
     @Binding var filter: ProfileFilterState
     let scroll: ScrollViewProxy
     @Binding var returningPostID: String?

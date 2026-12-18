@@ -20,6 +20,11 @@ final class ProfileMapInPlaceTests: XCTestCase {
         edit.tap()
         let save = app.buttons["Save changes"].firstMatch
         XCTAssertTrue(save.waitForExistence(timeout: 4))
+        XCTAssertGreaterThan(save.frame.midY, app.frame.height * 0.4)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        let readCaption = app.buttons["maptalk.editable-post.read-caption"].firstMatch
+        XCTAssertTrue(readCaption.waitForExistence(timeout: 3))
+        readCaption.tap()
         let caption = app.descendants(matching: .any)["maptalk.editable-post.caption"].firstMatch
         XCTAssertTrue(caption.waitForExistence(timeout: 4))
         let expanded = NSPredicate { _, _ in save.frame.midY < app.frame.height * 0.25 }
@@ -35,11 +40,29 @@ final class ProfileMapInPlaceTests: XCTestCase {
         caption.tap()
         caption.typeText("abc")
         XCTAssertTrue((caption.value as? String)?.contains("abc") == true)
-        let grip = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: app.frame.midX, dy: save.frame.minY + 2))
-        grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0, dy: app.frame.height * 0.45)))
+        func pullDown() {
+            let grip = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: app.frame.midX, dy: save.frame.minY + 2))
+            grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0,
+                dy: min(app.frame.height * 0.55, app.frame.maxY - grip.screenPoint.y - 25))))
+        }
+        pullDown()
+        let compact = NSPredicate { _, _ in save.exists && save.frame.midY > app.frame.height * 0.4 }
+        if !compact.evaluate(with: save), !app.keyboards.firstMatch.exists { pullDown() }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: compact, object: save)], timeout: 4), .completed)
         let discard = app.buttons["Discard Changes"].firstMatch
+        XCTAssertFalse(discard.exists)
+        pullDown()
+        XCTAssertTrue(discard.waitForExistence(timeout: 4))
+        app.buttons["Keep Editing"].firstMatch.tap()
+        XCTAssertTrue(readCaption.waitForExistence(timeout: 3))
+        XCTAssertTrue(readCaption.label.contains("abc"))
+        pullDown()
         XCTAssertTrue(discard.waitForExistence(timeout: 4))
         discard.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 4))
+        XCTAssertFalse(save.exists)
+        row.tap()
         XCTAssertTrue(options.waitForExistence(timeout: 4))
         XCTAssertFalse(caption.exists)
         let text = app.descendants(matching: .any)["experience.real.caption." + postID].firstMatch
@@ -95,7 +118,7 @@ final class ProfileMapInPlaceTests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--mymap-layout-comparison", "--compare-map", "--compare-fullscreen",
-                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+                               "--profile-map-camera-fixture", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
         defer { app.terminate() }
         func capture(_ title: String) {
@@ -104,10 +127,21 @@ final class ProfileMapInPlaceTests: XCTestCase {
             image.lifetime = .keepAlways
             add(image)
         }
-        let single = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
-            "maptalk.mock-post.marker.", "湖边的清晨")).firstMatch
+        let single = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND NOT (value ENDSWITH %@)",
+            "maptalk.mock-post.marker.", " entries")).firstMatch
         let edit = app.buttons["profile-c.map.edit"]
         XCTAssertTrue(edit.waitForExistence(timeout: 10))
+        // The latest demo Post is on another continent. Start over Washington
+        // and verify that Edit exposes the pins without changing their places.
+        let stack = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "maptalk.posts.cluster.")).firstMatch
+        app.pinch(withScale: 0.36, velocity: -2)
+        XCTAssertTrue(stack.waitForExistence(timeout: 5))
+        capture("overview")
+        edit.tap()
+        XCTAssertTrue(stack.waitForNonExistence(timeout: 4))
+        edit.tap()
+        XCTAssertTrue(stack.waitForExistence(timeout: 4))
+        stack.tap()
         XCTAssertTrue(single.waitForExistence(timeout: 5))
         let originalFrame = single.frame
         capture("map")
@@ -135,15 +169,20 @@ final class ProfileMapInPlaceTests: XCTestCase {
         XCTAssertTrue(card.waitForNonExistence(timeout: 4))
         let group = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND value ENDSWITH %@",
             "maptalk.mock-post.marker.", " entries")).firstMatch
+        // A regional zoom can still leave a city-scale stack. Zoom into it
+        // before opening a same-place pin on the full Post timeline.
+        for _ in 0..<3 where !group.exists && stack.exists {
+            stack.tap()
+            if group.waitForExistence(timeout: 2) { break }
+        }
+        XCTAssertTrue(group.exists)
         group.tap()
-        let tiles = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "maptalk.post-folder.post."))
-        XCTAssertTrue(tiles.firstMatch.waitForExistence(timeout: 4))
-        tiles.firstMatch.tap()
         XCTAssertTrue(card.waitForExistence(timeout: 4))
-        XCTAssertTrue(tiles.firstMatch.exists)
-        XCTAssertTrue(dots.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["maptalk.post-folder.title"].exists)
+        XCTAssertTrue(group.exists)
+        XCTAssertFalse(dots.exists)
         XCTAssertTrue(edit.exists)
-        capture("grid")
+        capture("same-place-posts")
         app.buttons["profile-a.return-list"].tap()
         XCTAssertTrue(app.buttons["profile-b.open-map"].waitForExistence(timeout: 4))
         capture("back")
@@ -151,6 +190,17 @@ final class ProfileMapInPlaceTests: XCTestCase {
         XCTAssertTrue(single.waitForExistence(timeout: 5))
         single.tap()
         XCTAssertTrue(card.waitForExistence(timeout: 4))
+        let stamps = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@", "experience.real.timestamp."))
+        XCTAssertTrue(stamps.firstMatch.waitForExistence(timeout: 4))
+        let original = stamps.firstMatch.identifier
+        let left = app.coordinate(withNormalizedOffset: CGVector(dx: 0.18, dy: 0.79))
+        let right = app.coordinate(withNormalizedOffset: CGVector(dx: 0.82, dy: 0.79))
+        right.press(forDuration: 0.05, thenDragTo: left)
+        XCTAssertTrue(app.descendants(matching: .any)[original].firstMatch.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(stamps.firstMatch.waitForExistence(timeout: 4))
+        left.press(forDuration: 0.05, thenDragTo: right)
+        XCTAssertTrue(app.descendants(matching: .any)[original].firstMatch.waitForExistence(timeout: 4))
         app.buttons["profile-a.return-list"].tap()
         XCTAssertTrue(app.buttons["profile-b.open-map"].waitForExistence(timeout: 4))
     }

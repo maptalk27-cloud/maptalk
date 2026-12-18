@@ -105,8 +105,25 @@ final class ProfileArchiveSource: ObservableObject {
                 }, posts: posts)
             }.store(in: &subscriptions)
         }
-        guard !self.visiting else { return }
+        guard profile.isCurrentUser else { return }
         let archive = environment.myMapArchive
+        environment.mapPostNotebook.ownerProfileSnapshots(in: environment).sink { [weak self] snapshot in
+            guard let self else { return }
+            if notebookPlacements != snapshot.placements || removedNotebookIDs != snapshot.suppressedNotebookSourceIDs {
+                notebookPlacements = snapshot.placements
+                removedNotebookIDs = snapshot.suppressedNotebookSourceIDs
+                // Reposition only rows already authorized by the shared profile.
+                guestEntries = guestEntries.compactMap { entry in
+                    guard let post = entry.post else { return entry }
+                    guard !self.removedNotebookIDs.contains(post.id) else { return nil }
+                    return self.postEntry(post, isPrivate: false)
+                }
+            }
+            guard !self.visiting else { return }
+            notebookRecords = snapshot.records
+            publishOwnerArchive(archive.privateSnapshots.value.reels)
+        }.store(in: &subscriptions)
+        guard !self.visiting else { return }
         if let backend = environment.backend {
             backend.roadRecords.sink { [weak self, weak backend] records in
                 guard let self, let backend else { return }
@@ -167,18 +184,6 @@ final class ProfileArchiveSource: ObservableObject {
                 updateArchive(snap)
             }.store(in: &subscriptions)
         }
-        // Selection and folder-cover changes aren't edits. The map's committed
-        // projection also keeps each keystroke from rebuilding the owner grid.
-        environment.mapPostNotebook.ownerProfileSnapshots(in: environment).sink { [weak self] snapshot in
-            guard let self else { return }
-            notebookRecords = snapshot.records
-            notebookPlacements = snapshot.placements
-            removedNotebookIDs = snapshot.suppressedNotebookSourceIDs
-            if !removedNotebookIDs.isEmpty {
-                guestEntries.removeAll { entry in entry.post.map { self.removedNotebookIDs.contains($0.id) } == true }
-            }
-            publishOwnerArchive(archive.privateSnapshots.value.reels)
-        }.store(in: &subscriptions)
     }
 
     static func roadRow(_ road: RecordedRoad, owner: UUID, date: Date, isPrivate: Bool,
@@ -309,6 +314,11 @@ final class ProfileArchiveSource: ObservableObject {
     }
 
     private func postEntry(_ reel: RealPost, isPrivate: Bool, titleOverride: String? = nil) -> ProfileEntry {
+        var reel = reel
+        if let placement = notebookPlacements[reel.id] {
+            reel.center = .init(latitude: placement.latitude, longitude: placement.longitude)
+            reel.locationID = placement.locationID
+        }
         let title = titleOverride ?? RealPost.titleLine(in: reel.message) ?? reel.locationName ?? "Post"
         // A Post's custom location identity is never a directory POI or proof of a visit.
         return .init(id: "post:" + reel.id.uuidString, kind: .post, title: title, subtitle: reel.locationName ?? "",
@@ -403,12 +413,7 @@ final class ProfileArchiveSource: ObservableObject {
             if original.visibility == .privateOnly, original.capsuleId == nil || local[original.id]?.legacyBubbleMemberIDs != nil, !sharedPostIDs.contains(original.id) {
                 if let record = local[original.id] { return notebookEntry(record, original: original, owner: owner) }
             }
-            var post = original
-            if (original.visibility != .privateOnly || original.capsuleId != nil),
-               let placement = notebookPlacements[original.id] {
-                post.center = .init(latitude: placement.latitude, longitude: placement.longitude)
-                post.locationID = placement.locationID
-            }
+            let post = original
             let isShared: Bool
             if let backend = environment.backend, let receipt = backend.ownedMemories[post.id] {
                 isShared = receipt.ownerId == owner && receipt.owner.id == owner && receipt.kind == "reel"
@@ -435,34 +440,10 @@ final class ProfileArchiveSource: ObservableObject {
     }
 
     private func notebookEntry(_ record: MapEditablePostRecord, original: RealPost?, owner: UUID) -> ProfileEntry {
-        let edited = record.mapPost(ownerID: owner)
-        var post = original ?? edited
-        post.center = edited.center
-        post.locationID = edited.locationID
-        post.locationName = edited.locationName
-        post.message = edited.message
-        post.albumTitle = edited.albumTitle
-        post.albumBody = edited.albumBody
-        post.inlineBubbles = edited.inlineBubbles
-        post.inlineBubbleBody = edited.inlineBubbleBody
-        // Keep the editor's new ordering/deletions; reuse a matching original
-        // asset if it's already readable but the editor only has its opaque ID.
-        let originals = Dictionary((original?.attachments ?? []).map { ($0.id, $0) }, uniquingKeysWith: { lhs, _ in lhs })
-        post.attachments = edited.attachments.map { item in
-            guard let old = originals[item.id] else { return item }
-            switch (item.kind, old.kind) {
-            case (.photo(let url), .photo) where url.scheme == "mapflick-media": return old
-            case (.video(let url, let poster), .video(let oldURL, let oldPoster)):
-                var merged = item
-                merged.kind = .video(url: url.scheme == "mapflick-media" ? oldURL : url, poster: poster ?? oldPoster)
-                merged.videoMetadata = old.videoMetadata
-                return merged
-            default: return item
-            }
-        }
+        let post = record.applyingContent(to: original, owner: owner)
         // Use the same Title the owner edits on the map. Without one, postEntry
         // falls back to the caption; published originals keep their own title.
-        let title = record.notebookTitle ?? (environment.backend != nil ? edited.locationName : nil)
+        let title = record.notebookTitle ?? (environment.backend != nil ? post.locationName : nil)
         var entry = postEntry(post, isPrivate: true, titleOverride: title)
         entry.ownerOriginalBubbleIDs = record.legacyBubbleMemberIDs
         return entry

@@ -205,17 +205,16 @@ struct ExperienceDetailView: View {
     @Environment(\.experiencePOIVisitorSummary) var poiVisitorSummary
     @Environment(\.friendStoryPlaybackEnabled) private var parentPlaybackEnabled
     @Environment(\.friendStoryExpectedMedia) var storyExpectedMedia
+    @Environment(\.classicOwnerPostReader) var ownerAlbumID
     @Environment(\.friendStoryChildPresentationChanged) private var childPresentationChanged
     @Environment(\.backendSafetyMenuTrailingInset) private var safetyMenuTrailingInset
     @Environment(\.allowsPostManagementMenu) private var allowsPostManagementMenu
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.postCardPalette) private var postCardPalette
-    @Environment(\.colorScheme) private var inheritedCardColorScheme
     @Environment(\.profileCardSheetMotion) private var profileCardSheetMotion
     @Environment(\.postCompactViewportSize) private var postCompactViewportSize
     @Environment(\.personalPOIHistoryChronological) var personalPOIHistoryChronological
     @Environment(\.privateCheckInViewerID) var privateCheckInViewerID
-    @AppStorage(PostCardPalette.storageKey) private var preferredPostCardPalette: PostCardPalette = .white
     @State private var storyViewerState: POIStoryViewerState?
     @State private var selectedProfileContext: UserMapViewModel.Context?
     @State var editedCaptions: [UUID: (title: String?, body: String)] = [:]
@@ -502,7 +501,7 @@ struct ExperienceDetailView: View {
                 let pagesByID = Dictionary(pages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 ProfileSequencePager(items: pages.map(\.item), selection: selection,
                     isExpanded: isExpanded, motion: motion, background: { item in
-                        if case .real = item.mode { return preferredPostCardPalette.background }
+                        if case .real = item.mode { return postCardPalette.background }
                         return .black
                     }) { item in
                         if let page = pagesByID[item.id] { personalPOISequencePage(page, selection: selection) }
@@ -522,7 +521,7 @@ struct ExperienceDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(isClassicPostPreview ? preferredPostCardPalette.background : .black)
+        .background(isClassicPostPreview ? postCardPalette.background : .black)
         .overlay {
             if let current = personalPOIBrowsingContext {
                 personalPOIChrome(place: current.place, selection: current.selection,
@@ -545,12 +544,9 @@ struct ExperienceDetailView: View {
             onCollapsedTap: onCollapsedTap, onJourneyAvatarStackTap: onJourneyAvatarStackTap,
             journeyProvider: journeyProvider, userProvider: userProvider,
             onPOIContributorViewed: onPOIContributorViewed, isPOIContributorUnseen: isPOIContributorUnseen)
-            .environment(\.postCardPalette, isPost ? preferredPostCardPalette : .white)
-            .environment(\.colorScheme, isPost && usesClassicPostPreview
-                ? preferredPostCardPalette.colorScheme : inheritedCardColorScheme)
             .environment(\.friendStoryPlaybackEnabled, isMediaPlaybackActive && selection.wrappedValue == page.id)
             .environment(\.sharedPostPageSelected, selection.wrappedValue == page.id)
-            .background(isPost && usesClassicPostPreview ? preferredPostCardPalette.background : .black)
+            .background(isPost && usesClassicPostPreview ? postCardPalette.background : .black)
             .background(ExperiencePagerVerticalBounceGuard())
             .accessibilityHidden(selection.wrappedValue != page.id)
             .id(page.id)
@@ -583,7 +579,6 @@ struct ExperienceDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .modifier(PostVideoReaderScope(selectedPostID: currentData.hero?.real.id))
         // Personal instant cards use the same full-bleed canvas as home.
         // Expand the parent's proposal too; extending only the child media
         // leaves the native sheet's bottom safe-area strip exposed.
@@ -613,6 +608,7 @@ struct ExperienceDetailView: View {
                     .accessibilityHidden(true)
             }
         }
+        .modifier(PostVideoReaderScope(selectedPostID: currentData.hero?.real.id))
         .background((usesNeutralPreviewBackground ? postCardPalette.background : .black).ignoresSafeArea())
         .overlay(alignment: .topTrailing) {
             if allowsPostManagementMenu, isExpanded, let backend = environment.backend, !actionablePosts.isEmpty {
@@ -699,7 +695,7 @@ struct ExperienceDetailView: View {
                 ProfileSequencePager(items: context.pager.items,
                     selection: context.selection, isExpanded: isExpanded, motion: motion,
                     background: { item in
-                        if case .real = item.mode { return preferredPostCardPalette.background }
+                        if case .real = item.mode { return postCardPalette.background }
                         return .black
                     }) { item in
                         classicSequencePage(item, context: context)
@@ -721,7 +717,7 @@ struct ExperienceDetailView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .clipped()
-        .background(isClassicPostPreview ? preferredPostCardPalette.background : .black)
+        .background(isClassicPostPreview ? postCardPalette.background : .black)
         // Keep the native pager boundary stable across every page and detent.
         // Its hosted cards already handle their own content safe areas.
         .ignoresSafeArea(.container, edges: .bottom)
@@ -753,12 +749,10 @@ struct ExperienceDetailView: View {
             onPOIContributorViewed: onPOIContributorViewed,
             isPOIContributorUnseen: isPOIContributorUnseen
         )
-        .environment(\.postCardPalette, isPost ? preferredPostCardPalette : .white)
-        .environment(\.colorScheme, isPost ? preferredPostCardPalette.colorScheme : inheritedCardColorScheme)
         .environment(\.friendStoryPlaybackEnabled,
                      isMediaPlaybackActive && context.selection.wrappedValue == item.id)
         .environment(\.sharedPostPageSelected, context.selection.wrappedValue == item.id)
-        .background(isPost ? preferredPostCardPalette.background : .black)
+        .background(isPost ? postCardPalette.background : .black)
         .background(ExperiencePagerVerticalBounceGuard())
         .accessibilityHidden(context.selection.wrappedValue != item.id)
         .id(item.id)

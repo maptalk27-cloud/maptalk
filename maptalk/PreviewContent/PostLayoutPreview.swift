@@ -68,11 +68,6 @@ struct PostLayoutPreview: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            HStack {
-                Text("配色").font(.footnote)
-                Spacer()
-                PostCardPaletteSwitch()
-            }
             Picker("Post design", selection: $design) {
                 Text("原版").tag(PostSheetDesign.original)
                 Text("原版改进").tag(PostSheetDesign.refined)

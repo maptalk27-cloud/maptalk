@@ -1,3 +1,4 @@
+import Combine
 import MapKit
 import SwiftUI
 
@@ -12,25 +13,26 @@ struct MapPostEditor {
     let editingEnvironment: AppEnvironment?
     private var canEdit: Bool { editingEnvironment?.currentUser.id == ownerID }
     let snapshot: () -> MapEditablePostMapSnapshot
-    let store: () -> MapPostStore
     let enabled: () -> Bool
     let sheetVisible: () -> Bool
     let expanded: () -> Bool
     let previewID: () -> UUID?
-    let preview: (UUID, Bool) -> Void
+    let preview: (UUID) -> Void
     let dismissPreview: () -> Void
     var create: ((CLLocationCoordinate2D) -> Void)?
-    var permits: (CLLocationCoordinate2D) -> Bool = { _ in true }
+    private var permits: (CLLocationCoordinate2D) -> Bool {
+        { [editingEnvironment, ownerID] coordinate in
+            guard let environment = editingEnvironment, environment.myMapArchive.currentUserID == ownerID else { return false }
+            return environment.myMapArchive.postLocationLibrary.coverage.contains(
+                coordinate, currentLocation: MapStartupLocation.usable(environment.location.location.value))
+        }
+    }
     var beforeLift: () -> Void = {}
-    var beforeOpen: (UUID) -> Bool = { _ in true }
-    var didClose: () -> Void = {}
-    var didFinish: () -> Void = {}
-    var didChange: (MapEditablePostMapSnapshot, MapEditablePostMapSnapshot) -> Void = { _, _ in }
     var didMoveSelection: (MapEditablePostRecord) -> Void = { _ in }
     var usesPlaceNames = false
 
     private var organizer: MapPostOrganizer {
-        .init(drag: drag, store: store(), ownerID: ownerID, usesPlaceNames: usesPlaceNames)
+        .init(drag: drag, ownerID: ownerID, usesPlaceNames: usesPlaceNames)
     }
 
     private func requestDelete(_ record: MapEditablePostRecord) {
@@ -42,20 +44,7 @@ struct MapPostEditor {
     private func deleteOriginal(_ id: UUID) async throws {
         guard let environment = editingEnvironment, environment.currentUser.id == ownerID, drag.isEditingMap, !drag.isActive,
               let target = snapshot().records.first(where: { $0.id == id }) else { throw CancellationError() }
-        let layout = store()
         try await environment.mapPostNotebook.deleteMapOriginal(target, owner: ownerID)
-        guard environment.currentUser.id == ownerID else { return }
-        let previous = layout.mapObservation.snapshot
-        layout.forgetDeletedPlacement(id)
-        didChange(layout.mapObservation.snapshot, previous)
-        if let folder = drag.openFolderID, !snapshot().places.contains(where: { $0.id == folder && $0.count > 1 }) {
-            closeFolder()
-        }
-    }
-
-    func closeFolder() {
-        drag.closeFolder()
-        didClose()
     }
 
     var editing: Binding<Bool> {
@@ -67,117 +56,50 @@ struct MapPostEditor {
 
     func finishEditing() {
         drag.endOrganizing()
-        didClose()
-        didFinish()
     }
 
     func select(_ id: UUID) {
         guard enabled(), !drag.isActive else { return }
-        if drag.isEditingMap, drag.openFolderID != nil, !sheetVisible() {
-            closeFolder()
-            return
-        }
-        // Inspect a single marker in place. Browsing must not create a layout session.
-        let current = snapshot()
-        if let pin = current.places.first(where: { $0.cover.id == id && $0.count == 1 }) {
-            preview(pin.cover.id, false)
-            return
-        }
-        let data = store()
-        guard let record = data.records.first(where: { $0.id == id }) else { return }
-        let location = record.locationID
-        guard data.mapObservation.snapshot.places.contains(where: { $0.id == location && $0.count > 1 })
-        else { preview(id, false); return }
-        if drag.openFolderID == location, !sheetVisible() { closeFolder(); return }
-        if drag.openFolderID != location { drag.folderPage = 0 }
-        drag.folderAnchor = drag.projectPlace?(record.coordinate)
-        // A host with an existing sheet may defer opening until its dismissal.
-        guard beforeOpen(location) else { return }
-        drag.folderFrame = .zero
-        drag.openFolderID = location
+        preview(id)
     }
 
-    func annotations(highlight: UUID? = nil) -> some MapContent {
-        MapEditablePostAnnotations(snapshot: snapshot(), ownerID: ownerID,
-            drag: drag, canEdit: canEdit, openNotebookCollectionID: drag.openFolderID,
-            highlightedLocationID: highlight, onRequestDelete: requestDelete,
+    func annotations(in layer: PostMapLayer) -> some MapContent {
+        MapEditablePostAnnotations(layer: layer, ownerID: ownerID,
+            drag: drag, canEdit: canEdit, onRequestDelete: requestDelete,
             onSelectRecord: select)
     }
 
     var outsideTap: some View {
         let accepts = enabled() && !drag.isActive && !expanded()
-        // The previewing grid already handles its backdrop. For a single
-        // Post use the existing blank-map observer, never a blocking overlay.
-        let preview = sheetVisible()
-        let folder = preview ? nil : drag.openFolderID
-        return MapNotebookOutsideTap(collectionID: accepts ? folder : nil,
-            observesBlankMap: accepts && (preview ? drag.openFolderID == nil : drag.isEditingMap),
-            folderFrame: { drag.folderFrame }, titleFrame: { drag.notebookTitleFrame }) { folder, blank in
-                guard enabled(), !drag.isActive, !expanded(), drag.openFolderID == folder else { return }
-                if sheetVisible() {
-                    if blank { dismissPreview() }
-                } else if folder != nil { closeFolder() }
-                else if blank && drag.isEditingMap { finishEditing() }
-            }
-    }
-
-    @ViewBuilder var folder: some View {
-        if let id = drag.openFolderID, let place = snapshot().places.first(where: { $0.id == id }) {
-            let data = store()
-            let records = data.mapObservation.snapshot.records.filter { $0.locationID == id }
-                .sorted(by: MapEditablePostRecord.folderOrder)
-            if !records.isEmpty {
-                MapEditablePostFolder(records: records, drag: drag, canEdit: canEdit,
-                    groupTitle: MapNotebookTile.folderName(for: place),
-                    originOnMap: drag.folderAnchor, page: Binding(get: { drag.folderPage }, set: { drag.folderPage = $0 }),
-                    previewID: sheetVisible() ? previewID() : nil,
-                    onRename: { name in
-                        // The field can resign after the folder closes. Use its original ID.
-                        guard canEdit, data.accountID == ownerID else { return }
-                        let previous = data.mapObservation.snapshot
-                        if data.renameNotebookCollection(id, to: name) {
-                            didChange(data.mapObservation.snapshot, previous)
-                        }
-                    },
-                    onRequestDelete: requestDelete, onSelect: { preview($0, true) },
-                    onClose: { if sheetVisible() { dismissPreview() } else { closeFolder() } })
-                    .id(id)
-            }
+        return MapNotebookOutsideTap(observesBlankMap: accepts && (sheetVisible() || drag.isEditingMap)) {
+            guard enabled(), !drag.isActive, !expanded() else { return }
+            if sheetVisible() { dismissPreview() }
+            else if drag.isEditingMap { finishEditing() }
         }
     }
 
-    private func targets(_ proxy: MapProxy) -> [Target] {
-        MapPostOrganizer.targets(snapshot(), using: proxy)
-    }
-
-    private func hit(_ point: CGPoint, _ proxy: MapProxy) -> Target? {
-        MapPostOrganizer.hit(at: point, in: targets(proxy), openedCollection: drag.openFolderID)
-    }
-
-    func hold(proxy: MapProxy, frame: CGRect) -> MapPostCreationLongPress {
+    func hold(proxy: MapProxy, frame: CGRect, clusters: PostMapClusters) -> MapPostCreationLongPress {
         guard canEdit else { return MapPostCreationLongPress(isEnabled: false, onBegan: { _, _, _ in }) }
         let editing = drag.isEditingMap
+        func hit(_ point: CGPoint) -> Target? {
+            MapPostOrganizer.hit(at: point, in: MapPostOrganizer.targets(snapshot(), using: proxy, hiding: clusters.hidden))
+        }
         return MapPostCreationLongPress(isEnabled: (enabled() || drag.isActive) && !drag.isCardLift,
             isDragging: drag.isActive || editing,
             minimumPressDuration: editing ? 0 : MapPostCreationLongPress.sustainedDuration,
             shouldBeginAtPoint: { point in
+                guard !clusters.covers(point, using: proxy) else { return false }
                 if !editing && create != nil { return true }
-                return !expanded() && hit(point, proxy) != nil
-            },
-            excludesWindowPoint: { [weak drag] point in
-                guard let drag else { return false }
-                return drag.folderFrame.contains(point) || drag.notebookTitleFrame.contains(point)
+                return !expanded() && hit(point) != nil
             },
             preparePinHold: { point in
                 drag.pressedTarget = nil
-                guard enabled(), !expanded(), let target = hit(point, proxy) else { return nil }
+                guard enabled(), !expanded(), let target = hit(point) else { return nil }
                 drag.pressedTarget = target
                 drag.startEditing()
                 return {
                     guard editing, enabled() else { return }
-                    if let place = snapshot().places.first(where: { $0.id == target.locationID }) {
-                        select(place.cover.id)
-                    }
+                    select(target.postID)
                 }
             },
             onChanged: { if !drag.isCardLift { drag.update(finger: $0) } },
@@ -185,7 +107,7 @@ struct MapPostEditor {
             onCancelled: { _ in if !drag.isCardLift { drag.cancel() } }
         ) { point, window, offset in
             guard enabled() else { return }
-            if let target = drag.pressedTarget ?? hit(point, proxy) {
+            if let target = drag.pressedTarget ?? hit(point) {
                 lift(target, at: point, window: window, offset: offset, proxy: proxy, frame: frame)
             } else if !drag.isEditingMap, let coordinate = proxy.convert(point, from: .global) {
                 create?(coordinate)
@@ -208,48 +130,33 @@ struct MapPostEditor {
                       proxy: MapProxy, frame: CGRect) {
         let area = bounds(frame)
         guard !expanded(), !area.isEmpty, !drag.isActive else { return }
-        let data = store()
-        guard let id = snapshot().places.first(where: { $0.id == target.locationID })?.cover.id,
-              let record = data.records.first(where: { $0.id == id }), !data.isTransientDraft(id) else { return }
-        let group = data.mapObservation.snapshot.places.first { $0.id == record.locationID }
+        guard let record = snapshot().records.first(where: { $0.id == target.postID }) else { return }
         beforeLift()
-        organizer.liftPin(record, place: group, at: point, hit: target, targets: targets(proxy),
+        organizer.liftPin(record, at: point, hit: target,
             tipBounds: area, window: window, windowOffset: offset, using: proxy, allows: permits)
     }
 
-    private func liftOne(_ id: UUID, at point: CGPoint, window: UIWindow, tile: CGRect?,
+    private func liftOne(_ id: UUID, at point: CGPoint, window: UIWindow,
                          proxy: MapProxy, frame: CGRect) {
         guard enabled(), !drag.isActive, !expanded() else { return }
-        let data = store()
-        guard let record = data.records.first(where: { $0.id == id }), !data.isTransientDraft(id) else { return }
+        guard let record = snapshot().records.first(where: { $0.id == id }) else { return }
         let area = bounds(frame)
         guard !area.isEmpty else { return }
-        let remainder = data.mapObservation.snapshot.records.filter {
-            $0.locationID == record.locationID && $0.id != id
-        }.min { MapEditablePostRecord.folderOrder($0, $1) }
-        if let tile {
-            guard !sheetVisible(), drag.openFolderID == record.locationID else { return }
-            beforeLift()
-            let surface = CGRect(origin: frame.origin, size: CGSize(width: frame.width, height: max(0, frame.height - 72)))
-            organizer.liftFromFolder(record, remainder: remainder, at: point, in: window, sourceFrame: tile,
-                targets: targets(proxy), bounds: area, dropSurface: surface, using: proxy, allows: permits)
-        } else {
-            guard sheetVisible(), previewID() == id else { return }
-            beforeLift()
-            let tip = CGPoint(x: point.x, y: point.y + PostPlaceMapMarker.markerSize.height / 2)
-            let travel = CGRect(x: window.bounds.minX + 42, y: window.bounds.minY,
-                width: max(1, window.bounds.width - 84),
-                height: max(1, window.bounds.height - 34))
-            drag.begin(record: record, postCount: 1, finger: point, tip: tip, targets: targets(proxy), bounds: area,
-                isCardLift: true, remainingCover: remainder?.mapPinArtwork(usingPlaceName: usesPlaceNames),
-                travelBounds: travel) { [permits] point in
-                    guard let coordinate = proxy.convert(point, from: .global) else { return false }
-                    return permits(coordinate)
-                }
-            drag.liftPreview.show(record: record.mapPinArtwork(usingPlaceName: usesPlaceNames),
-                ownerID: ownerID, at: tip, in: window)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        }
+        guard sheetVisible(), previewID() == id else { return }
+        beforeLift()
+        let tip = CGPoint(x: point.x, y: point.y + PostPlaceMapMarker.markerSize.height / 2)
+        let travel = CGRect(x: window.bounds.minX + 42, y: window.bounds.minY,
+            width: max(1, window.bounds.width - 84),
+            height: max(1, window.bounds.height - 34))
+        drag.begin(record: record, finger: point, tip: tip, bounds: area,
+            isCardLift: true,
+            travelBounds: travel) { [permits] point in
+                guard let coordinate = proxy.convert(point, from: .global) else { return false }
+                return permits(coordinate)
+            }
+        drag.liftPreview.show(record: record.mapPinArtwork(usingPlaceName: usesPlaceNames),
+            ownerID: ownerID, at: tip, in: window)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     private func drop(_ point: CGPoint, proxy: MapProxy, frame: CGRect) {
@@ -257,37 +164,22 @@ struct MapPostEditor {
         var release = MapEditablePostPinDrag.Release.cancelled
         defer { if drag.isActive { drag.finish(release) } }
         drag.update(finger: point)
-        guard canEdit, enabled(), !expanded(), !drag.isCardLift || drag.canDrop,
-              drag.hasMoved, let source = drag.record, frame.contains(drag.dropTip),
-              let coordinate = proxy.convert(drag.dropTip, from: .global),
+        guard canEdit, enabled(), !expanded(), drag.canDrop,
+              drag.hasMoved, let source = drag.record, frame.contains(drag.tip),
+              let coordinate = proxy.convert(drag.tip, from: .global),
               CLLocationCoordinate2DIsValid(coordinate) else { return }
-        let data = store()
-        let destination = drag.target?.locationID
-        // Revalidate a new location on release, not just at the start of a hold.
-        guard destination != nil || permits(coordinate) else { return }
-        let selected = previewID().flatMap { id in data.records.first { $0.id == id } }
-        let movingSelection = drag.isCardLift ? selected?.id == source.id : selected?.locationID == source.locationID
-        let previous = data.mapObservation.snapshot
-        release = organizer.commit(source, to: coordinate, joining: destination, using: proxy)
-        if case .cancelled = release { return }
-        if !drag.isCardLift || drag.isFolderLift { closeFolder() }
-        if let id = drag.openFolderID, !data.mapObservation.snapshot.places.contains(where: { $0.id == id && $0.count > 1 }) {
-            closeFolder()
-        }
-        if movingSelection, let current = data.selectedRecord { didMoveSelection(current) }
-        didChange(data.mapObservation.snapshot, previous)
+        guard permits(coordinate), let notebook = editingEnvironment?.mapPostNotebook,
+              notebook.accountID == ownerID,
+              let moved = notebook.movePost(source.id, to: coordinate, isDraft: source.isDraft) else { return }
+        release = .placed
+        if previewID() == moved.id { didMoveSelection(moved) }
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
     }
 
     private func connect(_ proxy: MapProxy, frame: CGRect) {
-        if !canEdit { drag.clearCardLiftActions() }
-        drag.projectPlace = { proxy.convert($0, to: .global) }
-        guard canEdit else { return }
+        guard canEdit else { drag.clearCardLiftActions(); return }
         drag.cardLiftBegan = { id, point, window in
-            liftOne(id, at: point, window: window, tile: nil, proxy: proxy, frame: frame)
-        }
-        drag.folderLiftBegan = { id, point, window, source in
-            liftOne(id, at: point, window: window, tile: source, proxy: proxy, frame: frame)
+            liftOne(id, at: point, window: window, proxy: proxy, frame: frame)
         }
         drag.cardLiftChanged = { [weak drag] point in
             guard let drag, drag.isCardLift else { return }
@@ -301,7 +193,7 @@ struct MapPostEditor {
     }
 
     func overlay(proxy: MapProxy, frame: CGRect) -> some View {
-        MapEditablePostDragOverlay(drag: drag, ownerID: ownerID, places: snapshot().places)
+        MapEditablePostDragOverlay(drag: drag, ownerID: ownerID)
             .modifier(MapPostPrompt(target: Binding(
                 get: { drag.deletionTarget.map(MapPostConfirmation.delete) },
                 set: { if $0 == nil { drag.deletionTarget = nil } }
@@ -312,7 +204,6 @@ struct MapPostEditor {
             .onChange(of: frame) { _, next in connect(proxy, frame: next) }
 
             .onChange(of: enabled()) { _, _ in connect(proxy, frame: frame) }
-            .onChange(of: drag.openFolderID) { _, _ in connect(proxy, frame: frame) }
             .onChange(of: sheetVisible()) { _, _ in connect(proxy, frame: frame) }
             .onChange(of: snapshot().recordIDs) { _, _ in connect(proxy, frame: frame) }
             .onDisappear { drag.clearCardLiftActions(); drag.cancel() }

@@ -76,15 +76,12 @@ struct FriendStorySheetChrome: ViewModifier {
     @ObservedObject var navigation: FriendStoryNavigation
     @ObservedObject var motion: ProfileCardSheetMotion
     var feedPresentation: MapTalkFeedPresentation = .personStory
-    @AppStorage(PostCardPalette.storageKey) private var palette: PostCardPalette = .white
-    @Environment(\.colorScheme) private var inheritedColorScheme
+    @Environment(\.postCardPalette) private var palette
 
     func body(content: Content) -> some View {
         let isPost = feedPresentation == .posts && navigation.routes.isEmpty
         content
             .environment(\.profileCardSheetMotion, motion)
-            .environment(\.postCardPalette, isPost ? palette : .white)
-            .environment(\.colorScheme, isPost ? palette.colorScheme : inheritedColorScheme)
             .background(isPost ? AnyShapeStyle(palette.background) : AnyShapeStyle(.thinMaterial))
             .onChangeCompat(of: navigation.routes.last?.id) { _ in motion.isPaging = false }
             .onChangeCompat(of: MapTalkCardContentIdentity(

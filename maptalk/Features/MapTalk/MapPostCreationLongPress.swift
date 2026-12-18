@@ -29,9 +29,6 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
     /// Optional pre-recognition hit test in the same SwiftUI global space as
     /// the phase callbacks. A rejected point leaves native map gestures alone.
     var shouldBeginAtPoint: ((CGPoint) -> Bool)? = nil
-    /// Reject native overlays before the map hold can claim their long presses.
-    /// Unlike map callbacks, these hit-test points are UIWindow-local.
-    var excludesWindowPoint: ((CGPoint) -> Bool)? = nil
     /// A held notebook pin can enter organizing without lifting its artwork.
     /// A returned action handles release in place; movement starts the actual lift.
     typealias StationaryRelease = () -> Void
@@ -46,7 +43,6 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
     func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
         Coordinator(isEnabled: isEnabled, isDragging: isDragging,
                     converter: converter, shouldBeginAtPoint: shouldBeginAtPoint,
-                    excludesWindowPoint: excludesWindowPoint,
                     onCancelled: onCancelled)
     }
 
@@ -71,7 +67,6 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
         context.coordinator.isDragging = isDragging
         context.coordinator.converter = context.converter
         context.coordinator.shouldBeginAtPoint = shouldBeginAtPoint
-        context.coordinator.excludesWindowPoint = excludesWindowPoint
         context.coordinator.onCancelled = onCancelled
         if recognizer.state != .began, recognizer.state != .changed,
            recognizer.minimumPressDuration != minimumPressDuration {
@@ -183,7 +178,6 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
         var isDragging: Bool
         var converter: CoordinateSpaceConverter
         var shouldBeginAtPoint: ((CGPoint) -> Bool)?
-        var excludesWindowPoint: ((CGPoint) -> Bool)?
         var onCancelled: ((CGPoint) -> Void)?
         var hasBegun = false
         var lastPoint: CGPoint?
@@ -193,12 +187,11 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
         var pickup = MapNotebookPickupTravel()
         init(isEnabled: Bool, isDragging: Bool, converter: CoordinateSpaceConverter,
              shouldBeginAtPoint: ((CGPoint) -> Bool)?,
-             excludesWindowPoint: ((CGPoint) -> Bool)?, onCancelled: ((CGPoint) -> Void)?) {
+             onCancelled: ((CGPoint) -> Void)?) {
             self.isEnabled = isEnabled
             self.isDragging = isDragging
             self.converter = converter
             self.shouldBeginAtPoint = shouldBeginAtPoint
-            self.excludesWindowPoint = excludesWindowPoint
             self.onCancelled = onCancelled
         }
 
@@ -215,11 +208,7 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard isEnabled, !isMapPostRemoveTouch(touch.view) else { return false }
-            // SwiftUI overlays may share a UIKit recognizer host with the map.
-            if let window = touch.view?.window,
-               excludesWindowPoint?(touch.location(in: window)) == true { return false }
-            return true
+            isEnabled && !isMapPostRemoveTouch(touch.view)
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -263,11 +252,8 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
 /// An observer on the existing window, not another map hit surface.
 @MainActor
 struct MapNotebookOutsideTap: UIViewRepresentable {
-    let collectionID: UUID?
     let observesBlankMap: Bool
-    let folderFrame: () -> CGRect
-    let titleFrame: () -> CGRect
-    let onOutsideTap: (UUID?, Bool) -> Void
+    let onOutsideTap: () -> Void
 
     func makeUIView(context: Context) -> Probe {
         let probe = Probe()
@@ -277,26 +263,19 @@ struct MapNotebookOutsideTap: UIViewRepresentable {
     }
 
     func updateUIView(_ probe: Probe, context: Context) {
-        probe.collectionID = collectionID
         probe.observesBlankMap = observesBlankMap
-        probe.folderFrame = folderFrame
-        probe.titleFrame = titleFrame
         probe.onOutsideTap = onOutsideTap
         probe.updateAttachment()
     }
 
     static func dismantleUIView(_ probe: Probe, coordinator: ()) {
-        probe.collectionID = nil
         probe.observesBlankMap = false
         probe.updateAttachment()
     }
 
     final class Probe: UIView, UIGestureRecognizerDelegate {
-        var collectionID: UUID?
         var observesBlankMap = false
-        var folderFrame: (() -> CGRect)?
-        var titleFrame: (() -> CGRect)?
-        var onOutsideTap: ((UUID?, Bool) -> Void)?
+        var onOutsideTap: (() -> Void)?
         private lazy var observer: TouchObserver = {
             let gesture = TouchObserver(target: self, action: #selector(didTap(_:)))
             gesture.cancelsTouchesInView = false
@@ -313,18 +292,17 @@ struct MapNotebookOutsideTap: UIViewRepresentable {
         }
 
         func updateAttachment() {
-            let target = collectionID != nil || observesBlankMap ? window : nil
+            let target = observesBlankMap ? window : nil
             guard observer.view !== target else { return }
             observer.view?.removeGestureRecognizer(observer)
             target?.addGestureRecognizer(observer)
         }
 
         @objc private func didTap(_ gesture: UITapGestureRecognizer) {
-            guard gesture.state == .ended, let start = observer.start, let window else { return }
+            guard gesture.state == .ended, let window else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.window === window, self.collectionID == start.id,
-                      self.observesBlankMap == start.organizing else { return }
-                self.onOutsideTap?(start.id, start.blankMap)
+                guard let self, self.window === window, self.observesBlankMap else { return }
+                self.onOutsideTap?()
             }
         }
 
@@ -340,29 +318,20 @@ struct MapNotebookOutsideTap: UIViewRepresentable {
 
     private final class TouchObserver: UITapGestureRecognizer {
         weak var probe: Probe?
-        var start: (id: UUID?, point: CGPoint, timestamp: TimeInterval, organizing: Bool, blankMap: Bool)?
+        var start: (point: CGPoint, timestamp: TimeInterval)?
         override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
             guard start == nil, touches.count == 1, let touch = touches.first,
                   !isMapPostRemoveTouch(touch.view),
-                  let window = touch.window, let probe else { state = .failed; return }
-            let point = touch.location(in: window)
-            if probe.collectionID != nil {
-                guard Self.isMapTouch(touch.view, includingPins: true),
-                      let rect = probe.folderFrame?(), !rect.isEmpty, !rect.contains(point),
-                      probe.titleFrame?().contains(point) != true
-                else { state = .failed; return }
-            }
-            let blankMap = probe.observesBlankMap && Self.isMapTouch(touch.view, includingPins: false)
-            guard probe.collectionID != nil || blankMap else { state = .failed; return }
-            // Alert actions must not also dismiss the folder or finish map editing.
+                  let window = touch.window, probe?.observesBlankMap == true,
+                  Self.isMapTouch(touch.view) else { state = .failed; return }
             var controller = window.rootViewController
             while let presented = controller?.presentedViewController {
                 if presented is UIAlertController { state = .failed; return }
                 controller = presented
             }
-            start = (probe.collectionID, point, touch.timestamp, probe.observesBlankMap, blankMap)
+            start = (touch.location(in: window), touch.timestamp)
             super.touchesBegan(touches, with: event)
         }
 
@@ -379,10 +348,10 @@ struct MapNotebookOutsideTap: UIViewRepresentable {
             super.touchesEnded(touches, with: event)
         }
 
-        private static func isMapTouch(_ touchedView: UIView?, includingPins: Bool) -> Bool {
+        private static func isMapTouch(_ touchedView: UIView?) -> Bool {
             var ancestor = touchedView
             while let view = ancestor {
-                if !includingPins && (view is MKAnnotationView || view is UIControl) { return false }
+                if view is MKAnnotationView || view is UIControl { return false }
                 if view is MKMapView { return true }
                 ancestor = view.superview
             }

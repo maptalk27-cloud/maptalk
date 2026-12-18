@@ -22,7 +22,7 @@ struct HomeBubbleContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appEnv) private var environment
     @Environment(\.profileCardSheetMotion) private var motion
-    @AppStorage(PostCardPalette.storageKey) private var palette: PostCardPalette = .white
+    @Environment(\.postCardPalette) private var palette
     @State private var activeChildPresentations: Set<UUID> = []
     @State private var isKeyboardVisible = false
     @State private var selectedPageID: UUID?
@@ -194,7 +194,6 @@ struct HomeBubbleContentView: View {
                 )
             }
         }
-        .environment(\.postCardPalette, isPost(item) ? palette : .white)
         .environment(\.colorScheme, isPost(item) ? palette.colorScheme : .dark)
         .environment(\.friendStoryPlaybackEnabled, playbackActive)
         .environment(\.sharedPostPageSelected, isSelected)

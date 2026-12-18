@@ -9,14 +9,11 @@ struct MapPostPageControl: UIViewRepresentable {
     let activeColor: UIColor
     let inactiveColor: UIColor
     let accessibilityID: String
-    var addPage: Int? = nil
     let onSelect: (_ page: Int, _ scrubbing: Bool) -> Void
 
     final class Coordinator: NSObject {
         var onSelect: (Int, Bool) -> Void
-        var addPage: Int?
         var isScrubbing = false
-        let plus = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 9, weight: .semibold))
 
         init(onSelect: @escaping (Int, Bool) -> Void) { self.onSelect = onSelect }
 
@@ -73,18 +70,6 @@ struct MapPostPageControl: UIViewRepresentable {
         context.coordinator.onSelect = onSelect
         let n = max(0, count)
         if control.numberOfPages != n { control.numberOfPages = n }
-        let newAdd = addPage.flatMap { (0..<n).contains($0) ? $0 : nil }
-        if context.coordinator.addPage != newAdd {
-            if let old = context.coordinator.addPage, old < n {
-                control.setIndicatorImage(nil, forPage: old)
-                control.setCurrentPageIndicatorImage(nil, forPage: old)
-            }
-            if let newAdd {
-                control.setIndicatorImage(context.coordinator.plus, forPage: newAdd)
-                control.setCurrentPageIndicatorImage(context.coordinator.plus, forPage: newAdd)
-            }
-            context.coordinator.addPage = newAdd
-        }
         let selected = min(max(0, page), max(0, n - 1))
         // During a thumb scrub, UIKit is ahead of the SwiftUI render pass.
         // Don't snap the indicator back to the pager's previous position.

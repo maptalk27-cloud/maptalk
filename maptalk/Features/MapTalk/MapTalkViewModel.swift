@@ -172,8 +172,7 @@ final class MapTalkViewModel: ObservableObject {
     private let nearbyPlaceRefresh = PassthroughSubject<CLLocationCoordinate2D, Never>()
     // Derived from the account's durable local archive, not an Apple directory
     // query. GPS and camera changes never rebuild the owned history/index.
-    @Published private(set) var postLocationLibrary = MapTalkPostLocationLibrary.empty
-    private var postLocationCache = MapTalkPostLocationCache()
+    var postLocationLibrary: MapTalkPostLocationLibrary { environment.myMapArchive.postLocationLibrary }
     private var backendMapSearch: Task<Void, Never>?
     private var lastBackendMapRegion: MKCoordinateRegion?
     @Published private(set) var withdrawnPublicMemoryIDs: Set<UUID> = []
@@ -1072,16 +1071,7 @@ final class MapTalkViewModel: ObservableObject {
         // One atomic snapshot after archive writes, including the initial local
         // cache. Never rebuild grouping/coverage from a body or GPS callback.
         environment.myMapArchive.privateSnapshots
-            .sink { [weak self] snapshot in
-                guard let self else { return }
-                if postLocationCache.update(ownPosts: snapshot.reels, visitedPlaces: snapshot.pois,
-                                            currentUserID: environment.myMapArchive.currentUserID) {
-                    postLocationLibrary = postLocationCache.library
-                } else {
-                    // POI metadata may still change without changing Post areas.
-                    objectWillChange.send()
-                }
-            }
+            .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
         environment.myMapArchive.$publicPOIOverlays

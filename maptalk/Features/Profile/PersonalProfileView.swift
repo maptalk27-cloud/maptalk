@@ -12,9 +12,6 @@ struct PersonalProfileView: View {
     @State private var section: ProfileKind = .post
     @State private var filters: [ProfileKind: ProfileFilterState] = [:]
     @State private var isMap = false
-    @State private var postLayout = ProfilePostLayout()
-    @State private var loadedLayoutFile: URL?
-    @State private var layoutError = false
     @State private var ownerViewport: MapCameraPosition?
     @State private var fromRow = false
     private enum MapFocus { case none, overOverview, hidingTabs }
@@ -51,37 +48,10 @@ struct PersonalProfileView: View {
             .toolbar(.hidden, for: .navigationBar)
             .toolbar(guest || (isMap && (fromRow || mapFocus == .hidingTabs)) ? .hidden : .automatic, for: .tabBar)
         }
-        .onChange(of: layoutFile, initial: true) { _, file in
-            loadedLayoutFile = nil
-            postLayout = ProfilePostLayout()
-            guard let file else { return }
-            do {
-                postLayout = try ProfilePostLayout.load(from: file)
-                loadedLayoutFile = file
-            } catch { layoutError = true }
-        }
-        .alert("Map layout unavailable", isPresented: $layoutError) {
-            Button("OK", role: .cancel) {}
-        } message: { Text("Changes to the layout couldn't be saved on this device.") }
         .task(id: bookmarkDemand) {
             guard bookmarkDemand else { return }
             await source.prepareBookmarks(all: true)
         }
-    }
-
-    private var layoutFile: URL? {
-        guard !source.visiting else { return nil }
-        var namespace = environment.backend?.privateMapEditorNamespace ?? "demo-\(environment.currentUser.id)"
-        #if DEBUG && targetEnvironment(simulator)
-        if MyMapLayoutComparisonPreview.isRequested { namespace = "comparison-" + namespace }
-        #endif
-        return URL.applicationSupportDirectory.appending(path: "ProfilePostLayouts/\(namespace).json")
-    }
-
-    private func saveLayout(_ snapshot: MapEditablePostMapSnapshot, replacing previous: MapEditablePostMapSnapshot) {
-        guard let file = loadedLayoutFile, file == layoutFile else { layoutError = true; return }
-        postLayout.accept(snapshot, replacing: previous)
-        do { try postLayout.save(to: file) } catch { layoutError = true }
     }
 
     private var bookmarkDemand: Bool {
@@ -106,18 +76,19 @@ struct PersonalProfileView: View {
             .post: visible.lazy.filter { $0.kind == .post }.count
         ]
         let key = guest ? .post : section
-        let archiveFilter: Binding<ProfileFilterState> = guest ? .constant(.init())
-            : Binding(get: { filters[key] ?? .init() }, set: { filters[key] = $0 })
+        func archiveFilter(_ kind: ProfileKind) -> Binding<ProfileFilterState> {
+            guest ? .constant(.init()) : Binding(get: { filters[kind] ?? .init() }, set: { filters[kind] = $0 })
+        }
         return UserProfileView(viewModel: source.profile,
             personalArchive: .init(isGuest: guest, section: $section, counts: counts,
                 toggleAudience: toggleAudience,
                 openMap: openOverview,
                 filterBar: guest ? nil : ProfileFilterBar(
-                    state: archiveFilter, entries: key == .post ? source.ownerPostGrid : source.entries,
+                    state: archiveFilter(key), entries: key == .post ? source.ownerPostGrid : source.entries,
                     section: key),
-                archive: { scroll in
+                archive: { scroll, kind in
                     PersonalProfileArchive(source: source, isGuest: guest,
-                                           section: $section, filter: archiveFilter, scroll: scroll,
+                                           section: kind, filter: archiveFilter(kind), scroll: scroll,
                                            returningPostID: $returningPostID) { entry, queue in
                         returningPostID = nil
                         request = .init(entry: entry, queue: queue)
@@ -142,15 +113,15 @@ struct PersonalProfileView: View {
             let missing = Set(request.queue.map(\.id)).subtracting(filtered.map(\.id))
             filtered += allowed.filter { $0.kind == .post && missing.contains($0.id) }
         }
-        let visible = editable ? postLayout.applying(to: filtered) : filtered
         let tools: ((Binding<Bool>, Binding<Bool>) -> ProfileOwnerMapTools)? = editable ? { editing, showingFilters in
             ProfileOwnerMapTools(filters: $mapFilters, layers: $layers, editing: editing,
                                  entries: allowed, showingFilters: showingFilters)
         } : nil
-        return ProfileMapView(entries: visible, environment: environment, isGuestPreview: guest,
-            postOwnerID: profileMap ? source.user.id : nil,
-            ownerTools: tools, acceptLayout: saveLayout,
-            folderNames: editable ? postLayout.names : [:], request: $request,
+        return ProfileMapView(entries: filtered, environment: environment, isGuestPreview: guest,
+            postOrder: guest ? source.guestEntries : source.ownerPostGrid,
+            postOwnerID: source.user.id,
+            ownerTools: tools,
+            request: $request,
             initialViewport: guest || fromRow ? nil : ownerViewport,
             onLeaveOverview: { ownerViewport = $0 },
             onBackToList: { lastPost in

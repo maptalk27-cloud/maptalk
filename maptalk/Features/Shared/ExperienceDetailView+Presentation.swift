@@ -34,6 +34,11 @@ extension ExperienceDetailView {
                 result.attachments.removeAll { !verifiedMediaIDs.contains($0.id) }
                 return .real(result, user)
             }
+            if ownerAlbumID == post.id, let hydrated = hydratedPosts[post.id], hydrated.userId == post.userId {
+                var resolved = post
+                resolved.attachments = post.resolvingAlbum(from: hydrated.attachments)
+                return .real(resolved, user)
+            }
             return .real(Self.mergingMedia(into: post, from: hydratedPosts[post.id]), user)
         case let .poi(place):
             return .poi(Self.mergingMedia(into: place, from: hydratedPlaces[place.id]))
@@ -459,7 +464,8 @@ extension ExperienceDetailView {
                 mode: .card,
                 showsPlaceholderBadge: false,
                 usesAspectFit: false,
-                isPlaybackActive: isMediaPlaybackActive
+                isPlaybackActive: isMediaPlaybackActive,
+                singlePostID: data.hero?.real.id
             )
             .allowsHitTesting(false)
             .ignoresSafeArea()

@@ -68,7 +68,7 @@ struct MapEditablePostRecord: Identifiable, Codable, Equatable {
     var latitude: Double
     var longitude: Double
     var placeName: String
-    /// Optional authored title, independent from the pin and its folder name.
+    /// Optional authored title, independent from the place name.
     var title: String? = nil
     var caption: String
     var photos: [MapEditablePostPhoto]
@@ -89,7 +89,7 @@ struct MapEditablePostRecord: Identifiable, Codable, Equatable {
         .init(latitude: latitude, longitude: longitude)
     }
 
-    nonisolated static func folderOrder(_ lhs: Self, _ rhs: Self) -> Bool {
+    nonisolated static func newestFirst(_ lhs: Self, _ rhs: Self) -> Bool {
         lhs.createdAt != rhs.createdAt ? lhs.createdAt > rhs.createdAt : lhs.id.uuidString < rhs.id.uuidString
     }
 
@@ -122,7 +122,44 @@ struct MapEditablePostRecord: Identifiable, Codable, Equatable {
     }
 }
 
-/// Metadata of an intentionally grouped set of local notebook entries, never a POI name.
+extension MapEditablePostRecord {
+    func applyingContent(to original: RealPost?, owner: UUID) -> RealPost {
+        let edited = mapPost(ownerID: owner)
+        var post = original ?? edited
+        post.center = edited.center
+        post.locationID = edited.locationID
+        post.locationName = edited.locationName
+        post.message = edited.message
+        post.albumTitle = edited.albumTitle
+        post.albumBody = edited.albumBody
+        post.inlineBubbles = edited.inlineBubbles
+        post.inlineBubbleBody = edited.inlineBubbleBody
+        post.attachments = edited.resolvingAlbum(from: original?.attachments ?? [])
+        return post
+    }
+}
+
+extension RealPost {
+    func resolvingAlbum(from available: [Attachment]) -> [Attachment] {
+        // Keep the editor's new ordering/deletions; reuse a matching original
+        // asset if it's already readable but the editor only has its opaque ID.
+        let originals = Dictionary(available.map { ($0.id, $0) }, uniquingKeysWith: { lhs, _ in lhs })
+        return attachments.map { item in
+            guard let old = originals[item.id] else { return item }
+            switch (item.kind, old.kind) {
+            case (.photo(let url), .photo) where url.scheme == "mapflick-media": return old
+            case (.video(let url, let poster), .video(let oldURL, let oldPoster)):
+                var merged = item
+                merged.kind = .video(url: url.scheme == "mapflick-media" ? oldURL : url, poster: poster ?? oldPoster)
+                merged.videoMetadata = old.videoMetadata
+                return merged
+            default: return item
+            }
+        }
+    }
+}
+
+/// Read and round-trip the old local labels only; they no longer drive the map.
 struct NotebookCollectionMetadata: Codable, Equatable {
     var createdAt: Date
     var title: String?
@@ -131,67 +168,18 @@ struct NotebookCollectionMetadata: Codable, Equatable {
 /// Cached map-only projection. Text editing observes the store separately, so
 /// changing a caption need not rebuild the homepage's entire MapContent tree.
 struct MapEditablePostMapSnapshot {
-    struct Place: Identifiable {
-        let id: UUID
-        let cover: MapEditablePostRecord
-        let count: Int
-        let isSelected: Bool
-        let latestCreatedAt: Date
-        let notebookCoverRecords: [MapEditablePostRecord]
-        let notebookCollectionTitle: String?
-        let notebookCollectionDate: Date
-
-        /// Artwork follows the first visible folder tile, not the Post the editor resumes.
-        /// During a split, show the next tile without mutating the folder or its order.
-        func folderFront(omitting id: UUID? = nil) -> MapEditablePostRecord? {
-            notebookCoverRecords.first { $0.id != id }
-        }
-    }
-
     static let empty = Self(records: [], selectedID: nil)
-    static func layoutPreview(_ records: [MapEditablePostRecord]) -> Self {
-        Self(records: records, selectedID: nil, includesNotebookCovers: true)
-    }
-    /// Committed values for every entry, not just a folder's nine cover tiles.
     let records: [MapEditablePostRecord]
     let selectedID: UUID?
-    let places: [Place]
     let recordIDs: Set<UUID>
     let suppressedNotebookSourceIDs: Set<UUID>
-    let locationIDs: Set<UUID>
-    var hasSelection: Bool { places.contains(where: \.isSelected) }
+    var hasSelection: Bool { selectedID.map(recordIDs.contains) ?? false }
 
-    fileprivate init(records: [MapEditablePostRecord], selectedID: UUID?, preferredRecordIDs: [UUID: UUID] = [:],
-                     selectedLocationID: UUID? = nil, suppressedNotebookSourceIDs: Set<UUID> = [],
-                     notebookCollections: [UUID: NotebookCollectionMetadata] = [:], includesNotebookCovers: Bool = false,
-                     usesPrivatePlaceNames: Bool = false) {
+    init(records: [MapEditablePostRecord], selectedID: UUID?, suppressedNotebookSourceIDs: Set<UUID> = []) {
         self.records = records
         self.selectedID = selectedID
         self.suppressedNotebookSourceIDs = suppressedNotebookSourceIDs
         recordIDs = Set(records.map(\.id))
-        locationIDs = Set(records.map(\.locationID))
-        places = Dictionary(grouping: records, by: \.locationID).compactMap { locationID, records -> Place? in
-            let sorted = records.sorted(by: MapEditablePostRecord.folderOrder)
-            guard let latest = sorted.first else { return nil }
-            let selected = sorted.first { $0.id == selectedID }
-            let preferred = sorted.first { $0.id == preferredRecordIDs[locationID] }
-            let legacyCover = sorted.first { !$0.photos.isEmpty }
-                ?? sorted.first { !$0.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || !$0.placeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                ?? latest
-            let collection = notebookCollections[locationID]
-            let cover = selected ?? preferred ?? legacyCover
-            return Place(id: locationID, cover: cover,
-                         count: sorted.count, isSelected: selected != nil || locationID == selectedLocationID,
-                         latestCreatedAt: latest.createdAt,
-                         // Only the front and its replacement during a lift are displayed.
-                         notebookCoverRecords: includesNotebookCovers ? Array(sorted.prefix(2)) : [],
-                         notebookCollectionTitle: collection?.title ?? (usesPrivatePlaceNames ? cover.title : nil),
-                         notebookCollectionDate: collection?.createdAt ?? latest.createdAt)
-        }.sorted {
-            if $0.latestCreatedAt != $1.latestCreatedAt { return $0.latestCreatedAt > $1.latestCreatedAt }
-            return $0.id.uuidString < $1.id.uuidString
-        }
     }
 }
 
@@ -255,18 +243,14 @@ final class MapEditablePostMapObservation: ObservableObject {
 
     private var markerKeys: [MarkerKey] = []
     private var displayedNames: [UUID: String] = [:]
-    private var preferredKeys: [UUID: UUID] = [:]
     private struct NotebookLabel: Equatable {
         let title: String?
         let caption: String
     }
     private var notebookLabels: [UUID: NotebookLabel] = [:]
-    private var collectionKeys: [UUID: NotebookCollectionMetadata] = [:]
 
     fileprivate func replace(records: [MapEditablePostRecord], selectedID: UUID?,
-                             preferredRecordIDs: [UUID: UUID], selectedLocationID: UUID? = nil,
                              showsNotebookLabels: Bool = false, usesPrivatePlaceNames: Bool = false,
-                             notebookCollections: [UUID: NotebookCollectionMetadata] = [:],
                              suppressedNotebookSourceIDs: Set<UUID> = [],
                              commitNames: Bool = true) {
         let projected = records.map { record in
@@ -281,18 +265,14 @@ final class MapEditablePostMapObservation: ObservableObject {
         let labels: [UUID: NotebookLabel] = showsNotebookLabels
             ? Dictionary(uniqueKeysWithValues: projected.map { ($0.id, .init(title: $0.title, caption: $0.caption)) }) : [:]
         let keys = projected.map(MarkerKey.init)
-        guard keys != markerKeys || selectedID != snapshot.selectedID || preferredRecordIDs != preferredKeys
-                || labels != notebookLabels || notebookCollections != collectionKeys
+        guard keys != markerKeys || selectedID != snapshot.selectedID
+                || labels != notebookLabels
                 || suppressedNotebookSourceIDs != snapshot.suppressedNotebookSourceIDs else { return }
         markerKeys = keys
-        preferredKeys = preferredRecordIDs
         notebookLabels = labels
-        collectionKeys = notebookCollections
         displayedNames = Dictionary(uniqueKeysWithValues: projected.map { ($0.id, $0.placeName) })
-        snapshot = .init(records: projected, selectedID: selectedID, preferredRecordIDs: preferredRecordIDs,
-                         selectedLocationID: selectedLocationID, suppressedNotebookSourceIDs: suppressedNotebookSourceIDs,
-                         notebookCollections: notebookCollections, includesNotebookCovers: showsNotebookLabels,
-                         usesPrivatePlaceNames: usesPrivatePlaceNames)
+        snapshot = .init(records: projected, selectedID: selectedID,
+                         suppressedNotebookSourceIDs: suppressedNotebookSourceIDs)
     }
 }
 
@@ -308,7 +288,6 @@ final class MapPostStore: ObservableObject {
                     // Capture how this page was opened. The first keystroke or
                     // imported photo must not turn a compose screen into a delete screen.
                     isComposingNewEntry = startsNewComposition(selectedRecord)
-                    rememberPreferred(selectedRecord)
                 } else {
                     isComposingNewEntry = false
                 }
@@ -319,8 +298,7 @@ final class MapPostStore: ObservableObject {
     private var isComposingNewEntry = false
 
     private func startsNewComposition(_ record: MapEditablePostRecord) -> Bool {
-        isTransientDraft(record.id) || (newLocationIDs.contains(record.locationID)
-            && record.placeName.isEmpty && !hasContent(record))
+        newLocationIDs.contains(record.locationID) && record.placeName.isEmpty && !hasContent(record)
     }
 
     /// Page appearance is known while the finger is still dragging. Looking
@@ -354,7 +332,7 @@ final class MapPostStore: ObservableObject {
 
     func showsDeleteInEditor(for record: MapEditablePostRecord) -> Bool {
         selectedID == record.id && !record.isPlacementOnly && record.hasAttachedBubble != true && !isComposingNewEntry
-            && !isTransientDraft(record.id) && (!supportsNotebookEditing || isNotebookEntry(record))
+            && (!supportsNotebookEditing || isNotebookEntry(record))
     }
     @Published private(set) var importingRecordIDs: Set<UUID> = []
     @Published var importIssue: String?
@@ -393,7 +371,7 @@ final class MapPostStore: ObservableObject {
 
     func publicationSampleAudience(for record: MapEditablePostRecord) -> MapEditablePostAudience? {
         guard previewsPublication, productionNamespace == nil, accountID != nil, !record.isPlacementOnly,
-              hasContent(record), !isTransientDraft(record.id) else { return nil }
+              hasContent(record) else { return nil }
         return samplePublications[record.id]?.audience ?? .privateOnly
     }
 
@@ -417,13 +395,18 @@ final class MapPostStore: ObservableObject {
         }
     }
 
+    private func hasPostContent(_ record: MapEditablePostRecord) -> Bool {
+        record.hasAttachedBubble == true || hasContent(record)
+    }
+
     func publicationAudience(for record: MapEditablePostRecord) -> MapEditablePostAudience? {
+        if record.isDraft && !hasPostContent(record) { return nil }
         if productionNamespace == nil {
             if previewsPublication { return publicationSampleAudience(for: record) }
             return supportsNotebookEditing && !layoutOnly && isNotebookEntry(record) ? record.audience : nil
         }
         guard let backend, backend.isActive, productionNamespace == backend.privateMapEditorNamespace,
-              !productionLoadFailed, !isTransientDraft(record.id),
+              !productionLoadFailed,
               record.hasAttachedBubble != true || canShareOriginalBubble(record) || (record.audience != .privateOnly && backend.supportsBubblePostWithdrawal),
               record.audience != .anonymous,
               record.hasAttachedBubble == true || hasContent(record) || !record.placeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -433,10 +416,10 @@ final class MapPostStore: ObservableObject {
 
     func publish(_ id: UUID, to audience: MapEditablePostAudience, in environment: AppEnvironment) async throws {
         guard accountID == environment.currentUser.id, let row = selectedRecord, row.id == id, row.isDraft,
-              !row.isPlacementOnly, !isTransientDraft(id), !productionLoadFailed, !isDeletedNotebookEntry(id),
+              !row.isPlacementOnly, !productionLoadFailed, !isDeletedNotebookEntry(id),
               !importingRecordIDs.contains(id), audience == .privateOnly || audience == .friends,
               let index = records.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
-        if let issue = PrivatePostTextIssue.issue(in: row) { throw issue }
+        try validateContent(row)
         if environment.backend == nil, !previewsPublication {
             environment.myMapArchive.saveReel(row.mapPost(ownerID: environment.currentUser.id), audience: .privateMyMap)
             try saveDemoAudience(audience, id: id, in: environment)
@@ -444,12 +427,29 @@ final class MapPostStore: ObservableObject {
             try await changePublication(to: audience, for: id)
             return
         }
-        records[index].audience = audience
-        records[index].postCompleted = true
+        var completed = row
+        completed.audience = audience
+        completed.postCompleted = true
+        try commitPost(completed, at: index)
+    }
+
+    private func validateContent(_ row: MapEditablePostRecord) throws {
+        if let issue = PrivatePostTextIssue.issue(in: row) { throw issue }
+        guard hasPostContent(row) else {
+            throw BackendClientError.message("Keep a title, text or media in this Post.")
+        }
+    }
+
+    // A failed explicit save must leave the editor's baseline intact for Retry or Discard.
+    private func commitPost(_ row: MapEditablePostRecord, at index: Int) throws {
+        let previous = records[index]
+        let wasPending = hasPendingSave
+        records[index] = row
         hasPendingSave = true
         commitPendingEdits()
         if hasPendingSave {
-            records[index] = row
+            records[index] = previous
+            hasPendingSave = wasPending
             publishMapSnapshot()
             throw BackendClientError.message(syncIssue ?? "Couldn't save this Post on this phone.")
         }
@@ -515,7 +515,7 @@ final class MapPostStore: ObservableObject {
         if productionQueue.needsSync(tapped) || productionQueue.inFlight?.records.contains(where: { $0.id == id }) == true {
             if let running = syncTask { await running.value; try checkSession() }
             if let current = target(), productionQueue.needsSync(current) {
-                // Don't retry another Post's failed request or send a partial folder move.
+                // Don't retry another Post's failed request or send a partial place move.
                 guard productionQueue.inFlight?.records.allSatisfy({ $0.id == id }) != false,
                       !productionQueue.pendingWholeGroupRecordIDs.contains(id), productionQueue.conflict == nil else {
                     throw BackendClientError.message(syncIssue(for: id) ?? "Finish syncing the map changes, then try again.")
@@ -551,14 +551,12 @@ final class MapPostStore: ObservableObject {
               accountID == environment.currentUser.id, environment.mapPostNotebook === self,
               !isDeletedNotebookEntry(edit.id), changingPublicationID == nil, deletingEntryID == nil,
               !importingRecordIDs.contains(edit.id) else { throw unavailable }
-        if let issue = PrivatePostTextIssue.issue(in: edit) { throw issue }
-        guard hasContent(edit) || edit.hasAttachedBubble == true else {
-            throw BackendClientError.message("Keep a title, text or media in this Post.")
-        }
+        try validateContent(edit)
         if let backend = environment.backend {
             guard backend.isActive, self.backend === backend, !productionLoadFailed,
-                  var row = records.first(where: { $0.id == edit.id }), !row.isDraft,
-                  PrivateMapPostSyncQueue.sameContent(row, original) else { throw unavailable }
+                  let index = records.firstIndex(where: { $0.id == edit.id }), !records[index].isDraft,
+                  PrivateMapPostSyncQueue.sameContent(records[index], original) else { throw unavailable }
+            var row = records[index]
             let existing = Dictionary(uniqueKeysWithValues: row.photos.map { ($0.id, $0) })
             row.photos = edit.photos.map { existing[$0.id] ?? $0 }
             row.legacyBubbleMemberIDs = edit.legacyBubbleMemberIDs
@@ -567,11 +565,9 @@ final class MapPostStore: ObservableObject {
             row.inlineBubbles = edit.inlineBubbles
             if row.audience == .privateOnly {
                 // Only private changes can be durably queued for offline autosave.
-                update(row)
-                guard let saved = records.first(where: { $0.id == row.id }),
+                guard let saved = validatedUpdate(row, replacing: records[index]),
                       PrivateMapPostSyncQueue.sameContent(saved, row) else { throw unavailable }
-                commitPendingEdits()
-                if hasPendingSave { throw BackendClientError.message(syncIssue ?? "Couldn't save this Post.") }
+                try commitPost(saved, at: index)
             } else {
                 if !backend.supportsSharedPostEditing { try await backend.preparePrivateMapEditor() }
                 guard backend.supportsSharedPostEditing else {
@@ -650,19 +646,14 @@ final class MapPostStore: ObservableObject {
     }
 
     func hasUnconfirmedChanges(_ record: MapEditablePostRecord) -> Bool {
-        productionNamespace != nil && !isTransientDraft(record.id) && isReadyForProductionSync(record)
+        productionNamespace != nil && isReadyForProductionSync(record)
             && (productionQueue.needsSync(record) || productionQueue.inFlight?.records.contains { $0.id == record.id } == true)
     }
 
     var recordsAtSelectedPlace: [MapEditablePostRecord] {
         guard let selected = selectedRecord else { return [] }
-        return records.filter { $0.locationID == selected.locationID && (layoutOnly || $0.isDraft == selected.isDraft) }.sorted {
-            let firstIsDraft = addedDraftIDs.contains($0.id)
-            let secondIsDraft = addedDraftIDs.contains($1.id)
-            if firstIsDraft != secondIsDraft { return firstIsDraft }
-            if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
-            return $0.id.uuidString < $1.id.uuidString
-        }
+        return records.filter { $0.locationID == selected.locationID && (layoutOnly || $0.isDraft == selected.isDraft) }
+            .sorted(by: MapEditablePostRecord.newestFirst)
     }
 
     static let samplePhotos: [MapEditablePostPhoto] = [
@@ -693,7 +684,6 @@ final class MapPostStore: ObservableObject {
     private struct PersistedState: Codable {
         let records: [MapEditablePostRecord]
         let didSeedDemo: Bool
-        let preferredRecordIDs: [UUID: UUID]?
         let notebookWriteOrder: [UUID]?
         let deletedNotebookIDs: Set<UUID>?
         let notebookCollections: [UUID: NotebookCollectionMetadata]?
@@ -709,42 +699,39 @@ final class MapPostStore: ObservableObject {
         layoutOnly || record.isDraft
     }
 
-    /// A disposable workspace for organizing existing Posts. Never configure a
-    /// backend or read/write the home notebook's persistence namespace.
-    static func layoutSession(owner: UUID, records: [MapEditablePostRecord],
-                              names: [UUID: String]) -> MapPostStore {
+    /// The pager owns selection and unsaved revisions, never map positions.
+    static func layoutSession(owner: UUID, records: [MapEditablePostRecord], selected: UUID? = nil) -> MapPostStore {
         let store = MapPostStore(observesConnectivity: false)
         store.layoutOnly = true
         store.accountID = owner
         store.records = records
-        for (id, members) in Dictionary(grouping: store.records, by: \.locationID) where members.count > 1 {
-            var metadata = historicalCollection(members)
-            metadata.title = names[id]
-            store.notebookCollections[id] = metadata
-        }
-        store.publishMapSnapshot()
+        if let selected { store.select(selected) }
+        else { store.publishMapSnapshot() }
         return store
     }
 
-    static func layoutRecords(_ posts: [RealPost], at location: UUID, owner: UUID) -> [MapEditablePostRecord] {
-        posts.filter { $0.userId == owner && isValid($0.center) }.map { post in
-            var record = referenceRecord(post, in: location, fallbackName: "")
-            record.title = post.albumTitle
-            return record
-        }
+    func refreshLayout(_ rows: [MapEditablePostRecord]) {
+        guard layoutOnly, records != rows else { return }
+        records = rows
+    }
+
+    static func layoutRecord(_ post: RealPost, at location: UUID, owner: UUID) -> MapEditablePostRecord? {
+        guard post.userId == owner, isValid(post.center) else { return nil }
+        var record = referenceRecord(post, in: location, fallbackName: "")
+        record.title = post.albumTitle
+        record.postCompleted = true
+        return record
     }
     private var importedLibraryRevision: UUID?
     private var didSeedDemo = false
     private var hasPendingSave = false
     private var newLocationIDs = Set<UUID>()
-    private var addedDraftIDs = Set<UUID>()
     private var lastRecordNames: [UUID: String] = [:]
-    private var preferredRecordIDs: [UUID: UUID] = [:]
     /// Most recently authored first, independent of browsing/cover preference.
-    /// Record identity (not location) makes the order survive splits and merges.
+    /// Record identity (not location) keeps the bookmark stable when moving a Post.
     private var notebookWrites = MapNotebookWriteHistory()
     private var deletedNotebookIDs = Set<UUID>()
-    private var notebookCollections: [UUID: NotebookCollectionMetadata] = [:]
+    private var legacyCollections: [UUID: NotebookCollectionMetadata]?
     private var importTasks: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     private let saveRequests = PassthroughSubject<UUID, Never>()
     private var saveSubscription: AnyCancellable?
@@ -796,9 +783,7 @@ final class MapPostStore: ObservableObject {
         didSeedDemo = false
         hasPendingSave = false
         newLocationIDs = []
-        addedDraftIDs = []
         lastRecordNames = [:]
-        preferredRecordIDs = [:]
         publishMapSnapshot()
         guard let key = persistenceKey, let data = defaults.data(forKey: key),
               let saved = try? JSONDecoder().decode(PersistedState.self, from: data) else { return }
@@ -812,7 +797,6 @@ final class MapPostStore: ObservableObject {
             return record
         }
         didSeedDemo = saved.didSeedDemo
-        preferredRecordIDs = saved.preferredRecordIDs ?? [:]
         if supportsNotebookEditing {
             deletedNotebookIDs = saved.deletedNotebookIDs ?? []
             records.removeAll { deletedNotebookIDs.contains($0.id) }
@@ -822,13 +806,8 @@ final class MapPostStore: ObservableObject {
         rememberPlaceNames()
         // Remove only legacy unnamed preview points, never source archive data.
         records = recordsForPersistence
-        if supportsNotebookEditing {
-            notebookCollections = [:]
-            for (id, members) in Dictionary(grouping: records.filter(onThisMap), by: \.locationID) where members.count > 1 {
-                notebookCollections[id] = saved.notebookCollections?[id] ?? Self.historicalCollection(members)
-            }
-        }
-        prunePreferredRecords()
+        legacyCollections = saved.notebookCollections
+        pruneRecordNames()
         publishMapSnapshot()
         hasPendingSave = true
         flush()
@@ -863,7 +842,7 @@ final class MapPostStore: ObservableObject {
     /// Autosave persists drafts, but only completed Posts belong in MyMap.
     private func publishSavedOwnerArchive(_ saved: [MapEditablePostRecord]) {
         let settled = saved.filter { record in
-            !record.isDraft && !record.isPlacementOnly && !isTransientDraft(record.id) && (hasContent(record) || notebookWrites.ids.contains(record.id)
+            !record.isDraft && !record.isPlacementOnly && (hasContent(record) || notebookWrites.ids.contains(record.id)
                 || (!newLocationIDs.contains(record.locationID)
                     && !record.placeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
         }
@@ -962,7 +941,6 @@ final class MapPostStore: ObservableObject {
         }
         guard !additions.isEmpty else { return }
         records.append(contentsOf: additions)
-        for location in Set(additions.map(\.locationID)) { refreshNotebookCollection(location, historical: true) }
         rememberPlaceNames()
         publishMapSnapshot()
         hasPendingSave = true
@@ -1008,39 +986,12 @@ final class MapPostStore: ObservableObject {
         // duplicates them or overwrites edits with the original archive value.
         if !additions.isEmpty {
             records.append(contentsOf: additions)
-            refreshNotebookCollection(locationID, historical: true)
             rememberPlaceNames()
             hasPendingSave = true
             publishMapSnapshot()
             flush()
         }
         return newest.id
-    }
-
-    /// Map entry always starts at the newest actual Post, independently of the
-    /// marker's remembered cover or a prepared, empty editor page.
-    func openLatestRecordAtPlace(containing id: UUID) {
-        guard let locationID = records.first(where: { $0.id == id })?.locationID,
-              let latest = records.filter({ $0.locationID == locationID && onThisMap($0) && !isTransientDraft($0.id) })
-                .sorted(by: {
-                    if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
-                    return $0.id.uuidString < $1.id.uuidString
-                }).first else { return }
-        select(latest.id)
-    }
-
-    /// Ordinary notebook-pin entry is a writing bookmark, not a browsing bookmark.
-    /// Prefer meaningful content over a legacy name-only placeholder when no write is known.
-    func openNotebookAtPlace(containing id: UUID) {
-        guard supportsNotebookEditing else { openLatestRecordAtPlace(containing: id); return }
-        guard let location = records.first(where: { $0.id == id })?.locationID else { return }
-        let entries = records.filter { $0.locationID == location && onThisMap($0) && !isTransientDraft($0.id) }
-        let ids = Set(entries.map(\.id))
-        if let written = notebookWrites.ids.first(where: { ids.contains($0) }) { select(written); return }
-        let latestFirst = entries.sorted {
-            $0.createdAt != $1.createdAt ? $0.createdAt > $1.createdAt : $0.id.uuidString < $1.id.uuidString
-        }
-        if let chosen = latestFirst.first(where: hasContent) ?? latestFirst.first { select(chosen.id) }
     }
 
     func isDeletedNotebookEntry(_ id: UUID) -> Bool {
@@ -1052,100 +1003,9 @@ final class MapPostStore: ObservableObject {
     }
 
     func isNotebookEntry(_ record: MapEditablePostRecord) -> Bool {
-        guard supportsNotebookEditing, !isTransientDraft(record.id) else { return false }
+        guard supportsNotebookEditing else { return false }
         return layoutOnly || record.isPlacementOnly || hasContent(record) || notebookWrites.ids.contains(record.id)
             || !record.placeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private func availableNotebookDraft(in siblings: [MapEditablePostRecord]) -> MapEditablePostRecord? {
-        siblings.first { !importingRecordIDs.contains($0.id) && !isNotebookEntry($0) }
-    }
-
-    /// Reserve the leading swipe destination, without opening it or touching the
-    /// pin's cover or resume bookmark. An empty page awaiting a picker is occupied.
-    @discardableResult
-    func ensureLeadingNotebookDraft() -> UUID? {
-        guard !layoutOnly, supportsNotebookEditing, let selected = selectedRecord else { return nil }
-        return availableNotebookDraft(in: recordsAtSelectedPlace)?.id ?? appendDraft(at: selected)
-    }
-
-    func notebookPagerRecords(allowsAdding: Bool) -> [MapEditablePostRecord] {
-        guard supportsNotebookEditing else { return [] }
-        let siblings = recordsAtSelectedPlace
-        guard allowsAdding else { return siblings.filter(isNotebookEntry) }
-        // A failed import may leave its previously reserved target empty. Never
-        // expose a second blank beside the + slot; it is discarded on close.
-        let leading = availableNotebookDraft(in: siblings)
-        let entries = siblings.filter { isNotebookEntry($0) || importingRecordIDs.contains($0.id) }
-        return leading.map { [$0] + entries } ?? entries
-    }
-
-    func canRenameNotebookCollection(_ locationID: UUID) -> Bool {
-        if supportsNotebookEditing { return notebookCollections[locationID] != nil }
-        guard let backend, backend.isActive, !productionLoadFailed, deletingEntryID == nil,
-              accountID == backend.user.id, productionNamespace == backend.privateMapEditorNamespace
-        else { return false }
-        return hasCollectionMembers(locationID)
-    }
-
-    private func hasCollectionMembers(_ locationID: UUID) -> Bool {
-        records.lazy.filter { $0.locationID == locationID && self.onThisMap($0) && !self.isTransientDraft($0.id) }.prefix(2).count == 2
-    }
-
-    /// A blank name restores the existing display fallback; never rewrite any member.
-    @discardableResult
-    func renameNotebookCollection(_ locationID: UUID, to title: String) -> Bool {
-        guard canRenameNotebookCollection(locationID) else { return false }
-        let clean = title.components(separatedBy: .newlines).joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let next = clean.isEmpty ? nil : clean
-        let previous = notebookCollections[locationID]
-        guard previous?.title != next else { return true }
-        if productionNamespace != nil {
-            guard let place = mapObservation.snapshot.places.first(where: { $0.id == locationID }) else { return false }
-            notebookCollections[locationID] = next.map { .init(createdAt: place.notebookCollectionDate, title: $0) }
-            // Persist only an owner-local label change. Never start a network
-            // mutation or consume a separately scheduled content-edit flush.
-            let pendingEdits = hasPendingSave
-            guard persistProductionState() else {
-                notebookCollections[locationID] = previous
-                return false
-            }
-            hasPendingSave = pendingEdits
-            publishMapSnapshot()
-            return true
-        }
-        guard var collection = previous else { return false }
-        collection.title = next
-        notebookCollections[locationID] = collection
-        hasPendingSave = true
-        publishMapSnapshot()
-        flush()
-        return true
-    }
-
-    /// For legacy groups the second oldest entry is the earliest known evidence of a group.
-    /// Newly made groups instead get the time of the grouping action.
-    private static func historicalCollection(_ members: [MapEditablePostRecord]) -> NotebookCollectionMetadata {
-        let dates = members.map(\.createdAt).sorted()
-        return .init(createdAt: dates.count > 1 ? dates[1] : dates.first ?? .now)
-    }
-
-    /// Membership-only update. Never traversed while typing, paging, or moving the map camera.
-    private func refreshNotebookCollection(_ locationID: UUID, historical: Bool = false) {
-        if productionNamespace != nil {
-            if notebookCollections[locationID] != nil, !hasCollectionMembers(locationID) {
-                notebookCollections[locationID] = nil
-            }
-            return
-        }
-        guard supportsNotebookEditing else { return }
-        let members = records.filter { $0.locationID == locationID && onThisMap($0) && isNotebookEntry($0) }
-        if members.count < 2 {
-            notebookCollections[locationID] = nil
-        } else if notebookCollections[locationID] == nil {
-            notebookCollections[locationID] = historical ? Self.historicalCollection(members) : .init(createdAt: .now)
-        }
     }
 
     /// A local copy only; never remove source history, shared media files or a server record.
@@ -1162,31 +1022,19 @@ final class MapPostStore: ObservableObject {
         let id = record.id
         let siblings = records.filter {
             $0.locationID == record.locationID && (layoutOnly || $0.isDraft == record.isDraft)
-                && (!isTransientDraft($0.id) || importingRecordIDs.contains($0.id))
-        }.sorted(by: MapEditablePostRecord.folderOrder)
+        }.sorted(by: MapEditablePostRecord.newestFirst)
         guard let index = siblings.firstIndex(where: { $0.id == id }) else { return false }
         let replacement = siblings.dropFirst(index + 1).first ?? siblings.prefix(index).last
-        let removedIDs: Set<UUID> = replacement != nil ? [id] : Set(records.filter {
-            $0.locationID == record.locationID && ($0.id == id || (record.isDraft && isTransientDraft($0.id)))
-        }.map(\.id))
         deletedNotebookIDs.insert(id)
         notebookWrites.forget(id)
-        records.removeAll { removedIDs.contains($0.id) }
-        addedDraftIDs.subtract(removedIDs)
-        refreshNotebookCollection(record.locationID)
+        records.removeAll { $0.id == id }
         newLocationIDs.formIntersection(records.map(\.locationID))
-        prunePreferredRecords()
-        if let selectedID, removedIDs.contains(selectedID) { self.selectedID = replacement?.id }
+        pruneRecordNames()
+        if selectedID == id { selectedID = replacement?.id }
         publishMapSnapshot()
         hasPendingSave = true
         flush()
         return true
-    }
-
-    /// The layout is disposable. Forget a placement only after its original was deleted.
-    func forgetDeletedPlacement(_ id: UUID) {
-        guard layoutOnly, let record = records.first(where: { $0.id == id }) else { return }
-        removeNotebookRecord(record)
     }
 
     /// Both maps confirm one owned original, never a location or a Bubble member.
@@ -1235,7 +1083,7 @@ final class MapPostStore: ObservableObject {
         return !backend.privateMapEditorUnavailableIDs.contains(id) || backend.privateMapEditorDeletedIDs.contains(id)
     }
 
-    /// The UI confirms a stable Post ID, not a folder or the currently selected page.
+    /// The UI confirms a stable Post ID, not a place or the currently selected page.
     func deleteEntry(_ id: UUID) async throws {
         guard canDeleteEntry(id), let record = records.first(where: { $0.id == id }) else {
             throw BackendClientError.message("This Post isn't available to delete right now.")
@@ -1255,7 +1103,7 @@ final class MapPostStore: ObservableObject {
         }
         // A frozen request may already have committed. Never edit or out-race it,
         // or treat an uncertain create as a local-only draft. Unfrozen whole-
-        // folder IDs, though, are just desired positions: after a confirmed
+        // place IDs, though, are just desired positions: after a confirmed
         // deletion the next save builds its source-group CAS from the survivors.
         guard !(productionQueue.inFlight.map(includesTarget) ?? false),
               productionQueue.acknowledged[id] != nil || !productionQueue.recoveredMutations.contains(where: includesTarget)
@@ -1282,40 +1130,25 @@ final class MapPostStore: ObservableObject {
             try await backend.deletePrivateMapPost(id: id, revision: acknowledged.revision, preservingMedia: sharedMedia)
         }
         guard productionGeneration == generation, backend.isActive else { throw CancellationError() }
-        let siblings = records.filter { $0.locationID == record.locationID && $0.id != id && $0.isDraft == record.isDraft }
-        let remaining = siblings.filter { !isTransientDraft($0.id) || importingRecordIDs.contains($0.id) }
-        let removedIDs: Set<UUID> = remaining.isEmpty ? Set(siblings.map(\.id)).union([id]) : [id]
         // Commit the projected editor snapshot before changing selection or dismissing.
         // This is also the sole write needed to delete a genuinely never-sent draft offline.
-        guard persistProductionState(removing: removedIDs) else {
+        guard persistProductionState(removing: [id]) else {
             throw BackendClientError.message("Couldn't update this phone's map. Free some space and retry.")
         }
-        for removed in removedIDs { productionQueue.acknowledged.removeValue(forKey: removed) }
-        productionQueue.pendingWholeGroupRecordIDs.subtract(removedIDs)
-        records.removeAll { removedIDs.contains($0.id) }
-        addedDraftIDs.subtract(removedIDs)
+        productionQueue.acknowledged.removeValue(forKey: id)
+        productionQueue.pendingWholeGroupRecordIDs.remove(id)
+        records.removeAll { $0.id == id }
         newLocationIDs.formIntersection(records.map(\.locationID))
-        lastRecordNames = lastRecordNames.filter { !removedIDs.contains($0.key) }
-        prunePreferredRecords()
-        if let selectedID, removedIDs.contains(selectedID) {
-            self.selectedID = remaining.sorted {
-                $0.createdAt != $1.createdAt ? $0.createdAt > $1.createdAt : $0.id.uuidString < $1.id.uuidString
-            }.first?.id
+        pruneRecordNames()
+        if selectedID == id {
+            selectedID = records.filter { $0.locationID == record.locationID && $0.isDraft == record.isDraft }
+                .min(by: MapEditablePostRecord.newestFirst)?.id
         }
         publishMapSnapshot()
     }
 
     func select(_ id: UUID) {
-        guard id != selectedID, let target = records.first(where: { $0.id == id }) else { return }
-        if target.locationID == selectedRecord?.locationID {
-            // Native paging retains offscreen page identities until this place
-            // is closed. A detent change never finishes the editing session.
-            rememberPlaceNames()
-            selectedID = id
-            flush()
-            hydrateProductionSelection()
-            return
-        }
+        guard id != selectedID, records.contains(where: { $0.id == id }) else { return }
         finishEditing()
         guard records.contains(where: { $0.id == id }) else { return }
         selectedID = id
@@ -1329,16 +1162,33 @@ final class MapPostStore: ObservableObject {
     private func update(_ record: MapEditablePostRecord, pickerIntent: UInt64?) {
         guard deletingEntryID != record.id, changingPublicationID != record.id, !productionLoadFailed, accountID != nil, let index = records.firstIndex(where: { $0.id == record.id }) else { return }
         let original = records[index]
-        guard !original.isPlacementOnly else { return }
+        guard let edited = validatedUpdate(record, replacing: original) else { return }
+        if supportsNotebookEditing,
+           edited.title != original.title || edited.caption != original.caption || edited.photos != original.photos || edited.inlineBubbles != original.inlineBubbles || edited.legacyBubbleMemberIDs != original.legacyBubbleMemberIDs,
+           hasContent(edited) || isNotebookEntry(original) {
+            notebookWrites.recordWrite(edited.id, intent: pickerIntent)
+        }
+        records[index] = edited
+        if edited.photos != original.photos {
+            publishMapSnapshot(commitNames: false)
+            hasPendingSave = true
+            flush()
+        } else {
+            scheduleSave()
+        }
+    }
+
+    private func validatedUpdate(_ record: MapEditablePostRecord, replacing original: MapEditablePostRecord) -> MapEditablePostRecord? {
+        guard !original.isPlacementOnly else { return nil }
         if original.hasAttachedBubble == true {
             guard canShareOriginalBubble(original), let members = record.legacyBubbleMemberIDs,
                   members.count <= 50, Set(members).count == members.count, !members.contains(record.id),
-                  record.inlineBubbles == original.inlineBubbles else { return }
-        } else if record.legacyBubbleMemberIDs != nil { return }
+                  record.inlineBubbles == original.inlineBubbles else { return nil }
+        } else if record.legacyBubbleMemberIDs != nil { return nil }
         if !supportsInlinePostBubbles, original.inlineBubbles?.isEmpty == false,
            (record.caption != original.caption || record.inlineBubbles != original.inlineBubbles) {
             reportSyncIssue("Reconnect to a server that supports Bubbles to edit this body.", for: [record.id])
-            return
+            return nil
         }
         var edited = record
         // Inline text/media/audience edits do not move or reidentify a place.
@@ -1352,180 +1202,36 @@ final class MapPostStore: ObservableObject {
         edited.hasAttachedBubble = original.hasAttachedBubble
         edited.photos = Self.validPhotos(edited.photos)
         if !supportsEntryTitle { edited.title = nil }
-        if supportsNotebookEditing,
-           edited.title != original.title || edited.caption != original.caption || edited.photos != original.photos || edited.inlineBubbles != original.inlineBubbles || edited.legacyBubbleMemberIDs != original.legacyBubbleMemberIDs,
-           hasContent(edited) || isNotebookEntry(original) {
-            notebookWrites.recordWrite(edited.id, intent: pickerIntent)
-        }
-        if productionNamespace != nil {
-            // Title stays on this entry. The shared coordinate and its legacy
-            // geographic label are unaffected by writing or renaming.
-            records[index] = edited
-        } else {
-            records = records.map { sibling in
-                if sibling.id == edited.id { return edited }
-                guard !sibling.isPlacementOnly, sibling.isDraft == original.isDraft, edited.placeName != original.placeName,
-                      sibling.locationID == original.locationID else { return sibling }
-                var sibling = sibling
-                sibling.placeName = edited.placeName
-                return sibling
-            }
-        }
-        let hasPrivateTitle = productionNamespace != nil
-            && !edited.placeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let committedDraft = (hasContent(edited) || hasPrivateTitle) && addedDraftIDs.remove(edited.id) != nil
-        if committedDraft { refreshNotebookCollection(edited.locationID) }
-        if committedDraft, selectedID == edited.id || selectedID == nil {
-            rememberPreferred(edited)
-        }
-        if edited.photos != original.photos {
-            publishMapSnapshot(commitNames: false)
-            hasPendingSave = true
-            flush()
-        } else {
-            if committedDraft { publishMapSnapshot(commitNames: false) }
-            scheduleSave()
-        }
+        return edited
     }
 
-    /// Move only this mock Post. A name describes the Post, not a reverse-
-    /// geocoded replacement, and publication time never changes with position.
+    @discardableResult
     func movePost(_ recordID: UUID, to coordinate: CLLocationCoordinate2D,
-                  joining targetLocationID: UUID? = nil) {
-        guard deletingEntryID == nil, changingPublicationID == nil, !productionLoadFailed, accountID != nil, Self.isValid(coordinate),
-              let source = records.first(where: { $0.id == recordID }), onThisMap(source), isMovablePost(source) else { return }
-        let sourceCount = records.filter { $0.locationID == source.locationID && isMovablePost($0) }.count
-        let destination: CLLocationCoordinate2D
-        let destinationID: UUID
-        if let targetLocationID {
-            let targets = records.filter { $0.locationID == targetLocationID && onThisMap($0) && isMovablePost($0) }
-            let coverID = mapObservation.snapshot.places.first(where: { $0.id == targetLocationID })?.cover.id
-            guard let target = targets.first(where: { $0.id == coverID }) ?? targets.first,
-                  Self.isValid(target.coordinate) else { return }
-            destination = target.coordinate
-            destinationID = targetLocationID
-        } else {
-            guard source.latitude != coordinate.latitude || source.longitude != coordinate.longitude else { return }
-            destination = coordinate
-            destinationID = sourceCount > 1 ? UUID() : source.locationID
-        }
-        guard source.locationID != destinationID || source.latitude != destination.latitude
-            || source.longitude != destination.longitude else { return }
-
-        var moved = source
-        moved.locationID = destinationID
-        moved.latitude = destination.latitude
-        moved.longitude = destination.longitude
-        let removedDraftIDs = Set(records.filter {
-            sourceCount == 1 && destinationID != source.locationID
-                && $0.locationID == source.locationID && isTransientDraft($0.id)
-                && !importingRecordIDs.contains($0.id)
-        }.map(\.id))
-        records = records.compactMap { record in
-            if record.id == recordID { return moved }
-            if removedDraftIDs.contains(record.id) { return nil }
-            // A singleton keeps its place identity on empty-map moves, so its
-            // prepared page follows. Split groups keep their old draft/pin.
-            if sourceCount == 1, destinationID == source.locationID,
-               record.locationID == source.locationID, isTransientDraft(record.id) {
-                var draft = record
-                draft.latitude = destination.latitude
-                draft.longitude = destination.longitude
-                return draft
-            }
-            return record
-        }
-        addedDraftIDs.subtract(removedDraftIDs)
-        if destinationID != source.locationID {
-            refreshNotebookCollection(source.locationID)
-            refreshNotebookCollection(destinationID)
-        }
-        if let selectedID, removedDraftIDs.contains(selectedID) { self.selectedID = nil }
-        newLocationIDs.formIntersection(records.map(\.locationID))
-        rememberPlaceNames()
-        prunePreferredRecords()
-        preferredRecordIDs[destinationID] = recordID
-        publishMapSnapshot()
+                  isDraft: Bool = true) -> MapEditablePostRecord? {
+        guard !layoutOnly, deletingEntryID == nil, changingPublicationID == nil, !productionLoadFailed,
+              accountID != nil, backend?.isActive != false,
+              let index = records.firstIndex(where: { $0.id == recordID }) else { return nil }
+        let original = records[index]
+        guard original.isDraft == isDraft, isMovablePost(original),
+              let moved = Self.moving(original, to: coordinate, among: records) else { return nil }
+        records[index] = moved
         hasPendingSave = true
         flush()
+        guard !hasPendingSave else { records[index] = original; return nil }
+        publishMapSnapshot()
+        return moved
     }
 
-    /// The map pin represents this entire place. Move its records together;
-    /// imports keep their stable record IDs and finish at the new location.
-    func movePlace(_ locationID: UUID, to coordinate: CLLocationCoordinate2D,
-                   joining targetLocationID: UUID? = nil) {
-        guard deletingEntryID == nil, changingPublicationID == nil, !productionLoadFailed, accountID != nil, Self.isValid(coordinate), targetLocationID != locationID else { return }
-        let siblings = records.filter { $0.locationID == locationID }
-        let sourceRecords = siblings.filter(onThisMap)
-        guard sourceRecords.contains(where: isMovablePost) else { return }
-        // Moving only the drafts out of a mixed place is a split, not a move
-        // of the original place. Its completed Posts keep their identity.
-        let split = sourceRecords.count != siblings.count
-        let destinationID = targetLocationID ?? (split ? UUID() : locationID)
-        let destination: CLLocationCoordinate2D
-        let targetCoverID: UUID?
-        if let targetLocationID {
-            let targets = records.filter { $0.locationID == targetLocationID && onThisMap($0) && isMovablePost($0) }
-            let coverID = mapObservation.snapshot.places.first(where: { $0.id == targetLocationID })?.cover.id
-            guard let target = targets.first(where: { $0.id == coverID }) ?? targets.first,
-                  Self.isValid(target.coordinate) else { return }
-            destination = target.coordinate
-            targetCoverID = target.id
-        } else {
-            destination = coordinate
-            targetCoverID = preferredRecordIDs[locationID]
+    private static func moving(_ post: MapEditablePostRecord, to coordinate: CLLocationCoordinate2D,
+                               among posts: some Collection<MapEditablePostRecord>) -> MapEditablePostRecord? {
+        guard isValid(coordinate), post.latitude != coordinate.latitude || post.longitude != coordinate.longitude else { return nil }
+        var moved = post
+        if posts.contains(where: { $0.id != post.id && $0.locationID == post.locationID }) {
+            moved.locationID = UUID()
         }
-        guard destinationID != locationID || sourceRecords.contains(where: {
-            $0.latitude != destination.latitude || $0.longitude != destination.longitude
-        }) else { return }
-        if productionNamespace != nil, !split {
-            productionQueue.pendingWholeGroupRecordIDs.formUnion(sourceRecords.filter { !isTransientDraft($0.id) }.map(\.id))
-        }
-
-        var movedRecords = records.map { record in
-            guard record.locationID == locationID, onThisMap(record) else { return record }
-            var moved = record
-            moved.locationID = destinationID
-            moved.latitude = destination.latitude
-            moved.longitude = destination.longitude
-            return moved
-        }
-        let disposableDrafts = movedRecords.filter {
-            $0.locationID == destinationID && isTransientDraft($0.id)
-                && !hasContent($0) && !importingRecordIDs.contains($0.id)
-        }
-        let retainedDraftID = disposableDrafts.first(where: { $0.id == selectedID })?.id
-            ?? disposableDrafts.first(where: { draft in
-                records.contains { $0.id == draft.id && $0.locationID == destinationID }
-            })?.id
-            ?? disposableDrafts.first?.id
-        let removedDraftIDs = Set(disposableDrafts.filter { $0.id != retainedDraftID }.map(\.id))
-        movedRecords.removeAll { removedDraftIDs.contains($0.id) }
-        // Pending import pages are not disposable, even when both groups have
-        // one. Never discard accepted media transfers to simplify the pager.
-        addedDraftIDs.subtract(removedDraftIDs)
-        records = movedRecords
-        if (supportsNotebookEditing || productionNamespace != nil), destinationID != locationID {
-            // Whole group onto a singleton preserves its name/date. Onto another
-            // group, even one using a fallback, keep the destination identity.
-            if notebookCollections[destinationID] == nil,
-               (mapObservation.snapshot.places.first { $0.id == destinationID }?.count ?? 0) < 2 {
-                notebookCollections[destinationID] = notebookCollections[locationID]
-            }
-            refreshNotebookCollection(locationID)
-            refreshNotebookCollection(destinationID)
-        }
-        newLocationIDs.formIntersection(records.map(\.locationID))
-        rememberPlaceNames()
-        prunePreferredRecords()
-        if let selected = selectedRecord, selected.locationID == destinationID, isMovablePost(selected) {
-            preferredRecordIDs[destinationID] = selected.id
-        } else if let targetCoverID {
-            preferredRecordIDs[destinationID] = targetCoverID
-        }
-        publishMapSnapshot()
-        hasPendingSave = true
-        flush()
+        moved.latitude = coordinate.latitude
+        moved.longitude = coordinate.longitude
+        return moved
     }
 
     /// Import belongs to the stable local record, not a particular sheet or
@@ -1547,14 +1253,10 @@ final class MapPostStore: ObservableObject {
             return store.records.first { $0.id == recordID && !$0.isPlacementOnly }
         }
         guard deletingEntryID != recordID, changingPublicationID != recordID, let accountID, !items.isEmpty, importTasks[recordID] == nil,
-              let source = target(in: self) else { return }
+              target(in: self) != nil else { return }
         let token = UUID()
         importingRecordIDs.insert(recordID)
         importIssue = nil
-        if revision == nil {
-            rememberPreferred(source)
-            publishMapSnapshot(commitNames: false)
-        }
         let requestedItems = replacingID == nil ? items : Array(items.prefix(1))
         let mediaDirectory = revision == nil ? productionMediaDirectory : directory
         let generation = productionGeneration
@@ -1611,35 +1313,18 @@ final class MapPostStore: ObservableObject {
         importTasks[recordID] = (token, task)
     }
 
-    /// Prepare the native pager's leading page without changing its selection or
-    /// the map's remembered cover. Repeated preparation returns the same ID.
+    /// Seed a second existing Post at one pin for previews and fixtures only.
     @discardableResult
-    func ensureLeadingDraftAtSelectedPlace() -> UUID? {
-        guard accountID != nil, let selected = selectedRecord,
-              let first = recordsAtSelectedPlace.first else { return nil }
-        let isEmptyNewPin = newLocationIDs.contains(first.locationID)
-            && first.placeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if !first.isPlacementOnly, !hasContent(first), !notebookWrites.ids.contains(first.id),
-           addedDraftIDs.contains(first.id) || isEmptyNewPin { return first.id }
-        return appendDraft(at: selected)
-    }
-
-    private func appendDraft(at selected: MapEditablePostRecord) -> UUID {
-        let record = MapEditablePostRecord(id: UUID(), locationID: selected.locationID,
-            latitude: selected.latitude, longitude: selected.longitude,
-            placeName: productionNamespace != nil ? "" : selected.placeName,
-            caption: "", photos: [], audience: .privateOnly,
-            createdAt: .now)
-        addedDraftIDs.insert(record.id)
+    func openSampleSibling() -> UUID? {
+        guard supportsNotebookEditing, !layoutOnly, let source = selectedRecord else { return nil }
+        let record = MapEditablePostRecord(id: UUID(), locationID: source.locationID,
+            latitude: source.latitude, longitude: source.longitude, placeName: source.placeName,
+            caption: "", photos: [], audience: .privateOnly, createdAt: .now)
         records.append(record)
+        select(record.id)
         return record.id
     }
 
-    func isTransientDraft(_ id: UUID) -> Bool {
-        addedDraftIDs.contains(id)
-    }
-
-    /// Accessibility follows the card's visible pages, including any prepared + slot.
     @discardableResult
     func selectNeighbor(in pages: [MapEditablePostRecord], offset: Int) -> Bool {
         guard let index = pages.firstIndex(where: { $0.id == selectedID }),
@@ -1690,8 +1375,6 @@ final class MapPostStore: ObservableObject {
     private func settledRecords(keepingPendingImports: Bool) -> [MapEditablePostRecord] {
         records.compactMap { record in
             if record.isPlacementOnly { return record }
-            if addedDraftIDs.contains(record.id), !hasContent(record),
-               !(keepingPendingImports && importingRecordIDs.contains(record.id)) { return nil }
             guard record.placeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return record }
             var restored = record
             if productionNamespace != nil, !hasContent(record),
@@ -1734,40 +1417,25 @@ final class MapPostStore: ObservableObject {
             records = settled
             hasPendingSave = true
         }
-        addedDraftIDs.formIntersection(records.map(\.id))
         if !newLocationIDs.isEmpty { hasPendingSave = true }
         newLocationIDs.removeAll()
         rememberPlaceNames()
-        prunePreferredRecords()
+        pruneRecordNames()
         if let selectedID, !records.contains(where: { $0.id == selectedID }) { self.selectedID = nil }
         publishMapSnapshot()
         flush()
     }
 
-    private func rememberPreferred(_ record: MapEditablePostRecord) {
-        guard !addedDraftIDs.contains(record.id) else { return }
-        guard preferredRecordIDs[record.locationID] != record.id else { return }
-        preferredRecordIDs[record.locationID] = record.id
-        scheduleSave()
-    }
-
-    private func prunePreferredRecords() {
-        let locations = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0.locationID) })
-        lastRecordNames = lastRecordNames.filter { locations[$0.key] != nil }
-        preferredRecordIDs = preferredRecordIDs.filter { locationID, recordID in
-            locations[recordID] == locationID
-        }
+    private func pruneRecordNames() {
+        let ids = Set(records.map(\.id))
+        lastRecordNames = lastRecordNames.filter { ids.contains($0.key) }
     }
 
     private func publishMapSnapshot(commitNames: Bool = true) {
-        // Prepared pager pages are not Posts yet. Selecting one highlights its
-        // existing place while retaining the original cover, count and order.
-        let visibleRecords = records.filter { onThisMap($0) && !isTransientDraft($0.id) }
+        let visibleRecords = records.filter(onThisMap)
         mapObservation.replace(records: visibleRecords, selectedID: selectedID,
-            preferredRecordIDs: preferredRecordIDs, selectedLocationID: selectedRecord?.locationID,
             showsNotebookLabels: supportsNotebookEditing || productionNamespace != nil,
             usesPrivatePlaceNames: productionNamespace != nil,
-            notebookCollections: notebookCollections,
             suppressedNotebookSourceIDs: supportsNotebookEditing ? deletedNotebookIDs : [],
             commitNames: commitNames)
     }
@@ -1775,11 +1443,10 @@ final class MapPostStore: ObservableObject {
     private func removeEmptyClosedImportTarget(_ id: UUID) {
         guard let record = records.first(where: { $0.id == id }),
               selectedRecord?.locationID != record.locationID,
-              addedDraftIDs.contains(id) || record.placeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              record.placeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !hasContent(record), !notebookWrites.ids.contains(id) else { return }
         records.removeAll { $0.id == id }
-        addedDraftIDs.remove(id)
-        prunePreferredRecords()
+        pruneRecordNames()
         publishMapSnapshot()
         hasPendingSave = true
         flush()
@@ -1801,10 +1468,10 @@ final class MapPostStore: ObservableObject {
         guard hasPendingSave, let key = persistenceKey else { return }
         let saved = recordsForPersistence
         guard let data = try? JSONEncoder().encode(PersistedState(records: saved,
-                didSeedDemo: didSeedDemo, preferredRecordIDs: preferredRecordIDs,
+                didSeedDemo: didSeedDemo,
                 notebookWriteOrder: supportsNotebookEditing ? notebookWrites.ids : nil,
                 deletedNotebookIDs: supportsNotebookEditing ? deletedNotebookIDs : nil,
-                notebookCollections: supportsNotebookEditing ? notebookCollections : nil,
+                notebookCollections: legacyCollections,
                 preservesSourceAudiences: true)) else { return }
         defaults.set(data, forKey: key)
         hasPendingSave = false
@@ -1821,9 +1488,9 @@ final class MapPostStore: ObservableObject {
     }
 
     private func isMovablePost(_ record: MapEditablePostRecord) -> Bool {
-        !isTransientDraft(record.id) && (!newLocationIDs.contains(record.locationID)
+        !newLocationIDs.contains(record.locationID)
             || hasContent(record) || notebookWrites.ids.contains(record.id)
-            || !record.placeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            || !record.placeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func hasContent(_ record: MapEditablePostRecord) -> Bool {
@@ -1899,8 +1566,7 @@ extension MapPostStore {
                     throw CocoaError(.fileReadCorruptFile)
                 }
                 records = saved.records.map(recoverProductionRecord)
-                notebookCollections = saved.notebookCollections ?? [:]
-                preferredRecordIDs = saved.preferredRecordIDs
+                legacyCollections = saved.notebookCollections
                 newLocationIDs = saved.unsettledLocationIDs
                 productionQueue = saved.queue
                 productionQueue.acknowledged = productionQueue.acknowledged.mapValues { value in
@@ -1924,7 +1590,7 @@ extension MapPostStore {
             }
         }
         rememberPlaceNames()
-        prunePreferredRecords()
+        pruneRecordNames()
         publishMapSnapshot()
         guard !productionLoadFailed else { return }
         publishSavedOwnerArchive(recordsForPersistence)
@@ -1993,7 +1659,6 @@ extension MapPostStore {
         }
         let oldRecords = records
         let oldQueue = productionQueue
-        let oldPreferred = preferredRecordIDs
         let oldSelection = selectedID
         var locationIDs: [UUID: UUID] = [:]
         var recordIDs: [UUID: UUID] = [:]
@@ -2029,19 +1694,17 @@ extension MapPostStore {
         // authoring changes as private copies. Do not clone a position alone.
         records.removeAll { discard.contains($0.id) }
         records.append(contentsOf: copies)
-        for copy in copies { preferredRecordIDs[copy.locationID] = copy.id }
         if let oldSelection, discard.contains(oldSelection) { selectedID = recordIDs[oldSelection] }
         hasPendingSave = true
         guard persistProductionState() else {
             records = oldRecords
             productionQueue = oldQueue
-            preferredRecordIDs = oldPreferred
             selectedID = oldSelection
             return
         }
         syncIssue = nil
         rememberPlaceNames()
-        prunePreferredRecords()
+        pruneRecordNames()
         publishMapSnapshot()
         // Server originals and the copies have different identities. A late
         // acknowledgement of the original mutation cannot overwrite the copies.
@@ -2081,14 +1744,12 @@ extension MapPostStore {
         accountID = nil
         selectedID = nil
         records = []
-        preferredRecordIDs = [:]
         notebookWrites = .init()
         samplePublications.removeAll()
         deletedNotebookIDs = []
-        notebookCollections = [:]
+        legacyCollections = nil
         lastRecordNames = [:]
         newLocationIDs = []
-        addedDraftIDs = []
         hasPendingSave = false
         if savedOwnerArchive.value != .init() { savedOwnerArchive.send(.init()) }
     }
@@ -2101,29 +1762,19 @@ extension MapPostStore {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700,
                     .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
-            var stateRecords = recordsForPersistence, statePreferred = preferredRecordIDs, stateQueue = productionQueue
-            var collections = notebookCollections
+            var stateRecords = recordsForPersistence, stateQueue = productionQueue
             var unsettled = newLocationIDs
             if !removedIDs.isEmpty {
                 stateRecords.removeAll { removedIDs.contains($0.id) }
-                statePreferred = statePreferred.filter { !removedIDs.contains($0.value) }
                 for id in removedIDs { stateQueue.acknowledged.removeValue(forKey: id) }
                 stateQueue.pendingWholeGroupRecordIDs.subtract(removedIDs)
                 unsettled.formIntersection(stateRecords.map(\.locationID))
-                // A folder dissolved by this deletion must not leave a name
-                // on its remaining singleton or on a later unrelated group.
-                for group in Set(records.filter { removedIDs.contains($0.id) }.map(\.locationID)) {
-                    if stateRecords.lazy.filter({ $0.locationID == group }).prefix(2).count < 2 {
-                        collections[group] = nil
-                    }
-                }
             }
             let state = PrivateMapPostEditorDiskState(formatVersion: 1, namespace: namespace,
-                records: stateRecords, preferredRecordIDs: statePreferred, queue: stateQueue,
-                unsettledLocationIDs: unsettled, notebookCollections: collections.isEmpty ? nil : collections)
+                records: stateRecords, preferredRecordIDs: [:], queue: stateQueue,
+                unsettledLocationIDs: unsettled, notebookCollections: legacyCollections)
             let data = try JSONEncoder().encode(state)
             try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            notebookCollections = collections
             hasPendingSave = false
             publishSavedOwnerArchive(stateRecords)
             return true
@@ -2224,23 +1875,38 @@ extension MapPostStore {
                 changed = true
             }
         }
-        guard changed else { return }
-        records = updated.values.sorted {
-            $0.createdAt != $1.createdAt ? $0.createdAt > $1.createdAt : $0.id.uuidString < $1.id.uuidString
-        }
-        if !notebookCollections.isEmpty {
-            // A refresh may replace many groups at once; count the named groups in one pass.
-            var counts: [UUID: Int] = [:]
-            for record in records where notebookCollections[record.locationID] != nil && onThisMap(record) && !isTransientDraft(record.id) {
-                counts[record.locationID, default: 0] += 1
-            }
-            notebookCollections = notebookCollections.filter { counts[$0.key, default: 0] >= 2 }
-        }
+        let imported = importLegacyPositions(into: &updated, backend: backend)
+        guard changed || imported else { return }
+        records = updated.values.sorted(by: MapEditablePostRecord.newestFirst)
         rememberPlaceNames()
-        prunePreferredRecords()
+        pruneRecordNames()
         publishMapSnapshot()
         hasPendingSave = true
-        persistProductionState()
+        if persistProductionState(), imported { startSyncIfNeeded() }
+    }
+
+    // The old, account-scoped file is read once. Commit the receipt and the
+    // desired coordinates in the same atomic outbox write, never create a Post.
+    private func importLegacyPositions(into posts: inout [UUID: MapEditablePostRecord], backend: BackendStore) -> Bool {
+        struct LegacyLayout: Decodable { let placements: [UUID: OwnerProfileSnapshot.Placement] }
+        guard productionQueue.importedProfileLayout != true, let root = privateStorageContainer,
+              let namespace = productionNamespace else { return false }
+        let file = root.appending(path: "ProfilePostLayouts/\(namespace).json")
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            productionQueue.importedProfileLayout = true
+            return false
+        }
+        guard let layout = try? JSONDecoder().decode(LegacyLayout.self, from: Data(contentsOf: file)),
+              backend.organizerArchiveGeneration > 0 || layout.placements.keys.allSatisfy({ posts[$0] != nil }) else { return false }
+        let unavailable = backend.organizerMapUnavailableIDs
+        for (id, placement) in layout.placements {
+            guard let post = posts[id], !post.isDraft, !unavailable.contains(id),
+                  productionQueue.acknowledged[id] != nil else { continue }
+            let point = CLLocationCoordinate2D(latitude: placement.latitude, longitude: placement.longitude)
+            if let moved = Self.moving(post, to: point, among: posts.values) { posts[id] = moved }
+        }
+        productionQueue.importedProfileLayout = true
+        return true
     }
 
     private func productionRecord(_ entry: BackendPrivateMapEditorRecord, previous: MapEditablePostRecord?) -> MapEditablePostRecord {
@@ -2271,6 +1937,21 @@ extension MapPostStore {
             // Older servers omit completion. Keep known finished Posts in MyMap
             // without promoting old private drafts whose history is unknown.
             postCompleted: memory.postCompleted ?? (memory.visibility == "private" && previous?.isDraft == false ? true : nil))
+    }
+
+    func playbackURL(for photo: MapEditablePostPhoto, in id: UUID, selection: MapPostStore) async -> URL? {
+        guard selection.selectedID == id, let url = photo.videoURL else { return nil }
+        // A replacement belongs to the revision, not the saved album.
+        if url.isFileURL, FileManager.default.fileExists(atPath: url.path) { return url }
+        if selection === self { return await privatePlaybackURL(recordID: id, mediaID: photo.id) }
+        guard let backend, backend.isActive, selection.accountID == backend.user.id,
+              let row = records.first(where: { $0.id == id && !$0.isDraft }),
+              row.photos.contains(where: { $0.id == photo.id }) else { return nil }
+        let mediaID = productionQueue.uploadedMedia[photo.id]?.id ?? photo.id
+        let entries = try? await backend.hydrateOrganizerMapEditorRecords(ids: [id])
+        guard selection.selectedID == id, self.backend === backend, backend.isActive,
+              let entry = entries?.first(where: { $0.id == id }) else { return nil }
+        return entry.media.first { $0.id == mediaID }?.localURL
     }
 
     /// Play only the selected owner's cached movie. A placeholder is an identity,

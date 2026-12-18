@@ -8,19 +8,17 @@ final class MapEditablePostLiftPreview {
     private var host: UIHostingController<MapEditablePostLiftCover>?
     private var isFinishing = false
     private var windowOffset: CGSize = .zero
-    private var revealsDestination = false
-    private var onArrival: (() -> Void)?
 
     isolated deinit {
         host?.view.removeFromSuperview()
     }
 
     func show(record: MapEditablePostRecord, ownerID: UUID, at tip: CGPoint, in window: UIWindow,
-              windowOffset: CGSize = .zero, postCount: Int = 1) {
+              windowOffset: CGSize = .zero) {
         hide()
         guard tip.x.isFinite, tip.y.isFinite else { return }
         let host = UIHostingController(rootView: MapEditablePostLiftCover(
-            post: record.mapPost(ownerID: ownerID), postCount: postCount))
+            post: record.mapPost(ownerID: ownerID)))
         host.view.backgroundColor = .clear
         host.view.isOpaque = false
         host.view.isUserInteractionEnabled = false
@@ -33,7 +31,6 @@ final class MapEditablePostLiftPreview {
         self.windowOffset = windowOffset
         host.view.center = center(for: tip)
         self.host = host
-        revealsDestination = false
         isFinishing = false
         window.addSubview(host.view)
     }
@@ -46,16 +43,6 @@ final class MapEditablePostLiftPreview {
         // position follows input; no repeat clock or per-frame animation reset.
         UIView.performWithoutAnimation {
             host.view.center = center
-        }
-    }
-
-    /// Over the accepting center only, let the destination marker show through the held image.
-    /// The cover never changes position or scale as a result of hovering.
-    func showDestinationBeneathCover(_ reveal: Bool) {
-        guard !isFinishing, let view = host?.view, reveal != revealsDestination else { return }
-        revealsDestination = reveal
-        UIView.animate(withDuration: 0.09, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]) {
-            view.alpha = reveal ? 0.44 : 1
         }
     }
 
@@ -73,66 +60,6 @@ final class MapEditablePostLiftPreview {
     func settle(at tip: CGPoint) {
         guard tip.x.isFinite, tip.y.isFinite else { hide(); return }
         finish(at: tip, returning: false)
-    }
-
-    /// Only for a committed notebook merge. The arriving cover owns its slot
-    /// until the real miniature can take over in the final frames.
-    func merge(into coverRect: CGRect, onArrival: (() -> Void)? = nil) {
-        guard let host, !isFinishing else { onArrival?(); return }
-        guard !coverRect.isEmpty, coverRect.midX.isFinite,
-              coverRect.midY.isFinite, coverRect.width.isFinite, coverRect.height.isFinite else {
-            hide()
-            onArrival?()
-            return
-        }
-        let view = host.view!
-        let cover = PostPlaceMapMarker.photoRect
-        let scale = min(1, min(coverRect.width / cover.width, coverRect.height / cover.height))
-        // Land the actual artwork, not the center of its touch area.
-        let destination = CGPoint(
-            x: coverRect.midX + windowOffset.width,
-            y: coverRect.midY + windowOffset.height + (view.bounds.midY - cover.midY) * scale)
-        let reduceMotion = UIAccessibility.isReduceMotionEnabled
-        self.onArrival = onArrival
-        let handsOff = onArrival != nil && !reduceMotion
-        isFinishing = true
-        if !reduceMotion {
-            let crop = UIView(frame: view.bounds.insetBy(dx: -16, dy: -16))
-            crop.backgroundColor = .black
-            view.mask = crop
-        }
-        UIView.animateKeyframes(withDuration: reduceMotion ? 0.12 : (handsOff ? 0.22 : 0.26), delay: 0,
-                                options: [.beginFromCurrentState, .allowUserInteraction, .calculationModeCubic]) {
-            if !reduceMotion {
-                UIView.addKeyframe(withRelativeStartTime: 0, relativeDuration: 0.32) {
-                    view.mask?.frame = cover
-                }
-                UIView.addKeyframe(withRelativeStartTime: 0, relativeDuration: 0.94) {
-                    view.center = destination
-                    view.transform = CGAffineTransform(scaleX: scale, y: scale)
-                }
-            }
-            if handsOff {
-                UIView.addKeyframe(withRelativeStartTime: 0, relativeDuration: 0.55) { view.alpha = 1 }
-            } else {
-                let fadeStart = reduceMotion ? 0.0 : 0.78
-                UIView.addKeyframe(withRelativeStartTime: fadeStart, relativeDuration: 1 - fadeStart) { view.alpha = 0 }
-            }
-        } completion: { [weak self, weak host] _ in
-            guard let self, let host else { return }
-            Task { @MainActor [self, host] in
-                guard self.host === host else { return }
-                self.revealArrivedCover()
-                guard handsOff else { self.remove(host); return }
-                // Allow SwiftUI to paint the real cell before removing the identically sized cover.
-                UIView.animate(withDuration: 0.04, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
-                    view.alpha = 0
-                } completion: { [weak self, weak host] _ in
-                    guard let self, let host else { return }
-                    Task { @MainActor in self.remove(host) }
-                }
-            }
-        }
     }
 
     private func finish(at tip: CGPoint, returning: Bool) {
@@ -159,18 +86,11 @@ final class MapEditablePostLiftPreview {
 
     private func remove(_ target: UIHostingController<MapEditablePostLiftCover>) {
         if host === target {
-            revealArrivedCover()
             host = nil
             isFinishing = false
         }
         target.view.removeFromSuperview()
         target.view.layer.removeAllAnimations()
-    }
-
-    private func revealArrivedCover() {
-        let completion = onArrival
-        onArrival = nil
-        completion?()
     }
 
     private func center(for tip: CGPoint) -> CGPoint {
@@ -181,11 +101,10 @@ final class MapEditablePostLiftPreview {
 
 private struct MapEditablePostLiftCover: View {
     let post: RealPost
-    let postCount: Int
 
     var body: some View {
         let size = PostPlaceMapMarker.markerSize
-        PostPlaceMapMarker(post: post, count: postCount, isSelected: true, firstMediaOnly: postCount > 1)
+        PostPlaceMapMarker(post: post, count: 1, isSelected: true)
             .shadow(color: .black.opacity(0.2), radius: 9, y: 6)
             .frame(width: size.width, height: size.height)
             .allowsHitTesting(false)

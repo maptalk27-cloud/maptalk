@@ -1,9 +1,123 @@
 import Combine
 import CoreLocation
 import MapKit
+import SwiftUI
 
-/// The homepage's existing SwiftUI Map consumes polygons, while the native
-/// picker consumes a renderer. Both start with the same cached mint union path.
+struct MapPostPlacementArea: MapContent {
+    let polygons: [MapPostPinCoverageCache.Part]
+    let scheme: ColorScheme
+    let editing: Bool
+    var layer: MapTalkMapLayer = .standard
+
+    private var colors: (fill: Color, edge: Color) {
+        if layer == .satellite {
+            return (Color(red: 0.27, green: 0.86, blue: 0.70), Color(red: 0.79, green: 1, blue: 0.90))
+        }
+        if scheme == .dark {
+            return (Color(red: 0.20, green: 0.78, blue: 0.68), Color(red: 0.46, green: 0.87, blue: 0.76))
+        }
+        return (Color(red: 0.23, green: 0.70, blue: 0.55), Color(red: 0.17, green: 0.49, blue: 0.38))
+    }
+
+    var body: some MapContent {
+        let satellite = layer == .satellite
+        let palette = colors
+        let fill = (satellite || scheme == .dark ? 0.09 : 0.12) + (editing ? 0.04 : 0)
+        let edge = (satellite ? 0.78 : 0.60) + (editing ? 0.16 : 0)
+        ForEach(polygons) { part in
+            if satellite {
+                MapPolygon(part.polygon)
+                    .foregroundStyle(.clear)
+                    .stroke(.black.opacity(0.48), lineWidth: 2.2)
+            }
+            MapPolygon(part.polygon)
+                .foregroundStyle(palette.fill.opacity(fill))
+                .stroke(palette.edge.opacity(edge), lineWidth: 1)
+        }
+    }
+
+    // Camera gestures are disabled during pickup. Project only for the lift;
+    // only the gradient below observes the moving tip.
+    @ViewBuilder
+    func highlight(_ drag: MapEditablePostPinDrag, using proxy: MapProxy, frame: CGRect) -> some View {
+        if drag.isActive, !polygons.isEmpty {
+            TraceHighlight(drag: drag, ink: colors.edge, outline: visibleOutline(proxy, frame: frame))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func visibleOutline(_ proxy: MapProxy, frame: CGRect) -> Path {
+        var visible = MKMapRect.null
+        for x in [frame.minX, frame.maxX] {
+            for y in [frame.minY, frame.maxY] {
+                guard let corner = proxy.convert(CGPoint(x: x, y: y), from: .global) else { return Path() }
+                visible = visible.union(MKMapRect(origin: MKMapPoint(corner), size: .init(width: 1, height: 1)))
+            }
+        }
+        var path = Path()
+        for part in polygons where part.polygon.boundingMapRect.intersects(visible) {
+            for ring in [part.polygon] + (part.polygon.interiorPolygons ?? []) where ring.pointCount > 1 {
+                let points = ring.points()
+                var start = true
+                for i in 0...ring.pointCount {
+                    let point = points[i % ring.pointCount]
+                    guard let p = proxy.convert(point.coordinate, to: .global) else { start = true; continue }
+                    if start { path.move(to: p) } else { path.addLine(to: p) }
+                    start = false
+                }
+            }
+        }
+        return path
+    }
+
+    private struct TraceHighlight: View {
+        let drag: MapEditablePostPinDrag
+        let ink: Color
+        let outline: Path
+
+        var body: some View {
+            GeometryReader { geometry in
+                let frame = geometry.frame(in: .global)
+                let tip = drag.tip
+                Canvas { context, _ in
+                    context.translateBy(x: -frame.minX, y: -frame.minY)
+                    context.clip(to: Path(CGRect(x: tip.x - 80, y: tip.y - 80, width: 160, height: 160)))
+                    context.stroke(outline, with: .radialGradient(
+                        Gradient(colors: [ink, ink.opacity(0)]), center: tip, startRadius: 10, endRadius: 80
+                    ), lineWidth: 1.25)
+                }
+            }
+        }
+    }
+}
+
+/// A visit leaves a trace. The live location only grants temporary placement.
+struct MapPostTraceUpdates: ViewModifier {
+    static let preferenceKey = "maptalk.show-territory"
+    @AppStorage(Self.preferenceKey) private var showTerritory = true
+    let cache: MapPostPinCoverageCache
+    let environment: AppEnvironment
+    let editing: Bool
+    let enabled: Bool
+    private var visible: Bool { enabled && (showTerritory || editing) }
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: visible, initial: true) { _, _ in refresh() }
+            .onChange(of: editing) { _, _ in refresh() }
+            .onReceive(environment.myMapArchive.privateSnapshots) { _ in refresh() }
+            .onReceive(environment.location.location) { _ in if editing { refresh() } }
+    }
+
+    private func refresh() {
+        guard visible else { return cache.hide() }
+        cache.update(library: environment.myMapArchive.postLocationLibrary,
+                     origin: editing ? MapStartupLocation.usable(environment.location.location.value) : nil)
+    }
+}
+
+/// Home and MyMap share the same visit geometry as the native picker.
 /// Call on history/GPS changes, never from a camera or gesture callback.
 @MainActor
 final class MapPostPinCoverageCache: ObservableObject {
@@ -29,13 +143,17 @@ final class MapPostPinCoverageCache: ObservableObject {
         let radius: CLLocationDistance
     }
 
+    func hide() {
+        key = nil
+        if !polygons.isEmpty { polygons = [] }
+    }
+
     func update(library: MapTalkPostLocationLibrary, origin: CLLocation?) {
         let radius = PostLocationPolicy.radius
         guard radius.isFinite, radius > 0 else {
-            key = nil
+            hide()
             historyRevision = nil
             historyGeometry = nil
-            if !polygons.isEmpty { polygons = [] }
             return
         }
         let originKey = origin.flatMap { location -> Origin? in

@@ -134,11 +134,7 @@ struct ProfileMapIndex {
             guard let coordinate = entry.coordinate else { continue }
             let key: String
             if entry.kind == .post {
-                // A custom Post group is not a directory POI even at the same
-                // coordinates. Use the app's existing location ID / exact legacy key.
-                if let post = entry.post, let place = PostPlaceGrouping.placeKey(for: post) {
-                    key = "post:" + post.userId.uuidString.lowercased() + ":" + place
-                } else { key = "post-entry:" + entry.id }
+                key = entry.id
             } else {
                 let place = Self.id(entry.placeID).map { aliases[$0] ?? $0 }
                 let known = place.map { "poi:" + $0 }

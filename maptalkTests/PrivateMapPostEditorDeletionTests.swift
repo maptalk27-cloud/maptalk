@@ -81,10 +81,8 @@ extension PrivateMapPostEditorIntegrationTests {
         var record = try #require(context.editor.selectedRecord)
         record.caption = "Unsent"
         context.editor.update(record)
-        // movePlace queues whole-pin membership, even for a never-sent
-        // singleton. This does not freeze a request or give it a server ID.
-        context.editor.movePlace(record.locationID, to: .init(latitude: 47.62, longitude: -122.32))
-        #expect(try context.diskState().queue.pendingWholeGroupRecordIDs == [record.id])
+        context.editor.movePost(record.id, to: .init(latitude: 47.62, longitude: -122.32))
+        #expect(try context.diskState().queue.pendingWholeGroupRecordIDs.isEmpty)
         try await context.editor.deleteEntry(record.id)
         #expect(context.fixture.deleteURLs.isEmpty)
         #expect(context.fixture.edits.isEmpty)
@@ -107,7 +105,7 @@ extension PrivateMapPostEditorIntegrationTests {
             media: [], createdAt: target.createdAt, publishedAt: target.createdAt,
             expiresAt: target.expiresAt, locationName: target.locationName, locationId: group)
         try await context.seed([target, sibling], projectedPublic: [sibling])
-        context.editor.movePlace(group, to: .init(latitude: 47.62, longitude: -122.32))
+        context.editor.movePost(target.id, to: .init(latitude: 47.62, longitude: -122.32))
         // The older server can't freeze the mixed spatial save. Private
         // deletion is an independent exact-ID, revision-checked operation.
         try await waitUntil { context.editor.syncIssue != nil && !context.editor.isSyncing }

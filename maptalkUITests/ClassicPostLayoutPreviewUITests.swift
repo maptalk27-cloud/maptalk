@@ -3,6 +3,87 @@ import XCTest
 #if DEBUG && targetEnvironment(simulator)
 final class ClassicPostLayoutPreviewUITests: XCTestCase {
     @MainActor
+    func testCompactDraftClosesFromAlbum() { checkCompactPull(offset: 125) }
+
+    @MainActor
+    func testCompactDraftClosesFromTitle() { checkCompactPull(offset: 0) }
+
+    @MainActor
+    func testGrabberClosesAfterCancelledCardLift() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--mock-data", "--classic-post-layout-preview", "--preview-empty-map"]
+        app.launch()
+        defer { app.terminate() }
+        let title = app.textFields["maptalk.editable-post.title"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let header = origin.withOffset(.init(dx: app.frame.midX, dy: title.frame.midY))
+        let grip = origin.withOffset(.init(dx: app.frame.midX, dy: title.frame.minY - 15))
+        header.press(forDuration: 0.55, thenDragTo: header.withOffset(.init(dx: 0, dy: 55)))
+        XCTAssertTrue(title.exists)
+        grip.press(forDuration: 0.06, thenDragTo: grip.withOffset(.init(dx: 0, dy: app.frame.maxY - grip.screenPoint.y - 20)),
+                   withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(title.waitForNonExistence(timeout: 3))
+    }
+
+    @MainActor
+    private func checkCompactPull(offset: CGFloat) {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--mock-data", "--classic-post-layout-preview", "--compare-f-three", "--nine-photos"]
+        app.launch()
+        defer { app.terminate() }
+        let title = app.textFields["maptalk.editable-post.title"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        let start = app.coordinate(withNormalizedOffset: .zero).withOffset(.init(dx: app.frame.midX, dy: title.frame.midY + offset))
+        // A short pull may rebound on a native sheet. It must never block the next pull.
+        start.press(forDuration: 0.1, thenDragTo: start.withOffset(.init(dx: 0, dy: 150)), withVelocity: .default, thenHoldForDuration: 0)
+        if title.waitForNonExistence(timeout: 1) { return }
+        let bottom = start.withOffset(.init(dx: 0, dy: app.frame.maxY - start.screenPoint.y - 20))
+        start.press(forDuration: 0.06, thenDragTo: bottom, withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(title.waitForNonExistence(timeout: 3))
+    }
+
+    @MainActor
+    func testCheckInsStaysAtEditorBottom() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--mock-data", "--classic-post-layout-preview", "--preview-empty-map"]
+        app.launch()
+        defer { app.terminate() }
+        let add = app.buttons["maptalk.editable-post.add-bubble"].firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 10))
+        let resting = add.frame.midY
+        XCTAssertGreaterThan(resting, app.frame.maxY - 100)
+        app.buttons["maptalk.editable-post.read-caption"].firstMatch.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 4))
+        app.typeText(" One more line")
+        XCTAssertTrue(add.isHittable)
+        // XCTest's keyboard frame can exclude the QuickType row.
+        let gap = keyboard.frame.minY - add.frame.maxY
+        XCTAssertTrue((-2...50).contains(gap))
+        let typing = add.frame.midY
+        app.typeText("\nAnother line")
+        XCTAssertEqual(add.frame.midY, typing, accuracy: 2)
+        let title = app.textFields["maptalk.editable-post.title"].firstMatch
+        func pullDown(from y: CGFloat) {
+            let start = app.coordinate(withNormalizedOffset: .zero).withOffset(.init(dx: app.frame.midX, dy: y))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(.init(dx: 0, dy: min(app.frame.height * 0.55, app.frame.maxY - y - 22))), withVelocity: .fast, thenHoldForDuration: 0)
+        }
+        pullDown(from: title.frame.minY - 8)
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 4))
+        if title.frame.midY < app.frame.height * 0.4 { pullDown(from: app.frame.midY) }
+        XCTAssertGreaterThan(title.frame.midY, app.frame.height * 0.4)
+        XCTAssertEqual(add.frame.midY, resting, accuracy: 16)
+        XCTAssertFalse(app.buttons["Discard Changes"].exists)
+        pullDown(from: title.frame.midY + 36)
+        XCTAssertTrue(add.waitForNonExistence(timeout: 4), "Pulling from the caption should dismiss the compact draft")
+        XCTAssertFalse(title.exists)
+    }
+
+    @MainActor
     func testLongPressCanRemoveMapWithoutRemovingPost() {
         continueAfterFailure = false
         let app = XCUIApplication()

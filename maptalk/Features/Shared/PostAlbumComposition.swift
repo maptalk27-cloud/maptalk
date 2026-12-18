@@ -10,22 +10,20 @@ struct PostAlbumNotebookContent<Caption: View, Grid: View, Footer: View>: View {
     @ViewBuilder var grid: (Int, CGFloat, Bool) -> Grid
     @ViewBuilder var footer: () -> Footer
     @State private var compactSize: CGSize?
-    @State private var footerHeight: CGFloat = 47
 
     var body: some View {
-        GeometryReader { space in
-            let width = max(1, space.size.width - 32)
-            let inset = min(3, space.safeAreaInsets.bottom)
-            let budget = max(1, (compactSize ?? space.size).height - footerHeight + inset)
-            let font = UIFont.preferredFont(forTextStyle: .body)
-            let side = max(1, floor(min((width - 6) / 3, (budget - 2 * ceil(font.lineHeight) - 18) / 2)))
-            let n = expanded ? count : min(count, 6)
-            let append = editing && (expanded ? count < 9 : n < 6) &&
-                (expanded || n != 3 || fitsWithAddRow(width: width, height: budget - 16 - 2 * side, font: font))
-            let rows = (n + (append ? 1 : 0) + 2) / 3
-            let gridHeight = CGFloat(rows) * side + CGFloat(max(0, rows - 1)) * 3
-            MapNotebookVerticalScroll(allowsScrolling: expanded) {
-                VStack(alignment: .leading, spacing: 0) {
+        VStack(spacing: 0) {
+            GeometryReader { space in
+                let width = max(1, space.size.width - 32)
+                let budget = max(1, (compactSize ?? space.size).height)
+                let font = UIFont.preferredFont(forTextStyle: .body)
+                let side = max(1, floor(min((width - 6) / 3, (budget - 2 * ceil(font.lineHeight) - 18) / 2)))
+                let n = expanded ? count : min(count, 6)
+                let append = editing && (expanded ? count < 9 : n < 6) &&
+                    (expanded || n != 3 || fitsWithAddRow(width: width, height: budget - 16 - 2 * side, font: font))
+                let rows = (n + (append ? 1 : 0) + 2) / 3
+                let gridHeight = CGFloat(rows) * side + CGFloat(max(0, rows - 1)) * 3
+                MapNotebookVerticalScroll(allowsScrolling: expanded) {
                     VStack(alignment: .leading, spacing: 8) {
                         caption()
                             .frame(maxHeight: expanded ? nil : max(1, budget - 13 - gridHeight), alignment: .topLeading)
@@ -33,18 +31,16 @@ struct PostAlbumNotebookContent<Caption: View, Grid: View, Footer: View>: View {
                         grid(n, side, append)
                     }
                     .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .frame(minHeight: expanded ? nil : budget, alignment: .topLeading)
-                    footer().frame(minHeight: 44).fixedSize(horizontal: false, vertical: true).padding(.top, 3)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
+                    .padding(.horizontal, 16)
                 }
-                .frame(width: width, alignment: .leading)
-                .padding(.horizontal, 16)
+                .scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize)
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: space.size, initial: true) { _, size in
+                    if !expanded, size.width > 0, size.height > 0, compactSize?.width != size.width { compactSize = size }
+                }
             }
-            .scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize)
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: space.size, initial: true) { _, size in
-                if !expanded, size.width > 0, size.height > 0, compactSize?.width != size.width { compactSize = size }
-            }
+            footer().frame(minHeight: 44).fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16).padding(.top, 3)
         }
     }
 

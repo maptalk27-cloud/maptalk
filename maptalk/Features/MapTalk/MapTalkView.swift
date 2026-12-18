@@ -24,9 +24,7 @@ struct MapTalkView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("maptalk.map-layer") private var mapLayer: MapTalkMapLayer = .standard
-    @AppStorage(MapTalkMapAppearance.storageKey) private var mapAppearance: MapTalkMapAppearance = .system
-    private var mapColorScheme: ColorScheme { mapAppearance.resolved(using: colorScheme) }
-    private var usesLightMapChrome: Bool { mapLayer == .satellite || mapColorScheme == .dark }
+    private var usesLightMapChrome: Bool { mapLayer == .satellite || colorScheme == .dark }
     @StateObject private var flightController = MapFlightController()
     @StateObject private var cameraPositionStore = MapCameraPositionStore()
     private var cameraPosition: MapCameraPosition {
@@ -72,6 +70,8 @@ struct MapTalkView: View {
     // The editor observes its live text; the map only observes marker/selection changes.
     private var editablePostPreview: MapPostStore { environment.mapPostNotebook }
     @State private var editablePostMapSnapshot = MapEditablePostMapSnapshot.empty
+    @State private var postClusters = PostMapClusters()
+    @State private var postFlight = PostMapClusters.FlightSampler()
     @State private var didOpenEditablePostPreview = false
     @State private var positionedEditablePostLocationID: UUID?
     @State private var isEditablePostSheetPresented = false
@@ -80,11 +80,6 @@ struct MapTalkView: View {
     @State private var organizerBubble: JourneyPost?
     @State private var postProbeAfterEditableSheet: MapPostProbeRequest?
     @State private var editablePostDrag = MapEditablePostPinDrag()
-    private var editablePostFolderID: UUID? {
-        get { editablePostDrag.openFolderID }
-        nonmutating set { editablePostDrag.openFolderID = newValue }
-    }
-    @State private var pendingEditablePostFolderID: UUID?
     @State private var queuedPublishDestination: MapTalkPublishDestination?
     @State private var queuedPlaceFeedback: SavedPlaceFeedback?
     @State private var savedPlaceFeedback: SavedPlaceFeedback?
@@ -133,7 +128,7 @@ struct MapTalkView: View {
     }
     private var allowsRoadMemoryTap: Bool {
         showsRecordedRoad && mapWorkEnabled && !cardPresentation.isMounted && !isEditingPostMap
-            && !isEditablePostSheetMounted && !hasEditablePostFolder && mapPostProbe == nil
+            && !isEditablePostSheetMounted && mapPostProbe == nil
             && publishDestination == nil && !isActivityPresented
     }
 
@@ -157,18 +152,10 @@ struct MapTalkView: View {
         .overlay(alignment: .bottom) {
             mapPostEditingOverlay
         }
-        .overlay {
-            if usesHomePostMap {
-                postEditor.folder
-                    .environment(\.colorScheme, usesLightMapChrome ? .dark : .light)
-                    .ignoresSafeArea()
-            }
-        }
         .onChange(of: environment.currentUser.id) { _, _ in
             postEditor.finishEditing()
             organizerBubble = nil
         }
-        .toolbar(usesHomePostMap && editablePostFolderID != nil ? .hidden : .automatic, for: .tabBar)
         .background {
             if usesHomePostMap { postEditor.outsideTap }
         }
@@ -199,16 +186,13 @@ struct MapTalkView: View {
         }
         .onChangeCompat(of: mapPostProbe?.id) { _ in updateMapActivity() }
         .onChange(of: viewModel.postLocationLibrary.coverage.revision) { _, _ in
-            refreshMapPostPinCoverage()
             initializeEditablePostPreview()
         }
         .onChange(of: viewModel.postLocationLibrary.revision) { _, _ in
             if environment.backend == nil { configureEditablePostStore() }
         }
-        .onChange(of: viewModel.publishableLiveLocation?.timestamp) { _, _ in refreshMapPostPinCoverage() }
-        .onChange(of: showsPostPlacementArea, initial: true) { _, visible in
-            if visible { refreshMapPostPinCoverage() }
-        }
+        .modifier(MapPostTraceUpdates(cache: mapPostPinCoverage, environment: environment,
+                                      editing: placingPost, enabled: usesHomePostMap))
     }
 
     @ViewBuilder
@@ -1116,29 +1100,23 @@ struct MapTalkView: View {
                         // callbacks can instead describe a much earlier pan.
                         if position.positionedByUser {
                             flightController.cancelActiveTransition()
-                            if editablePostFolderID != nil, !editablePostDrag.isActive {
-                                postEditor.closeFolder()
-                            }
                         }
                         cameraPositionStore.observeNativePosition(position)
                     })
+                    let places = renderedJourney == nil
+                        ? (viewModel.isUserScope || usesHomePostMap
+                            ? PostPlaceGrouping.groups(mapReels, mode: .aggregate)
+                            : currentPostPlaceGroup.map { [$0] }) : nil
+                    let posts = PostMapLayer(editor: usesHomePostMap && renderedJourney == nil ? postEditor : nil,
+                        layout: postClusters, feed: places ?? [], selected: friendStoryMapSelection ?? selectedStoryId) { id in
+                        guard let page = postGroups.flatMap(\.pages).first(where: { $0.memoryID == id }) else { return }
+                        dismissMapPostProbe()
+                        openMapRecommendation(page, geometry: geometry)
+                    }
+                    let trace = MapPostPlacementArea(polygons: usesHomePostMap ? mapPostPinCoverage.polygons : [],
+                                                     scheme: colorScheme, editing: placingPost, layer: mapLayer)
                     let layers = makeMapLayers {
-                        if showsPostPlacementArea {
-                            ForEach(mapPostPinCoverage.polygons) { part in
-                                if usesNotebookPrototype {
-                                    // Keep the eligibility edge legible over both water and road labels.
-                                    MapPolygon(part.polygon)
-                                        .foregroundStyle(.clear)
-                                        .stroke(.white.opacity(0.9), lineWidth: 4)
-                                }
-                                MapPolygon(part.polygon)
-                                    .foregroundStyle(Color(red: 0.23, green: 0.70, blue: 0.55)
-                                        .opacity(usesNotebookPrototype ? 0.20 : 0.12))
-                                    .stroke(Color(red: 0.17, green: 0.49, blue: 0.38)
-                                        .opacity(usesNotebookPrototype ? 0.95 : 0.60),
-                                        lineWidth: usesNotebookPrototype ? 2 : 1)
-                            }
-                        }
+                        trace
                         if renderedJourney == nil,
                            viewModel.isUserScope == false,
                            let friendFootprintVisibility {
@@ -1244,10 +1222,8 @@ struct MapTalkView: View {
                             },
                             showsSelectedReelRangeOnly: usesFriendStories && focusedJourneyHeader == nil,
                             poiTransitionNamespace: cardEntryTransitionNamespace,
-                            postPlaceGroups: renderedJourney == nil
-                                ? (viewModel.isUserScope || usesHomePostMap
-                                    ? PostPlaceGrouping.groups(mapReels, mode: .aggregate)
-                                    : currentPostPlaceGroup.map { [$0] }) : nil
+                            postPlaceGroups: places?.filter { posts.layout.displays($0.latestPost.id) },
+                            postMotion: posts.layout.motion
                         )
                         PersonalPOIPinAnnotations(pins: personalPins.pins,
                             selection: selectedPinID,
@@ -1262,7 +1238,16 @@ struct MapTalkView: View {
                                 }
                             }
                         if usesHomePostMap {
-                            postEditor.annotations()
+                            posts.annotations(proxy: mapProxy, camera: currentCamera,
+                                viewport: MapCameraViewport(size: geometry.size, topInset: friendFootprintTopExclusion,
+                                    bottomInset: isEditablePostSheetMounted || cardPresentation.isMounted
+                                        ? geometry.size.height * ProfileCardPagingLayout.postFraction : 85),
+                                clusters: $postClusters, reduceMotion: reduceMotion) { target in
+                                flightController.cancelActiveTransition()
+                                viewModel.cancelPendingLocationFocus()
+                                cameraPosition = target
+                            }
+                            postEditor.annotations(in: posts)
                         }
                         if let probe = mapPostProbe, !hasEditablePostSelection {
                             MapPostPinAnnotations(coordinate: probe.coordinate, isAllowed: isMapPostPinAllowed(probe))
@@ -1272,7 +1257,7 @@ struct MapTalkView: View {
                         store: showsRecordedRoad ? environment.recordedRoads : nil, permitsTap: allowsRoadMemoryTap,
                         layers: layers)
                     nativeMap.mapStyle(mapLayer.mapStyle)
-                    .gesture(postEditor.hold(proxy: mapProxy, frame: geometry.frame(in: .global)))
+                    .gesture(postEditor.hold(proxy: mapProxy, frame: geometry.frame(in: .global), clusters: posts.layout))
                     .modifier(RecordedRoadInteraction(store: environment.recordedRoads,
                         visible: showsRecordedRoad, permitsTap: allowsRoadMemoryTap, proxy: mapProxy) { road in
                         if environment.recordedRoads.mapPlaybackID == road.id {
@@ -1283,17 +1268,21 @@ struct MapTalkView: View {
                     })
                     .overlay {
                         if usesHomePostMap {
-                            postEditor.overlay(proxy: mapProxy, frame: geometry.frame(in: .global))
+                            let frame = geometry.frame(in: .global)
+                            trace.highlight(editablePostDrag, using: mapProxy, frame: frame)
+                            postEditor.overlay(proxy: mapProxy, frame: frame)
                                 .onChange(of: canBeginMapPostProbe) { _, allowed in
                                     if !allowed { postEditor.finishEditing() }
                                 }
                         }
                     }
+                    .onChange(of: posts.pins, initial: true) { _, _ in
+                        postClusters = posts.resolve(using: mapProxy, size: geometry.size)
+                    }
                     .onChange(of: editablePostMapSnapshot.selectedID) { _, _ in
                         keepEditablePostVisible(using: mapProxy, canvasSize: geometry.size,
                             topChromeBottom: friendFootprintTopExclusion)
                     }
-                    .environment(\.colorScheme, mapColorScheme)
                     .accessibilityIdentifier("maptalk.map-canvas")
                     .accessibilityHint(usesNotebookPrototype ? "Touch and hold to write here" :
                         (usesHomePostMap ? "Touch and hold an empty point to create a Post" : ""))
@@ -1335,6 +1324,10 @@ struct MapTalkView: View {
                         updateRecommendationCamera(context.camera, context.region, false)
                         guard mapWorkEnabled else { return }
                         flightController.observeCamera(region: context.region, camera: context.camera)
+                        if usesHomePostMap && flightController.hasUnsettledNativeFlight {
+                            posts.update(using: mapProxy, size: geometry.size, from: currentCamera, to: context.camera,
+                                         sampler: postFlight, flying: true, reduceMotion: reduceMotion, clusters: $postClusters)
+                        }
                         friendFootprintInteractionGate.noteCameraMotion()
                         friendFootprintLayoutScheduler.noteCameraMotion(region: context.region)
                         if cameraPosition.positionedByUser {
@@ -1351,6 +1344,8 @@ struct MapTalkView: View {
                         // next flight. Do not rebuild around its temporary frame.
                         guard !flightController.isTransitionInProgress else { return }
                         if usesHomePostMap {
+                            posts.update(using: mapProxy, size: geometry.size, from: currentCamera, to: context.camera, sampler: postFlight,
+                                         reduceMotion: reduceMotion, clusters: $postClusters)
                             recommendationIdleRevision &+= 1
                             postRecommendations.expireRecent()
                         }
@@ -1518,10 +1513,9 @@ struct MapTalkView: View {
                             .allowsHitTesting(false)
                     }
                 }
-                .environment(\.colorScheme, mapColorScheme)
                 .ignoresSafeArea(edges: .top)
-                .opacity(!previewingFolderPost && publishDestination == nil && !(friendStoryNavigation.isActive && experiencePresentation.isExpanded && !isBrowsingPostPreview) ? 1 : 0)
-                .allowsHitTesting(!previewingFolderPost && publishDestination == nil && !(friendStoryNavigation.isActive && experiencePresentation.isExpanded && !isBrowsingPostPreview))
+                .opacity(publishDestination == nil && !(friendStoryNavigation.isActive && experiencePresentation.isExpanded && !isBrowsingPostPreview) ? 1 : 0)
+                .allowsHitTesting(publishDestination == nil && !(friendStoryNavigation.isActive && experiencePresentation.isExpanded && !isBrowsingPostPreview))
                 .animation(.easeOut(duration: 0.16), value: publishDestination)
                 .animation(.easeOut(duration: 0.16), value: experiencePresentation.isExpanded)
 
@@ -1557,7 +1551,7 @@ struct MapTalkView: View {
                     .zIndex(1)
                 }
 
-                if focusedJourneyHeader == nil && mapPostProbe == nil && !hasEditablePostFolder {
+                if focusedJourneyHeader == nil && mapPostProbe == nil {
                     VStack {
                         Spacer()
                         HStack {
@@ -1593,7 +1587,6 @@ struct MapTalkView: View {
                                 showsPublishActions: viewModel.isUserScope == false,
                                 usesPostPreviewLayout: showsSocialFeedPreview
                             )
-                            .environment(\.colorScheme, mapColorScheme)
                             .onGeometryChange(for: CGRect.self) { controlsGeometry in
                                 controlsGeometry.frame(in: .global)
                             } action: { frame in
@@ -2204,20 +2197,8 @@ private extension MapTalkView {
         usesHomePostMap && editablePostDrag.isEditingMap
     }
 
-    private var hasEditablePostFolder: Bool {
-        usesHomePostMap && editablePostFolderID != nil
-    }
-
-    private var previewingFolderPost: Bool {
-        hasEditablePostFolder && isEditablePostSheetMounted
-    }
-
-    /// This is the existing geographic permission area, not the dragged Post’s
-    /// path. Reveal it before pickup and keep it visible across the handoff from
-    /// the open collection to the map. Ordinary map browsing stays unshaded.
-    private var showsPostPlacementArea: Bool {
-        mapPostProbe != nil || isEditingPostMap
-            || (usesHomePostMap && editablePostFolderID != nil && !isEditablePostSheetMounted)
+    private var placingPost: Bool {
+        isEditingPostMap || isMovingEditablePost || (mapPostProbe != nil && !hasEditablePostSelection)
     }
 
     @ViewBuilder
@@ -2244,7 +2225,6 @@ private extension MapTalkView {
 
     private func beginMapPostProbe(at coordinate: CLLocationCoordinate2D) {
         guard canBeginMapPostProbe, CLLocationCoordinate2DIsValid(coordinate) else { return }
-        postEditor.closeFolder()
         flightController.cancelActiveTransition()
         viewModel.cancelPendingLocationFocus()
         mapPostPinName = ""
@@ -2266,14 +2246,13 @@ private extension MapTalkView {
         } else {
             editablePostPreview.close()
         }
-        refreshMapPostPinCoverage()
     }
 
     private func dismissMapPostProbe() {
         editablePostDrag.cancel()
         if usesHomePostMap, mapPostProbe != nil || isEditablePostSheetMounted {
             if isEditablePostSheetMounted {
-                // Retain the record and its parent folder until the native
+                // Retain the record until the native
                 // slide finishes. Close and swipe-down have the same return.
                 postProbeAfterEditableSheet = nil
                 isEditablePostSheetPresented = false
@@ -2282,7 +2261,6 @@ private extension MapTalkView {
             editablePostPreview.close()
             positionedEditablePostLocationID = nil
         }
-        postEditor.closeFolder()
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) { mapPostProbe = nil; mapPostPinName = "" }
@@ -2305,45 +2283,22 @@ private extension MapTalkView {
             currentLocation: viewModel.publishableLiveLocation)
     }
 
-    private func refreshMapPostPinCoverage() {
-        guard showsPostPlacementArea else { return }
-        mapPostPinCoverage.update(library: viewModel.postLocationLibrary, origin: viewModel.publishableLiveLocation)
-    }
-
     // The home map supplies publication policy and sheet navigation. All pin and
-    // folder interactions are owned by the same editor as the profile map.
+    // map interactions are owned by the same editor as the profile map.
     private var postEditor: MapPostEditor {
         let owner = environment.currentUser.id
         return MapPostEditor(drag: editablePostDrag, ownerID: owner, editingEnvironment: environment,
-            snapshot: { editablePostMapSnapshot }, store: { editablePostPreview },
+            snapshot: { editablePostMapSnapshot },
             enabled: { environment.currentUser.id == owner && canBeginMapPostProbe },
             sheetVisible: { isEditablePostSheetMounted },
             expanded: { isEditablePostSheetMounted && editablePostDetent == .large },
             previewID: { editablePostPreview.selectedID },
-            preview: { openEditablePostRecord($0, exact: $1) }, dismissPreview: dismissMapPostProbe,
+            preview: openEditablePostRecord, dismissPreview: dismissMapPostProbe,
             create: beginMapPostProbe,
-            permits: { viewModel.postLocationLibrary.coverage.contains($0, currentLocation: viewModel.publishableLiveLocation) },
             beforeLift: {
                 flightController.cancelActiveTransition()
                 viewModel.cancelPendingLocationFocus()
-                mapPostPinCoverage.update(library: viewModel.postLocationLibrary, origin: viewModel.publishableLiveLocation)
             },
-            beforeOpen: { id in
-                flightController.cancelActiveTransition()
-                viewModel.cancelPendingLocationFocus()
-                if isEditablePostSheetMounted {
-                    pendingEditablePostFolderID = id
-                    postProbeAfterEditableSheet = nil
-                    cardPresentation.discardPendingPresentation()
-                    isEditablePostSheetPresented = false
-                    return false
-                }
-                editablePostPreview.close()
-                positionedEditablePostLocationID = nil
-                mapPostProbe = nil
-                return true
-            },
-            didClose: { pendingEditablePostFolderID = nil },
             didMoveSelection: { selected in
                 positionedEditablePostLocationID = selected.locationID
                 mapPostProbe = .init(accountID: owner, coordinate: selected.coordinate)
@@ -2375,7 +2330,7 @@ private extension MapTalkView {
                 region = framed
             } else {
                 guard let visited = coverage.areas.first else { return }
-                let pin = snapshot.places.lazy.map(\.cover.coordinate).first { coverage.contains($0, currentLocation: nil) }
+                let pin = snapshot.records.lazy.map(\.coordinate).first { coverage.contains($0, currentLocation: nil) }
                 region = MKCoordinateRegion(center: pin ?? visited.coordinate,
                                             latitudinalMeters: 16_000, longitudinalMeters: 16_000)
             }
@@ -2384,20 +2339,17 @@ private extension MapTalkView {
             currentRegion = region
             if editablePostPreview.previewsPublication,
                let example = editablePostPreview.records.first(where: { $0.title == MapNotebookMergePreview.openingTitle }) {
-                openEditablePostRecord(example.id, exact: true)
+                openEditablePostRecord(example.id)
                 return
             }
             editablePostDrag.startEditing()
             return
         }
 #endif
-        let places = editablePostPreview.mapObservation.snapshot.places
-        guard let first = places.first else { return }
+        guard let exampleID = editablePostPreview.mapObservation.snapshot.records.first?.id else { return }
         didOpenEditablePostPreview = true
-        let exampleID = (usesNotebookPrototype ? places.first(where: { $0.count > 1 }) ?? first : first).cover.id
         if !usesNotebookPrototype { openEditablePostRecord(exampleID) }
-        // Frame the notebook example but let a real tap open it. Before the
-        // launch camera settles there is no reliable on-screen folder anchor.
+        // Frame the example but let a real tap open it.
         let example = usesNotebookPrototype
             ? editablePostPreview.records.first(where: { $0.id == exampleID }) : editablePostPreview.selectedRecord
         if let record = example {
@@ -2412,33 +2364,13 @@ private extension MapTalkView {
         }
     }
 
-    private func openEditablePostRecord(_ id: UUID, exact: Bool = false) {
-        // A sibling tap changes the existing pager, not the native sheet,
-        // pending map probe or map camera.
-        if exact, previewingFolderPost {
-            guard isEditablePostSheetPresented, editablePostDetent != .large,
-                  !editablePostDrag.isActive, let folder = editablePostFolderID,
-                  editablePostPreview.records.contains(where: { $0.id == id && $0.locationID == folder })
-            else { return }
-            editablePostPreview.select(id)
-            return
-        }
+    private func openEditablePostRecord(_ id: UUID) {
         guard canBeginMapPostProbe,
               let record = editablePostPreview.records.first(where: { $0.id == id }) else { return }
         flightController.cancelActiveTransition()
         viewModel.cancelPendingLocationFocus()
-        // A tile opens a child preview, not a new map destination. Keep its
-        // folder/anchor behind the sheet so either close gesture returns here.
-        let openedFromFolder = exact && editablePostFolderID == record.locationID
-        if !openedFromFolder { postEditor.closeFolder() }
-        if exact { editablePostPreview.select(id) }
-        else if usesNotebookPrototype { editablePostPreview.openNotebookAtPlace(containing: id) }
-        else { editablePostPreview.openLatestRecordAtPlace(containing: id) }
-        if openedFromFolder {
-            positionedEditablePostLocationID = record.locationID
-        }
+        editablePostPreview.select(id)
         mapPostProbe = .init(accountID: environment.currentUser.id, coordinate: record.coordinate)
-        refreshMapPostPinCoverage()
         presentEditablePostSheet()
     }
 
@@ -2465,17 +2397,6 @@ private extension MapTalkView {
         postProbeAfterEditableSheet = nil
         mapPostPinName = ""
         cardPresentation.nativeTransitionEnded()
-        if let locationID = pendingEditablePostFolderID {
-            pendingEditablePostFolderID = nil
-            editablePostFolderID = locationID
-            editablePostDrag.folderFrame = .zero
-            cardPresentation.discardPendingPresentation()
-            return
-        }
-        if let locationID = editablePostFolderID,
-           !editablePostPreview.mapObservation.snapshot.places.contains(where: { $0.id == locationID && $0.count > 1 }) {
-            postEditor.closeFolder()
-        }
         _ = cardPresentation.resumePendingPresentation()
     }
 
@@ -3741,7 +3662,7 @@ private struct MapTalkExperienceSheetHost: ViewModifier {
     let usesPostBackdrop: Bool
     let sheetContent: AnyView
     let onDismiss: () -> Void
-    @AppStorage(PostCardPalette.storageKey) private var palette: PostCardPalette = .white
+    @Environment(\.postCardPalette) private var palette
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -3765,7 +3686,7 @@ private struct MapTalkExperienceSheetHost: ViewModifier {
 private struct ProfileMapCardBackground: ViewModifier {
     let isEnabled: Bool
     let isPost: Bool
-    @AppStorage(PostCardPalette.storageKey) private var palette: PostCardPalette = .white
+    @Environment(\.postCardPalette) private var palette
 
     @ViewBuilder
     func body(content: Content) -> some View {

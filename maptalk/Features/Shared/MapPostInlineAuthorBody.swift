@@ -221,8 +221,6 @@ struct BubbleMemberSelectionButton: View {
 }
 
 struct MapInlineAuthorPicker: View {
-    @Environment(\.postToolColorScheme) private var appAppearance
-    @Environment(\.colorScheme) private var fallbackAppearance
     private let entries: [ProfileEntry]
     private let known: Set<UUID>
     private let existingTitles: [UUID: String]
@@ -385,8 +383,6 @@ struct MapInlineAuthorPicker: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
-        .environment(\.colorScheme, appAppearance ?? fallbackAppearance)
-        .preferredColorScheme(appAppearance ?? fallbackAppearance)
     }
 
     private func backendRow(_ id: UUID) -> BackendMemory? {

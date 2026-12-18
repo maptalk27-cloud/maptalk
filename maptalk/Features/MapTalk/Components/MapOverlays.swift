@@ -18,6 +18,7 @@ struct MapOverlays: MapContent {
     var showsSelectedReelRangeOnly = false
     var poiTransitionNamespace: Namespace.ID? = nil
     var postPlaceGroups: [PostPlaceGroup]? = nil
+    var postMotion: PostMapClusters.Motion? = nil
 
     private var displayedPosts: [RealPost] {
         postPlaceGroups?.map(\.latestPost) ?? reals
@@ -49,7 +50,8 @@ struct MapOverlays: MapContent {
                 let isUnseen = isRealUnseen(real)
                 let baseMarker: AnyView = {
                     if let group {
-                        return AnyView(PostPlaceMapMarker(post: real, count: group.count, isSelected: isSelected))
+                        return AnyView(PostPlaceMapMarker(post: real, count: group.count, isSelected: isSelected)
+                            .postCoverMotion(postMotion, key: [real.id], centered: true))
                     } else if usesContentMarker {
                         return AnyView(
                             RealMapThumbnail(

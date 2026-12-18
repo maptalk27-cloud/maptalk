@@ -15,7 +15,8 @@ final class MapPostInlineAuthorUITests: XCTestCase {
             app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
                 "maptalk.mock-post.marker.", label)).firstMatch
         }
-        let left = pin("Coffee stop"), right = pin("Weekend")
+        let left = pin("Coffee stop"), right = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND value == %@", "maptalk.mock-post.marker.", "2 entries")).firstMatch
         XCTAssertTrue(left.waitForExistence(timeout: 5) && right.waitForExistence(timeout: 5))
         app.coordinate(withNormalizedOffset: .zero).withOffset(.init(
             dx: (left.frame.midX + right.frame.midX) / 2 - app.frame.minX,

@@ -6,7 +6,7 @@ import XCTest
 
 final class ProfileAGuestProjectionTests: XCTestCase {
     @MainActor
-    func testProfileLayoutRestoresOnlyMovedPostsAndNeverCreatesDrafts() async throws {
+    func testProfileTimelineUsesCurrentCoordinatesWithoutRegrouping() async throws {
         let owner = UUID()
         func post(_ latitude: Double) -> RealPost {
             RealPost(id: UUID(), userId: owner, center: .init(latitude: latitude, longitude: -122),
@@ -14,30 +14,24 @@ final class ProfileAGuestProjectionTests: XCTestCase {
                 visibility: .privateOnly, createdAt: .now, expiresAt: .distantFuture, locationID: UUID())
         }
         let a = post(47), b = post(48), c = post(49)
-        let destination = try XCTUnwrap(b.locationID)
-        let records = [a, b, c].flatMap {
-            MapPostStore.layoutRecords([$0], at: $0.locationID ?? $0.id, owner: owner)
+        let destination = try XCTUnwrap(a.locationID)
+        let records = [a, b, c].compactMap {
+            MapPostStore.layoutRecord($0, at: $0.locationID ?? $0.id, owner: owner)
         }
-        let store = MapPostStore.layoutSession(owner: owner, records: records, names: [:])
+        let store = MapPostStore.layoutSession(owner: owner, records: records)
         XCTAssertEqual(store.records, records)
-        let initial = store.mapObservation.snapshot
         store.select(a.id)
-        XCTAssertNil(store.ensureLeadingNotebookDraft())
+        XCTAssertFalse(store.selectNeighbor(in: store.recordsAtSelectedPlace, offset: -1))
         XCTAssertEqual(store.recordsAtSelectedPlace.map(\.id), [a.id])
-        store.movePost(a.id, to: b.center, joining: destination)
-        XCTAssertTrue(store.renameNotebookCollection(destination, to: "Trip"))
-        XCTAssertEqual(Set(store.recordsAtSelectedPlace.map(\.id)), [a.id, b.id])
-        var layout = ProfilePostLayout()
-        layout.accept(store.mapObservation.snapshot, replacing: initial)
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: file) }
-        try layout.save(to: file)
-        let restored = try ProfilePostLayout.load(from: file)
+        store.movePost(a.id, to: b.center)
+        XCTAssertEqual(store.recordsAtSelectedPlace.map(\.id), [a.id])
         let rows = [a, b, c].map { p in
             ProfileEntry(id: "post:" + p.id.uuidString, kind: .post, title: "", subtitle: "",
                 date: .now, coordinate: p.center, placeID: nil, thumbnailURL: nil, isPrivate: true, post: p)
         }
-        let visible = restored.applying(to: rows)
+        var visible = rows
+        visible[0].post?.center = b.center
+        visible[0].coordinate = b.center
         XCTAssertEqual(visible[0].post?.locationID, destination)
         XCTAssertEqual(visible[0].coordinate?.latitude, 48)
         XCTAssertEqual(rows[0].post?.center.latitude, 47)
@@ -46,12 +40,10 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         let timeline = index.ownerPostTimeline([rows[2], rows[0], rows[1]], owner: owner)
         XCTAssertEqual(timeline.map(\.id), [rows[2].id, rows[0].id, rows[1].id])
         XCTAssertEqual(timeline[1].coordinate?.latitude, 48)
-        XCTAssertEqual(index.pin(for: timeline[1].id)?.id, index.pin(for: timeline[2].id)?.id)
+        XCTAssertNotEqual(index.pin(for: timeline[1].id)?.id, index.pin(for: timeline[2].id)?.id)
         XCTAssertNotEqual(index.pin(for: timeline[0].id)?.id, index.pin(for: timeline[1].id)?.id)
         XCTAssertEqual(index.ownerPostTimeline([rows[1], rows[0]], owner: owner).map(\.id), [rows[1].id, rows[0].id])
         XCTAssertTrue(index.ownerPostTimeline(rows, owner: UUID()).isEmpty)
-        XCTAssertEqual(restored.names[destination], "Trip")
-        XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("Private text"))
     }
 
     @MainActor
@@ -288,7 +280,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
     }
 
     @MainActor
-    func testHomeCannotMovePublishedContentOrGuestPosition() async throws {
+    func testOnlyMyMapMovesSharedOriginalAndSelfPreviewBeforeServerAck() async throws {
         let context = PrivateEditorContext()
         defer { context.finish() }
         let original = context.fixture.record()
@@ -296,6 +288,7 @@ final class ProfileAGuestProjectionTests: XCTestCase {
             visibility: "public", location: original.location, caption: "Shared original", media: [],
             createdAt: original.createdAt, publishedAt: original.createdAt, expiresAt: .distantFuture,
             locationName: "Shared spot", locationId: original.locationId)
+        context.fixture.spatialAvailable = true
         try await context.seed([original, published], projectedPublic: [published])
         let environment = AppEnvironment.connected(to: context.backend)
         environment.mapPostNotebook = context.editor
@@ -313,7 +306,22 @@ final class ProfileAGuestProjectionTests: XCTestCase {
         XCTAssertEqual(post.activityDate, before.activityDate)
         XCTAssertFalse(context.editor.mapObservation.snapshot.recordIDs.contains(post.id))
         XCTAssertEqual(profile.guestEntries.first { $0.post?.id == published.id }?.coordinate?.latitude,
-                       before.center.latitude, "Local placement must not rewrite what a friend sees.")
+                       before.center.latitude)
+        let preview = ProfileArchiveSource(profile: .init(environment: environment, context: .me), visiting: true)
+        XCTAssertNotNil(context.editor.movePost(published.id, to: moved, isDraft: false))
+        XCTAssertEqual(profile.ownerPostGrid.first { $0.post?.id == published.id }?.coordinate?.latitude, moved.latitude)
+        for source in [profile, preview] {
+            XCTAssertEqual(source.guestEntries.compactMap { $0.post?.id }, [published.id])
+            XCTAssertEqual(source.guestEntries.first?.post?.center.longitude, moved.longitude)
+            XCTAssertEqual(source.guestEntries.first?.post?.message, before.message)
+        }
+        XCTAssertEqual(context.backend.ownedMemories[published.id]?.location.latitude, before.center.latitude)
+        for _ in 0..<250 where context.backend.ownedMemories[published.id]?.editRevision != 1 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(context.backend.ownedMemories[published.id]?.location.latitude, moved.latitude)
+        XCTAssertEqual(context.fixture.spatialBodies.count, 1)
+        XCTAssertTrue(context.fixture.edits.isEmpty && context.fixture.publications.isEmpty)
     }
 
     @MainActor

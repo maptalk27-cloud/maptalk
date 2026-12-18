@@ -10,17 +10,19 @@ struct MapEditablePostCard: View {
     let drag: MapEditablePostPinDrag?
     /// The organizer supplies a pre-scoped inventory, unlike the isolated publishing sample.
     let includesOriginalPosts: Bool
-    /// A display layout references finished originals, never editable copies or a blank page.
-    let orderedPosts: [MapEditablePostRecord]?
-    let originalProvider: ((UUID) -> RealPost?)?
-    let managesOriginals: Bool
+    /// List filters narrow the live timeline without copying its content or order.
+    let listPostIDs: Set<UUID>?
+    typealias Original = (post: RealPost, isPrivate: Bool)
+    let originalProvider: ((UUID) -> Original?)?
+    @ObservedObject private var notebook: MapPostStore
+    private var managesOriginals: Bool { notebook !== store }
     let journeyProvider: (UUID) -> JourneyPost?
     let userProvider: (UUID) -> User?
     let onOpenBubble: (JourneyPost) -> Void
     let onExpand: () -> Void
     let onClose: () -> Void
 
-    @AppStorage(PostCardPalette.storageKey) private var palette: PostCardPalette = .white
+    @Environment(\.postCardPalette) private var palette
     @Environment(\.appEnv) private var environment
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .subheadline) private var audienceMenuGutter: CGFloat = 78
@@ -43,9 +45,10 @@ struct MapEditablePostCard: View {
     @State private var publicationIssue: String?
     @State private var pendingEdit: MapEditablePostRecord?
     @State private var editBaseline: MapEditablePostRecord?
-    @State private var keyboardVisible = false
     @State private var confirmation: MapPostConfirmation?
     private var sheetDetent: Binding<PresentationDetent>?
+    private var feedEditing: Binding<UUID?>?
+    @Environment(\.postCompactViewportSize) private var parentViewport
     @State private var saving = false
 #if DEBUG && targetEnvironment(simulator)
     @State private var selectedVideo: UUID?
@@ -69,8 +72,8 @@ struct MapEditablePostCard: View {
 
     init(store: MapPostStore, isExpanded: Bool, drag: MapEditablePostPinDrag? = nil,
          includesOriginalPosts: Bool = false,
-         originalProvider: ((UUID) -> RealPost?)? = nil, orderedPosts: [MapEditablePostRecord]? = nil,
-         managesOriginals: Bool = false,
+         originalProvider: ((UUID) -> Original?)? = nil, listPostIDs: Set<UUID>? = nil,
+         ownerNotebook: MapPostStore? = nil,
          journeyProvider: @escaping (UUID) -> JourneyPost? = { _ in nil },
          userProvider: @escaping (UUID) -> User? = { _ in nil },
          onOpenBubble: @escaping (JourneyPost) -> Void = { _ in },
@@ -80,8 +83,8 @@ struct MapEditablePostCard: View {
         self.drag = drag
         self.includesOriginalPosts = includesOriginalPosts
         self.originalProvider = originalProvider
-        self.managesOriginals = managesOriginals
-        self.orderedPosts = orderedPosts
+        self.notebook = ownerNotebook ?? store
+        self.listPostIDs = listPostIDs
         self.journeyProvider = journeyProvider
         self.userProvider = userProvider
         self.onOpenBubble = onOpenBubble
@@ -110,10 +113,11 @@ struct MapEditablePostCard: View {
     private var publishedVideoReachesBottom: Bool {
         // A list swipe can reveal a cover before the selection changes.
         // Keep a single canvas through the swipe; the footer respects the safe inset.
-        if orderedPosts != nil { return true }
+        if pendingEdit != nil { return false }
+        if originalProvider != nil { return true }
         guard let record = store.selectedRecord, record.photos.count == 1
         else { return false }
-        return originalProvider != nil || record.isPlacementOnly || (store.publicationAudience(for: record) ?? .privateOnly) != .privateOnly
+        return record.isPlacementOnly || (store.publicationAudience(for: record) ?? .privateOnly) != .privateOnly
     }
     func inMapSheet(detent: Binding<PresentationDetent>) -> some View {
         var card = self
@@ -121,16 +125,19 @@ struct MapEditablePostCard: View {
         return card
     }
 
+    // In the feed, the parent already owns horizontal paging and the sheet.
+    func inFeed(editing: Binding<UUID?>) -> Self {
+        var card = self
+        card.feedEditing = editing
+        return card
+    }
+
     private var isCardLiftActive: Bool { drag?.isCardLift == true }
-    // MyMap's layout rows are for paging only. All owner actions use the original notebook.
-    private var notebook: MapPostStore { managesOriginals ? environment.mapPostNotebook : store }
     private var allowsContentEditing: Bool { originalProvider == nil && drag?.isEditingMap != true }
     private var visibleRecords: [MapEditablePostRecord] {
-        if let orderedPosts { return orderedPosts }
-        let siblings = store.supportsNotebookEditing
-            ? store.notebookPagerRecords(allowsAdding: allowsContentEditing)
-            : store.recordsAtSelectedPlace.filter { allowsContentEditing || !store.isTransientDraft($0.id) }
-        return MapNotebookReaderScope.pages(siblings, all: includesOriginalPosts,
+        if let listPostIDs { return store.records.filter { listPostIDs.contains($0.id) } }
+        if originalProvider != nil { return store.records }
+        return MapNotebookReaderScope.pages(store.recordsAtSelectedPlace, all: includesOriginalPosts,
                                             selectedID: store.selectedID, retained: publishedHere)
     }
     private func canEditContent(_ record: MapEditablePostRecord) -> Bool {
@@ -145,7 +152,19 @@ struct MapEditablePostCard: View {
     }
 
     private func canLift(_ record: MapEditablePostRecord) -> Bool {
-        pendingEdit == nil && drag != nil && !isExpanded && store.selectedID == record.id && !store.isTransientDraft(record.id)
+        pendingEdit == nil && drag != nil && !isExpanded && store.selectedID == record.id
+    }
+
+    @ViewBuilder
+    private func cardPages(_ pages: [MapEditablePostRecord], viewport: CGSize) -> some View {
+        let canvas = compactCanvas ?? viewport
+        if let feedEditing, let row = store.selectedRecord {
+            postcard(row, canvas: parentViewport ?? canvas)
+                .onChange(of: pendingEdit?.id) { _, id in feedEditing.wrappedValue = id }
+                .transformEnvironment(\.isScrollEnabled) { if pendingEdit != nil { $0 = true } }
+        } else {
+            postPager(pages, canvas: canvas, viewport: viewport)
+        }
     }
 
     private var cardSurface: some View {
@@ -153,7 +172,7 @@ struct MapEditablePostCard: View {
         return GeometryReader { safe in
             if store.selectedRecord != nil {
                 GeometryReader { geometry in
-                    postPager(pages, canvas: compactCanvas ?? geometry.size, viewport: geometry.size)
+                    cardPages(pages, viewport: geometry.size)
                         .environment(\.postAlbumBottomBleed, max(0, geometry.size.height - safe.size.height))
                         .onChange(of: geometry.size, initial: true) { _, size in
                             // The expanded sheet reveals this same canvas; it
@@ -170,30 +189,15 @@ struct MapEditablePostCard: View {
         }
         // Pin the one page control to the sheet's safe bottom, not the scrolling page or its action row.
         .overlay(alignment: .bottom) { notebookFooter(pages) }
-        .environment(\.colorScheme, palette.colorScheme)
-        .environment(\.postCardPalette, palette)
+        .tint(palette.primary)
         .onChange(of: focusedField) { _, field in
-            guard !isExpanded, let row = store.selectedRecord, usesAlbumNotebook(row),
+            guard !isExpanded, let row = store.selectedRecord, pendingEdit != nil || usesAlbumNotebook(row),
                   field == .title(row.id) || field == .place(row.id) else { return }
             onExpand()
         }
         .task { await notebook.preparePublicationActionsIfNeeded() }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-            keyboardVisible = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
-            keyboardVisible = false
-        }
         .onChange(of: isExpanded) { _, expanded in
-            if !expanded, pendingEdit != nil { setEditorFocus(nil) }
-        }
-        // Never present over a dismissing keyboard. A compact sheet without a
-        // keyboard can confirm immediately; re-expanding cancels the request.
-        .task(id: isExpanded || keyboardVisible ? nil : pendingEdit?.id) {
-            guard !isExpanded, !keyboardVisible, pendingEdit != nil, confirmation == nil else { return }
-            await Task.yield()
-            guard !Task.isCancelled else { return }
-            requestEndEditing()
+            if !expanded { setEditorFocus(nil) }
         }
         .onChange(of: store.selectedRecord?.id, initial: true) { _, _ in
             endEditing()
@@ -208,17 +212,6 @@ struct MapEditablePostCard: View {
         }
         .onChange(of: allowsContentEditing) { _, _ in
             synchronizeEditingState()
-        }
-        .onChange(of: store.selectedRecord?.locationID, initial: true) { _, locationID in
-            if allowsContentEditing, locationID != nil { prepareLeadingPage() }
-        }
-        .onChange(of: store.importingRecordIDs) { previous, current in
-            // An import belongs to the record and can finish after a page turn. Keep
-            // the next blank page available without interrupting text entry.
-            if allowsContentEditing, editingRecordID == nil,
-               !previous.subtracting(current).isEmpty {
-                prepareLeadingPage()
-            }
         }
         .photosPicker(isPresented: $showsPhotoPicker, selection: $pickerItems,
                       maxSelectionCount: replacingMediaID == nil ? max(1, 9 - ((pendingEdit ?? store.selectedRecord)?.photos.count ?? 0)) : 1,
@@ -239,15 +232,15 @@ struct MapEditablePostCard: View {
             Text(store.importIssue ?? "Please choose the photo or video again.")
         }
         .alert("Not synced yet", isPresented: $showsSyncIssue) {
-            if store.hasSyncConflict {
-                Button("Resolve sync conflict") { store.resolveSyncConflictKeepingCopies() }
+            if notebook.hasSyncConflict {
+                Button("Resolve sync conflict") { notebook.resolveSyncConflictKeepingCopies() }
             } else {
-                Button("Retry") { store.retrySync() }
+                Button("Retry") { notebook.retrySync() }
             }
             Button("Close", role: .cancel) { }
         } message: {
-            Text((store.selectedRecord.flatMap { store.syncIssue(for: $0.id) } ?? "Your changes are still on this phone.")
-                 + (store.hasSyncConflict
+            Text((store.selectedID.flatMap { notebook.syncIssue(for: $0) } ?? "Your changes are still on this phone.")
+                 + (notebook.hasSyncConflict
                     ? " Resolving uses the server’s placement for original Posts. Conflicting private edits are kept as separate private copies." : ""))
         }
         .alert("Couldn't update this Post", isPresented: Binding(
@@ -297,9 +290,16 @@ struct MapEditablePostCard: View {
                 stageAlbumRemoval(media, from: row); photoSession = nil
             })
         }
-        .modifier(MapPostPrompt(target: $confirmation, keepEditing: onExpand) { action in
+        .background {
+            if pendingEdit != nil, !isExpanded {
+                CardDismissAttempt(onAttempt: close)
+            }
+        }
+        .modifier(MapPostPrompt(target: $confirmation) { action in
             switch action {
-            case .discard: endEditing()
+            case .discard:
+                endEditing()
+                onClose()
             case .share(let id, _): applyAudience(.friends, id: id, current: .privateOnly)
             case .delete(let entry): try await deleteOriginal(entry.id)
             }
@@ -311,16 +311,17 @@ struct MapEditablePostCard: View {
               managesOriginals || allowsContentEditing else { throw CancellationError() }
         var target = selected
         if managesOriginals {
-            guard let original = originalProvider?(id) else { throw CancellationError() }
+            guard let original = originalProvider?(id)?.post else { throw CancellationError() }
+            target = notebook.records.first(where: { $0.id == id }) ?? selected
             target.audience = MapEditablePostAudience(original.visibility)
         }
         try await notebook.deleteMapOriginal(target, owner: environment.currentUser.id)
-        if managesOriginals { close(); return }
+        if managesOriginals { onClose(); return }
         if editingRecordID == id {
             setEditorFocus(nil)
             editingRecordID = nil
         }
-        if store.selectedID == nil { close() }
+        if store.selectedID == nil { onClose() }
         else if pagerID != store.selectedID { pagerID = store.selectedID }
     }
 
@@ -380,10 +381,10 @@ struct MapEditablePostCard: View {
         case .idle:
             guard let initialIDs = swipePageIDs else { return }
             swipePageIDs = nil
-            // Import may have inserted a leading page while scrolling. Don't use an old index.
+            // The visible records may have changed during the swipe.
             guard initialIDs == ids else { anchorSelectedPage(in: ids, using: proxy); return }
             let width = geometry.containerSize.width
-            guard !isCardLiftActive, width > 0, !ids.isEmpty else { return }
+            guard pendingEdit == nil, !saving, !isCardLiftActive, width > 0, !ids.isEmpty else { return }
             let offset = (geometry.contentOffset.x + geometry.contentInsets.leading) / width
             let id = ids[min(ids.count - 1, max(0, Int(offset.rounded())))]
             if id != store.selectedID { store.select(id) }
@@ -395,8 +396,8 @@ struct MapEditablePostCard: View {
     private func notebookFooter(_ pages: [MapEditablePostRecord]) -> some View {
             if pendingEdit == nil, !isTyping, !isCardLiftActive, liftedPhoto == nil, albumRemoval == nil, let record = store.selectedRecord {
                 VStack(spacing: 3) {
-                    if !usesAlbumNotebook(record) { syncStatus(record) }
-                    if orderedPosts == nil, pages.count > 1 {
+                    if managesOriginals || !usesAlbumNotebook(record) { syncStatus(record) }
+                    if originalProvider == nil, pages.count > 1 {
                         placePostProgress(record, pages: pages)
                             // Keep UIKit's real 44 pt scrub target; only its visual layout slot is compact.
                             .frame(height: 20)
@@ -408,19 +409,15 @@ struct MapEditablePostCard: View {
     }
 
     @ViewBuilder private func syncStatus(_ row: MapEditablePostRecord) -> some View {
-        if store.hasUnconfirmedChanges(row) {
-            if store.syncIssue(for: row.id) != nil {
-                Button { showsSyncIssue = true } label: {
-                    Label("Not synced", systemImage: "icloud.slash")
-                        .font(.caption2).lineLimit(1).foregroundStyle(palette.secondary)
-                        .padding(.horizontal, 12).frame(minHeight: 44)
-                        .background(palette.background, in: Capsule())
-                }.buttonStyle(.plain).accessibilityIdentifier("maptalk.editable-post.sync-issue")
-            } else {
-                Text(store.isSyncing(row.id) ? "Syncing…" : "Waiting to sync")
+        if notebook.syncIssue(for: row.id) != nil,
+           let current = notebook.records.first(where: { $0.id == row.id }),
+           notebook.hasUnconfirmedChanges(current) {
+            Button { showsSyncIssue = true } label: {
+                Label("Not synced", systemImage: "icloud.slash")
                     .font(.caption2).lineLimit(1).foregroundStyle(palette.secondary)
-                    .accessibilityIdentifier("maptalk.editable-post.sync-status")
-            }
+                    .padding(.horizontal, 12).frame(minHeight: 44)
+                    .background(palette.background, in: Capsule())
+            }.buttonStyle(.plain).accessibilityIdentifier("maptalk.editable-post.sync-issue")
         }
     }
 
@@ -450,23 +447,28 @@ struct MapEditablePostCard: View {
 
     /// Keep the server asset referenced during Undo. Commit by original identity,
     /// never by the current page/index, and never write across accounts or a publication.
+    private func visibleAlbum(_ source: MapEditablePostRecord) -> MapEditablePostRecord {
+        guard let pending = albumRemoval, pending.record == source.id, pending.owner == environment.currentUser.id,
+              let index = source.photos.firstIndex(where: { $0.id == pending.photo.id ||
+                  (pending.photo.url.isFileURL && $0.url == pending.photo.url) }) else { return source }
+        var row = source
+        row.photos.remove(at: index)
+        return row
+    }
+
     private func finishAlbumRemoval() {
         guard let pending = albumRemoval else { return }
-        albumRemoval = nil
-        guard environment.currentUser.id == pending.owner, var row = editableRow(pending.record),
-              canEditContent(row),
-              let i = row.photos.firstIndex(where: { $0.id == pending.photo.id ||
-                  (pending.photo.url.isFileURL && $0.url == pending.photo.url) }) else { return }
-        row.photos.remove(at: i)
+        defer { albumRemoval = nil }
+        guard let source = editableRow(pending.record), canEditContent(source) else { return }
+        let row = visibleAlbum(source)
+        guard row.photos.count < source.photos.count else { return }
         if pendingEdit?.id == row.id { pendingEdit = row } else { store.update(row) }
     }
 
-    private func albumPage(_ row: MapEditablePostRecord) -> some View {
+    private func albumPage(_ source: MapEditablePostRecord) -> some View {
+        let row = visibleAlbum(source)
         let editing = canEditContent(row)
-        let photos = row.photos.filter { photo in
-            guard let pending = albumRemoval, pending.record == row.id else { return true }
-            return photo.id != pending.photo.id && !(pending.photo.url.isFileURL && photo.url == pending.photo.url)
-        }
+        let photos = row.photos
         let caption = PostCaption.visibleText(row.caption)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
@@ -475,14 +477,14 @@ struct MapEditablePostCard: View {
                 } else { Text(row.title ?? row.placeName).font(.title3.weight(.semibold)).lineLimit(1) }
                 Spacer(minLength: 0)
                 if pendingEdit?.id == row.id {
-                    if row.audience == .privateOnly { PostPrivateLock() }
+                    if originalProvider?(row.id)?.isPrivate ?? (row.audience == .privateOnly) { PostPrivateLock() }
                     Button(action: saveRevision) {
-                        Image(systemName: "checkmark").font(.body.weight(.semibold))
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                        Text("Save").font(.body.weight(.semibold)).fixedSize()
+                            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain).foregroundStyle(palette.primary)
                     .accessibilityLabel("Save changes")
-                    .disabled(store.importingRecordIDs.contains(row.id))
+                    .disabled(saving || store.importingRecordIDs.contains(row.id))
                 } else if allowsContentEditing, let audience = store.publicationAudience(for: row) {
                     publicationMenu(row, audience: audience)
                 } else if editing {
@@ -603,11 +605,6 @@ struct MapEditablePostCard: View {
         Group {
             if let pendingEdit, pendingEdit.id == record.id {
                 albumPage(pendingEdit)
-                    .task(id: isExpanded) {
-                        guard isExpanded, confirmation == nil else { return }
-                        await Task.yield()
-                        if !Task.isCancelled && !isTyping { setEditorFocus(.caption(record.id)) }
-                    }
             } else if originalProvider != nil || (record.isPlacementOnly && readableLegacyIDs(record, editing: false) == nil) {
                 originalPost(record, canvas: canvas)
             }
@@ -637,9 +634,8 @@ struct MapEditablePostCard: View {
             guard !isCardLiftActive, pendingEdit == nil, !saving else { return }
             store.selectNeighbor(in: visibleRecords, offset: 1)
         }
-        .accessibilityAction(named: Text(canEditContent(record) ? "Newer Post or add at this place" : "Newer Post at this place")) {
+        .accessibilityAction(named: "Newer Post at this place") {
             guard !isCardLiftActive, pendingEdit == nil, !saving else { return }
-            if allowsContentEditing { prepareLeadingPage() }
             store.selectNeighbor(in: visibleRecords, offset: -1)
         }
     }
@@ -761,8 +757,12 @@ struct MapEditablePostCard: View {
     /// second publication. Media URLs can resolve later via the account cache.
     @ViewBuilder
     private func originalPost(_ record: MapEditablePostRecord, canvas: CGSize, sample: RealPost? = nil) -> some View {
-        let resolve = originalProvider ?? { store.publishedOrganizerPost($0, in: environment) }
-        if let post = sample ?? resolve(record.id) {
+        let original = originalProvider?(record.id)
+        if let source = sample ?? original?.post ?? (originalProvider == nil ? store.publishedOrganizerPost(record.id, in: environment) : nil) {
+            let saved = managesOriginals && environment.backend != nil && source.userId == environment.currentUser.id
+                ? notebook.records.first { $0.id == record.id && !$0.isDraft && $0.audience == MapEditablePostAudience(source.visibility) } : nil
+            let post = saved?.applyingContent(to: source, owner: source.userId) ?? source
+            let locked = original?.isPrivate ?? (post.visibility == .privateOnly)
             let audience = managesOriginals ? MapEditablePostAudience(post.visibility)
                 : (allowsContentEditing ? store.publicationAudience(for: record) : nil)
             Group {
@@ -778,21 +778,22 @@ struct MapEditablePostCard: View {
                     ExperienceDetailView.postPreview(post, author: userProvider(post.userId) ?? environment.currentUser,
                         isExpanded: isExpanded, onExpand: onExpand, onJourney: onOpenBubble,
                         journeyProvider: journeyProvider, userProvider: userProvider)
-                        .environment(\.friendStoryExpectedMedia, record.photos.map {
-                            FriendStoryMediaDescriptor(id: $0.id, kind: $0.isVideo ? .video : .photo)
-                        })
                 }
             }
-                .environment(\.classicOwnerPostReader, post.id)
-                .environment(\.allowsPostManagementMenu, false)
+                .environment(\.classicOwnerPostReader, saved?.id)
+                .transformEnvironment(\.friendStoryExpectedMedia) { slots in
+                    if saved != nil { slots = [] }
+                }
+                .environment(\.allowsPostManagementMenu, originalProvider != nil && !managesOriginals && post.userId != environment.currentUser.id)
+                .transformEnvironment(\.sharedPostPageSelected) { $0 = $0 && store.selectedID == record.id }
                 .environment(\.postCompactViewportSize, canvas)
-                .environment(\.postOwnerMenuGutter, audience == nil ? 0 : (managesOriginals && audience != .privateOnly ? 44 : audienceMenuGutter))
-                .environment(\.friendStoryPlaybackEnabled, store.selectedID == record.id && !isCardLiftActive)
+                .environment(\.postOwnerMenuGutter, audience == nil ? 0 : (managesOriginals && !locked ? 44 : audienceMenuGutter))
+                .transformEnvironment(\.friendStoryPlaybackEnabled) { $0 = $0 && store.selectedID == record.id && !isCardLiftActive }
                 .background(ExperiencePagerVerticalBounceGuard())
                 .mapNotebookPublishedPickup(readerLift(for: record), organizing: drag?.isEditingMap == true)
                 .overlay(alignment: .topTrailing) {
                     if let audience {
-                        publicationMenu(record, audience: audience, overVideo: record.photos.count == 1)
+                        publicationMenu(record, audience: audience, overVideo: post.attachments.count == 1, locked: locked)
                             .padding(.trailing, 18)
                             .padding(.top, 5)
                     }
@@ -828,27 +829,15 @@ struct MapEditablePostCard: View {
     }
 #endif
 
-    private func prepareLeadingPage() {
-        // Opening an original is a read. It never allocates a private draft;
-        // a private sibling still prepares its ordinary + slot when selected.
-        guard let selected = store.selectedRecord, selected.isDraft, canEditContent(selected) else { return }
-        if store.supportsNotebookEditing { store.ensureLeadingNotebookDraft() }
-        else { store.ensureLeadingDraftAtSelectedPlace() }
-    }
-
     @ViewBuilder
     private func placePostProgress(_ record: MapEditablePostRecord, pages: [MapEditablePostRecord]) -> some View {
         if pages.count > 1 {
             let id = swipePageIDs == nil ? record.id : (pagerID ?? record.id)
             let selected = pages.firstIndex { $0.id == id } ?? 0
-            let addPage = allowsContentEditing ? pages.firstIndex {
-                store.supportsNotebookEditing ? !store.isNotebookEntry($0) : store.isTransientDraft($0.id)
-            } : nil
             let ink = publishedVideoReachesBottom ? UIColor.white : UIColor(palette.primary)
             MapPostPageControl(count: pages.count, page: selected,
                 activeColor: ink.withAlphaComponent(0.78), inactiveColor: ink.withAlphaComponent(0.23),
-                accessibilityID: "maptalk.editable-post.page-control",
-                addPage: addPage) { index, scrubbing in
+                accessibilityID: "maptalk.editable-post.page-control") { index, scrubbing in
                     guard !isCardLiftActive, pages.indices.contains(index) else { return }
                     let target = pages[index].id
                     swipePageIDs = nil
@@ -906,7 +895,6 @@ struct MapEditablePostCard: View {
                     selectedVideo = nil
                     videoRequest = UUID()
                     editingRecordID = composing ? nil : record.id
-                    if composing { prepareLeadingPage() }
                 }
                 .disabled(isCardLiftActive || store.changingPublicationID == record.id
                           || (composing && !store.canFinishComposing(record)))
@@ -920,27 +908,25 @@ struct MapEditablePostCard: View {
 #endif
 
     private func publicationMenu(_ record: MapEditablePostRecord, audience: MapEditablePostAudience,
-                                 overVideo: Bool = false) -> some View {
+                                 overVideo: Bool = false, locked: Bool = false) -> some View {
         let demo = managesOriginals && environment.backend == nil
         let source = managesOriginals && !demo ? notebook.records.first { $0.id == record.id } : record
-        let canDelete = managesOriginals || (!store.isTransientDraft(record.id) &&
-            (record.isPlacementOnly || store.canDeleteEntry(record.id)))
-        return MapPostPublicationMenu(audience: audience, overVideo: overVideo,
+        let canDelete = managesOriginals || record.isPlacementOnly || store.canDeleteEntry(record.id)
+        return MapPostPublicationMenu(audience: audience, overVideo: overVideo, locked: locked,
             canPublish: !managesOriginals && record.isDraft && audience == .privateOnly,
             supportsFriends: demo || (notebook.supportsFriendsPublication && source.map {
                 $0.hasAttachedBubble != true || notebook.canShareOriginalBubble($0)
             } == true),
             edit: managesOriginals ? {
-                guard let post = originalProvider?(record.id), store.selectedID == record.id else { return }
+                guard let post = originalProvider?(record.id)?.post, store.selectedID == record.id else { return }
                 var revision = source
                 if demo {
-                    revision = MapPostStore.layoutRecords([post], at: record.locationID, owner: environment.currentUser.id).first
+                    revision = MapPostStore.layoutRecord(post, at: record.locationID, owner: environment.currentUser.id)
                     revision?.caption = post.inlineBubbleBody ?? post.albumBody ?? post.message ?? ""
                 }
                 guard let revision, revision.audience == audience else { publicationIssue = "Reopen this Post after syncing."; return }
                 editBaseline = revision
                 pendingEdit = revision
-                onExpand()
             } : nil,
             delete: canDelete ? {
                 setEditorFocus(nil)
@@ -949,7 +935,7 @@ struct MapEditablePostCard: View {
                 if next == .friends && audience == .privateOnly {
                     setEditorFocus(nil)
                     let bubbles = record.hasAttachedBubble == true || record.inlineBubbles?.isEmpty == false ||
-                        originalProvider?(record.id)?.inlineBubbles?.isEmpty == false
+                        originalProvider?(record.id)?.post.inlineBubbles?.isEmpty == false
                     confirmation = .share(record.id, hasBubbles: bubbles)
                 } else {
                     applyAudience(next, id: record.id, current: audience)
@@ -961,8 +947,8 @@ struct MapEditablePostCard: View {
 
     private func applyAudience(_ next: MapEditablePostAudience, id: UUID, current: MapEditablePostAudience) {
         guard let selected = store.selectedRecord, selected.id == id, !saving else { return }
-        let live = managesOriginals ? originalProvider?(id).map { MapEditablePostAudience($0.visibility) }
-            : store.publicationAudience(for: selected)
+        let live = managesOriginals ? originalProvider?(id).map { MapEditablePostAudience($0.post.visibility) }
+            : store.publicationAudience(for: visibleAlbum(selected))
         guard live == current else { return }
         finishAlbumRemoval()
         if !includesOriginalPosts { publishedHere.insert(id) }
@@ -971,7 +957,7 @@ struct MapEditablePostCard: View {
                 try await notebook.changeVisibility(id, from: current, to: next, in: environment)
             } else {
                 try await notebook.publish(id, to: next, in: environment)
-                if store.selectedID == id { close() }
+                if store.selectedID == id { onClose() }
             }
         }
     }
@@ -998,13 +984,6 @@ struct MapEditablePostCard: View {
         pendingEdit = nil
         editBaseline = nil
         confirmation = nil
-    }
-
-    private func requestEndEditing() {
-        guard !saving else { onExpand(); return }
-        setEditorFocus(nil)
-        if pendingEdit == editBaseline && albumRemoval == nil && store.importingRecordIDs.isEmpty { endEditing() }
-        else { confirmation = .discard }
     }
 
     private func saveRevision() {
@@ -1297,16 +1276,11 @@ struct MapEditablePostCard: View {
         editingRecordID = nil
         requestedFocus = nil
         guard allowsContentEditing else {
-            // Organizing the map never edits content or exposes a new-page
-            // draft. Already accepted media transfers remain owned by the store.
+            // Already accepted media transfers remain owned by the store.
             showsPhotoPicker = false
             pickerItems = []
             pickerRecordID = nil
             replacingMediaID = nil
-            if let id = store.selectedID, store.isTransientDraft(id), let first = visibleRecords.first {
-                pagerID = first.id
-                store.select(first.id)
-            }
             return
         }
         if store.selectedRecord?.isPlacementOnly == true {
@@ -1314,15 +1288,16 @@ struct MapEditablePostCard: View {
         }
         if let record = store.selectedRecord, store.showsComposerLayout(for: record, editingRecordID: nil) {
             editingRecordID = record.id
-        } else {
-            prepareLeadingPage()
         }
     }
 
     private func close() {
-        guard !isCardLiftActive else { return }
-        if pendingEdit != nil { requestEndEditing(); return }
+        guard !isCardLiftActive, !saving, confirmation == nil else { return }
         setEditorFocus(nil)
+        if let pendingEdit, pendingEdit != editBaseline || albumRemoval != nil || store.importingRecordIDs.contains(pendingEdit.id) {
+            confirmation = .discard
+            return
+        }
         onClose()
     }
 
@@ -1448,6 +1423,7 @@ struct MapPostEditButton: View {
 private struct MapPostPublicationMenu: View {
     let audience: MapEditablePostAudience
     let overVideo: Bool
+    let locked: Bool
     let canPublish: Bool
     let supportsFriends: Bool
     let edit: (() -> Void)?
@@ -1458,7 +1434,7 @@ private struct MapPostPublicationMenu: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            if edit != nil && audience == .privateOnly { PostPrivateLock() }
+            if edit != nil && locked { PostPrivateLock() }
             if isChanging {
                 ProgressView().controlSize(.small)
             } else {

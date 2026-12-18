@@ -170,6 +170,7 @@ struct MapInlineMemoryText: UIViewRepresentable {
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView(usingTextLayoutManager: true)
         view.backgroundColor = .clear
+        view.tintColor = .label
         view.isScrollEnabled = false
         view.textContainerInset = UIEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
         view.textContainer.lineFragmentPadding = 0

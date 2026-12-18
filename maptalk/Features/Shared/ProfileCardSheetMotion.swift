@@ -257,13 +257,13 @@ private final class ProfileCardSheetController: UIViewController, CardSheetHeigh
             if let candidate = current.presentationController as? UISheetPresentationController {
                 guard !candidate.presentedViewController.isBeingDismissed else { return }
                 if sheet !== candidate {
-                    restoreDelegate()
+                    delegateProxy.detach()
                     sheet = candidate
                     compactDetent = nil
                     installedExpandedTopInset = nil
                 }
                 motion.attach(self)
-                installDelegate(on: candidate)
+                delegateProxy.attach(to: candidate)
                 if compactDetent == nil {
                     let detent = UISheetPresentationController.Detent.custom(identifier: Self.compactID) {
                         [weak self] context in
@@ -384,25 +384,12 @@ private final class ProfileCardSheetController: UIViewController, CardSheetHeigh
         }
     }
 
-    private func installDelegate(on sheet: UISheetPresentationController) {
-        guard sheet.delegate !== delegateProxy else { return }
-        // SwiftUI still receives its dismissal/adaptation callbacks. This proxy
-        // intercepts only selected-detent changes that it must mirror locally.
-        delegateProxy.forwardedDelegate = sheet.delegate
-        sheet.delegate = delegateProxy
-    }
-
-    private func restoreDelegate() {
-        if sheet?.delegate === delegateProxy { sheet?.delegate = delegateProxy.forwardedDelegate }
-        delegateProxy.forwardedDelegate = nil
-    }
-
     func detach() {
         guard !isDetached else { return }
         isDetached = true
         selectionRevision &+= 1
         pendingNativeExpanded = nil
-        restoreDelegate()
+        delegateProxy.detach()
         motion.detach(self)
         sheet = nil
         compactDetent = nil
@@ -410,12 +397,66 @@ private final class ProfileCardSheetController: UIViewController, CardSheetHeigh
     }
 }
 
-/// Don't replace SwiftUI's presentation lifecycle with a second dismissal
-/// implementation. Unhandled optional delegate messages retain their recipient.
+/// Observe a compact editor's native dismissal without competing with the sheet's pan.
+struct CardDismissAttempt: UIViewControllerRepresentable {
+    let onAttempt: () -> Void
+
+    func makeUIViewController(context: Context) -> Observer { Observer() }
+    func updateUIViewController(_ controller: Observer, context: Context) {
+        controller.proxy.onDismissAttempt = onAttempt
+        controller.attach()
+    }
+    static func dismantleUIViewController(_ controller: Observer, coordinator: ()) {
+        controller.proxy.detach()
+    }
+
+    final class Observer: UIViewController {
+        fileprivate let proxy = ProfileCardSheetDelegate()
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            attach()
+        }
+
+        func attach() {
+            var ancestor = parent
+            while let current = ancestor {
+                if let sheet = current.presentationController as? UISheetPresentationController {
+                    proxy.attach(to: sheet)
+                    return
+                }
+                ancestor = current.parent
+            }
+        }
+    }
+}
+
+/// Forward native detent and dismissal events to the existing sheet owner.
 @MainActor
 private final class ProfileCardSheetDelegate: NSObject, UISheetPresentationControllerDelegate {
-    weak var forwardedDelegate: (any UISheetPresentationControllerDelegate)?
+    private weak var sheet: UISheetPresentationController?
+    private weak var forwardedDelegate: (any UISheetPresentationControllerDelegate)?
     var onSelectionChanged: ((UISheetPresentationController) -> Void)?
+    var onDismissAttempt: (() -> Void)?
+
+    func attach(to sheet: UISheetPresentationController) {
+        guard sheet.delegate !== self else { return }
+        detach()
+        self.sheet = sheet
+        forwardedDelegate = sheet.delegate
+        sheet.delegate = self
+    }
+
+    func detach() {
+        if sheet?.delegate === self { sheet?.delegate = forwardedDelegate }
+        sheet = nil
+        forwardedDelegate = nil
+    }
+
+    func presentationControllerDidAttemptToDismiss(_ presentationController: UIPresentationController) {
+        if let onDismissAttempt { onDismissAttempt() }
+        else { forwardedDelegate?.presentationControllerDidAttemptToDismiss?(presentationController) }
+    }
 
     func sheetPresentationControllerDidChangeSelectedDetentIdentifier(_ sheetPresentationController: UISheetPresentationController) {
         forwardedDelegate?.sheetPresentationControllerDidChangeSelectedDetentIdentifier?(sheetPresentationController)

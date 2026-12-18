@@ -6,10 +6,6 @@ struct PostPlaceMapMarker: View {
     static let markerSize = CGSize(width: 58, height: 62)
     static let photoRect = CGRect(x: markerSize.width / 2 - 20, y: markerSize.height / 2 - 25, width: 40, height: 40)
 
-    static func photoRect(at tip: CGPoint) -> CGRect {
-        photoRect.offsetBy(dx: tip.x - markerSize.width / 2, dy: tip.y - markerSize.height)
-    }
-
     static let selectionColor = Color.black.opacity(0.8)
     static let selectionWidth: CGFloat = 1.5
     let post: RealPost

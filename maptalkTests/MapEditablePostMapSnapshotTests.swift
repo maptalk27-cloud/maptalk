@@ -31,10 +31,10 @@ struct MapEditablePostMapSnapshotTests {
 
         #expect(changes == 0)
         #expect(store.selectedRecord?.caption == "A quiet morning")
-        #expect(store.mapObservation.snapshot.places.first?.cover.placeName == "")
+        #expect(store.mapObservation.snapshot.records.first?.placeName == "")
         store.close()
         #expect(changes > 0)
-        #expect(store.mapObservation.snapshot.places.first?.cover.placeName == "Waterfront")
+        #expect(store.mapObservation.snapshot.records.first?.placeName == "Waterfront")
         #expect(store.mapObservation.snapshot.selectedID == nil)
         #expect(store.records.first?.caption == "A quiet morning")
     }
@@ -59,11 +59,11 @@ struct MapEditablePostMapSnapshotTests {
         store.update(record)
 
         #expect(changes == 1)
-        #expect(store.mapObservation.snapshot.places.first?.cover.photos == record.photos)
-        #expect(store.mapObservation.snapshot.places.first?.cover.placeName == "Original place")
+        #expect(store.mapObservation.snapshot.records.first?.photos == record.photos)
+        #expect(store.mapObservation.snapshot.records.first?.placeName == "Original place")
         #expect(store.mapObservation.snapshot.selectedID == record.id)
         store.close()
-        #expect(store.mapObservation.snapshot.places.first?.cover.placeName == "New name being typed")
+        #expect(store.mapObservation.snapshot.records.first?.placeName == "New name being typed")
     }
 
     @Test
@@ -84,18 +84,18 @@ struct MapEditablePostMapSnapshotTests {
 
         store.select(first.id)
         #expect(store.mapObservation.snapshot.selectedID == first.id)
-        #expect(store.mapObservation.snapshot.places.first(where: \.isSelected)?.cover.id == first.id)
+        #expect(store.mapObservation.snapshot.recordIDs == [first.id, second.id])
         store.select(second.id)
         #expect(store.mapObservation.snapshot.selectedID == second.id)
-        #expect(store.mapObservation.snapshot.places.filter(\.isSelected).count == 1)
+        #expect(store.mapObservation.snapshot.hasSelection)
 
         store.openNew(at: .init(latitude: 47.62, longitude: -122.35))
         let temporary = try #require(store.selectedRecord)
-        #expect(store.mapObservation.snapshot.places.count == 3)
+        #expect(store.mapObservation.snapshot.records.count == 3)
         #expect(store.mapObservation.snapshot.selectedID == temporary.id)
         store.close()
-        #expect(store.mapObservation.snapshot.places.count == 2)
-        #expect(!store.mapObservation.snapshot.locationIDs.contains(temporary.locationID))
+        #expect(store.mapObservation.snapshot.records.count == 2)
+        #expect(!store.mapObservation.snapshot.recordIDs.contains(temporary.id))
         #expect(!store.mapObservation.snapshot.hasSelection)
     }
 

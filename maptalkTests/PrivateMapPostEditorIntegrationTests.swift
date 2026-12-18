@@ -372,7 +372,7 @@ struct PrivateMapPostEditorIntegrationTests {
     }
 
     @Test
-    func swipingBetweenAnUntitledSavedPostAndTheAddPageKeepsEachLayoutStable() async throws {
+    func swipingPastAnUntitledSavedPostKeepsItInReadingMode() async throws {
         let context = PrivateEditorContext()
         defer { context.finish() }
         var original = context.fixture.record()
@@ -381,18 +381,10 @@ struct PrivateMapPostEditorIntegrationTests {
         let editor = context.editor
         editor.select(original.id)
         let saved = try #require(editor.selectedRecord)
-        let draftID = try #require(editor.ensureLeadingDraftAtSelectedPlace())
-        let draft = try #require(editor.records.first { $0.id == draftID })
-        #expect(saved.title == nil && !saved.caption.isEmpty && draft.title == nil)
-
-        // The finger can reveal or retreat from the + page before the pager commits it.
-        #expect(editor.showsComposerLayout(for: draft, editingRecordID: nil))
-        #expect(!editor.showsComposerLayout(for: saved, editingRecordID: nil))
+        #expect(saved.title == nil && !saved.caption.isEmpty)
+        #expect(!editor.selectNeighbor(in: editor.recordsAtSelectedPlace, offset: -1))
+        #expect(editor.recordsAtSelectedPlace.map(\.id) == [saved.id])
         #expect(editor.selectedID == saved.id && context.fixture.edits.isEmpty)
-        editor.select(draft.id)
-        #expect(editor.showsComposerLayout(for: draft, editingRecordID: nil))
-        #expect(!editor.showsComposerLayout(for: saved, editingRecordID: draft.id))
-        editor.select(saved.id)
         #expect(!editor.showsComposerLayout(for: saved, editingRecordID: nil))
         #expect(editor.showsComposerLayout(for: saved, editingRecordID: saved.id))
     }
@@ -435,14 +427,16 @@ struct PrivateMapPostEditorIntegrationTests {
         let context = PrivateEditorContext()
         defer { context.finish() }
         let editor = context.editor
-        let first = context.fixture.record()
+        let location = UUID()
+        let first = context.fixture.record(locationID: location)
+        var sibling = context.fixture.record(locationID: location)
+        sibling.locationName = nil
         context.fixture.titlesAvailable = true
-        try await context.seed([first])
-        editor.select(first.id)
-        let addedID = try #require(editor.ensureLeadingDraftAtSelectedPlace())
+        try await context.seed([first, sibling])
+        let addedID = sibling.id
         editor.select(addedID)
         var added = try #require(editor.selectedRecord)
-        #expect(added.placeName.isEmpty && editor.opensInComposition(added))
+        #expect(added.placeName.isEmpty && !editor.opensInComposition(added))
         added.title = "Sunday walk"
         editor.update(added)
         editor.close()
@@ -501,77 +495,29 @@ struct PrivateMapPostEditorIntegrationTests {
     }
 
     @Test
-    func realCollectionRenamePersistsLocallyWithoutChangingPrivateOrPublishedMembers() async throws {
-        let context = PrivateEditorContext()
-        defer { context.finish() }
-        let group = UUID(), other = context.fixture.record()
-        let original = context.fixture.record(locationID: group)
-        let shared = BackendMemory(id: UUID(), ownerId: original.ownerId, owner: original.owner, kind: "reel",
-            visibility: "public", location: original.location, caption: "Published caption", media: [],
-            createdAt: original.createdAt, publishedAt: original.createdAt, expiresAt: .distantFuture,
-            locationName: "Published place", locationId: group)
-        try await context.seed([original, context.fixture.record(locationID: group), shared, other], projectedPublic: [shared])
-        let store = context.editor
-        let initial = store.records
-        let originalLabel = try #require(store.mapObservation.snapshot.places.first { $0.id == group })
-        let originalQueue = try context.diskState().queue
-        var updates = 0
-        let observation = store.mapObservation.$snapshot.dropFirst().sink { _ in updates += 1 }
-        defer { observation.cancel() }
-        #expect(store.canRenameNotebookCollection(group))
-        #expect(!store.renameNotebookCollection(other.locationId!, to: "Not a folder"))
-        #expect(store.renameNotebookCollection(group, to: "  Our\nweekend  "))
-        #expect(store.renameNotebookCollection(group, to: "Our weekend"))
-        #expect(updates == 1)
-        #expect(store.mapObservation.snapshot.places.first { $0.id == group }?.notebookCollectionTitle == "Our weekend")
-        #expect(store.records == initial)
-        let persisted = try context.diskState()
-        #expect(persisted.notebookCollections?[group]?.title == "Our weekend")
-        #expect(persisted.queue.inFlight == nil && persisted.queue.pendingWholeGroupRecordIDs.isEmpty)
-        #expect(persisted.queue.acknowledged.mapValues(\.revision) == originalQueue.acknowledged.mapValues(\.revision))
-        let restored = context.makeEditor()
-        restored.configure(backend: context.backend)
-        #expect(restored.mapObservation.snapshot.places.first(where: { $0.id == group })?.notebookCollectionTitle == "Our weekend")
-        #expect(restored.records == initial)
-        // A refresh can hydrate/replace rows but cannot supply/overwrite the private label.
-        restored.resumeSync()
-        #expect(restored.mapObservation.snapshot.places.first { $0.id == group }?.notebookCollectionTitle == "Our weekend")
-        #expect(restored.renameNotebookCollection(group, to: " \n  "))
-        let reset = try #require(restored.mapObservation.snapshot.places.first { $0.id == group })
-        #expect(reset.notebookCollectionTitle == originalLabel.notebookCollectionTitle)
-        #expect(reset.notebookCollectionDate == originalLabel.notebookCollectionDate)
-        #expect(try context.diskState().notebookCollections?[group] == nil)
-        #expect(context.fixture.edits.isEmpty && context.fixture.spatialBodies.isEmpty)
-        #expect(context.backend.ownedMemories[shared.id]?.caption == "Published caption")
-        #expect(context.backend.ownedMemories[shared.id]?.visibility == "public")
-    }
-
-    @Test
-    func realCollectionRenameDoesNotConsumePendingContentAutosaveAndCannotCrossAccounts() async throws {
+    func legacyLabelsSurviveEditsWithoutAffectingPosts() async throws {
         let context = PrivateEditorContext()
         defer { context.finish() }
         let group = UUID()
         let first = context.fixture.record(locationID: group), second = context.fixture.record(locationID: group)
         try await context.seed([first, second])
-        var edited = try #require(context.editor.records.first { $0.id == first.id })
-        edited.caption = "Edited before renaming"
-        context.editor.update(edited)
-        #expect(context.editor.renameNotebookCollection(group, to: "Only my folder"))
-        try await waitUntil { context.backend.ownedMemories[first.id]?.caption == edited.caption }
-        #expect(context.fixture.edits.flatMap(\.posts).map(\.id) == [first.id])
-        #expect(context.editor.mapObservation.snapshot.places.first(where: { $0.id == group })?.notebookCollectionTitle == "Only my folder")
-        let isolated = context.makeEditor()
-        let alternateServer = BackendStore(user: context.backend.user, api: .init(baseURL: URL(string: "https://other.invalid")!),
-            storageDirectory: context.directory.appendingPathComponent("other-backend"), automaticallySync: false, observesConnectivity: false)
-        isolated.configure(backend: alternateServer)
-        #expect(isolated.records.isEmpty && !isolated.renameNotebookCollection(group, to: "No"))
-        isolated.configure(accountID: UUID())
-        #expect(isolated.mapObservation.snapshot.places.first(where: { $0.id == group })?.notebookCollectionTitle == nil)
-        isolated.configure(backend: context.backend)
-        #expect(isolated.mapObservation.snapshot.places.first(where: { $0.id == group })?.notebookCollectionTitle == "Only my folder")
-        context.backend.clearLocalMedia()
-        #expect(!isolated.canRenameNotebookCollection(group))
-        #expect(!isolated.renameNotebookCollection(group, to: "Stale"))
+        var disk = try context.diskState()
+        disk.notebookCollections = [group: .init(createdAt: first.createdAt, title: "Old label")]
+        try JSONEncoder().encode(disk).write(to: context.editorFile, options: .atomic)
+
+        let restored = context.makeEditor()
+        restored.configure(backend: context.backend)
+        restored.select(first.id)
+        #expect(Set(restored.recordsAtSelectedPlace.map(\.id)) == [first.id, second.id])
+        var edited = try #require(restored.selectedRecord)
+        edited.caption = "Updated caption"
+        restored.update(edited)
+        restored.commitPendingEdits()
+        let saved = try context.diskState()
+        #expect(saved.notebookCollections == disk.notebookCollections)
+        #expect(saved.records.first { $0.id == first.id }?.caption == edited.caption)
+        restored.configure(accountID: UUID())
+        #expect(restored.records.isEmpty)
     }
 
     @Test
@@ -620,7 +566,7 @@ struct PrivateMapPostEditorIntegrationTests {
         publicRow.visibility = .privateOnly
         #expect(context.editor.publishedOrganizerPost(publicRow.id, in: environment)?.visibility == .publicAll)
         context.editor.select(UUID())
-        #expect(MapPostStore.layoutRecords([publicRow], at: UUID(), owner: UUID()).isEmpty)
+        #expect(MapPostStore.layoutRecord(publicRow, at: UUID(), owner: UUID()) == nil)
         #expect(context.editor.selectedID == writable.id)
         #expect(Set(context.editor.records.map(\.id)) == [writable.id, publicMemory.id])
         #expect(context.editor.records.first { $0.id == publicMemory.id }?.isPlacementOnly == true)
@@ -768,7 +714,7 @@ struct PrivateMapPostEditorIntegrationTests {
     }
 
     @Test
-    func wholePlaceIncludesAnUnchangedLegacyMemberInTheAtomicBatch() async throws {
+    func singlePostMoveLeavesAnUnchangedLegacyMemberOutOfTheBatch() async throws {
         let context = PrivateEditorContext()
         defer { context.finish() }
         let locationID = UUID()
@@ -776,12 +722,12 @@ struct PrivateMapPostEditorIntegrationTests {
         let alreadyAtDestination = context.fixture.record(locationID: locationID, latitude: 47.62)
         try await context.seed([first, alreadyAtDestination])
         context.fixture.holdNext = true
-        context.editor.movePlace(locationID, to: .init(latitude: 47.62, longitude: -122.33))
+        context.editor.movePost(first.id, to: .init(latitude: 47.62, longitude: -122.33))
         try await waitUntil { context.fixture.hasHeldRequest }
         let request = try #require(context.fixture.edits.first)
-        #expect(Set(request.posts.map(\.id)) == [first.id, alreadyAtDestination.id])
-        #expect(request.expectedSourceGroups.count == 1)
-        #expect(Set(request.expectedSourceGroups[0].postIds) == [first.id, alreadyAtDestination.id])
+        #expect(request.posts.map(\.id) == [first.id])
+        #expect(request.expectedSourceGroups.isEmpty)
+        #expect(context.editor.records.first { $0.id == alreadyAtDestination.id }?.locationID == locationID)
         #expect(request.posts.allSatisfy { $0.location.latitude == 47.62 })
         context.fixture.releaseHeld()
         try await waitUntil { !context.editor.isSyncing && context.backend.ownedMemories[first.id]?.editRevision == 1 }
@@ -819,6 +765,68 @@ struct PrivateMapPostEditorIntegrationTests {
         #expect(state.queue.inFlight == nil)
         #expect(state.queue.recoveredMutations.first?.id == oldMutation)
         #expect(context.backend.feedReels.value.isEmpty)
+    }
+
+    @Test
+    func emptyAlbumCannotFinishEvenWhileAnOldPublicationMenuIsOpen() async throws {
+        let c = PrivateEditorContext()
+        defer { c.finish() }
+        let env = AppEnvironment.connected(to: c.backend)
+        env.mapPostNotebook = c.editor
+        c.editor.openNew(at: .init(latitude: 47, longitude: -122))
+        let row = try #require(c.editor.selectedRecord)
+        #expect(c.editor.publicationAudience(for: row) == nil)
+        for audience in [MapEditablePostAudience.privateOnly, .friends] {
+            await #expect(throws: (any Error).self) { try await c.editor.publish(row.id, to: audience, in: env) }
+        }
+        #expect(c.editor.selectedRecord?.isDraft == true)
+        #expect(c.fixture.publications.isEmpty)
+    }
+
+    @Test
+    func failedPrivateSaveRetainsBaselineForRetry() async throws {
+        let c = PrivateEditorContext()
+        defer { c.finish() }
+        var post = c.fixture.record()
+        post.postCompleted = true
+        try await c.seed([post])
+        let env = AppEnvironment.connected(to: c.backend)
+        env.mapPostNotebook = c.editor
+        let original = try #require(c.editor.records.first)
+        var edit = original
+        edit.caption = "Revised"
+        let disk = FileManager.default
+        let backup = c.directory.appendingPathComponent("before.json")
+        try disk.moveItem(at: c.editorFile, to: backup)
+        try disk.createDirectory(at: c.editorFile, withIntermediateDirectories: false)
+        await #expect(throws: (any Error).self) { try await c.editor.saveRevision(edit, original: original, in: env) }
+        #expect(c.editor.records.first == original)
+        try disk.removeItem(at: c.editorFile)
+        try disk.moveItem(at: backup, to: c.editorFile)
+        try await c.editor.saveRevision(edit, original: original, in: env)
+        #expect(try c.diskState().records.first?.caption == edit.caption)
+    }
+
+    @Test
+    func newVideoAndAlbumOrderBelongToTheRevisionNotThePager() async throws {
+        let c = PrivateEditorContext()
+        defer { c.finish() }
+        try await c.seed([c.fixture.record()])
+        var row = try #require(c.editor.records.first)
+        let owner = c.fixture.user.id
+        let old = MapEditablePostPhoto(url: c.editorFile)
+        let photo = MapEditablePostPhoto(url: c.editorFile)
+        row.photos = [old, photo]
+        let pager = MapPostStore.layoutSession(owner: owner, records: [row], selected: row.id)
+        let previous = row.mapPost(ownerID: owner)
+        let replacement = MapEditablePostPhoto(url: c.editorFile, videoURL: c.editorFile)
+        row.photos = [photo, replacement]
+        let url = await c.editor.playbackURL(for: replacement, in: row.id, selection: pager)
+        #expect(url == replacement.videoURL)
+        let updated = row.applyingContent(to: previous, owner: owner)
+        #expect(updated.resolvingAlbum(from: previous.attachments).map(\.id) == [photo.id, replacement.id])
+        pager.refreshLayout([row])
+        #expect(pager.selectedID == row.id)
     }
 
     @Test
@@ -910,6 +918,42 @@ struct PrivateMapPostEditorIntegrationTests {
     }
 
     @Test
+    func legacyProfilePositionMigratesOnceAndRetriesWithoutRepublishing() async throws {
+        let context = PrivateEditorContext()
+        defer { context.finish() }
+        context.editor.configure(accountID: UUID())
+        let source = context.fixture.record()
+        let shared = BackendMemory(id: UUID(), ownerId: source.ownerId, owner: source.owner, kind: "reel",
+            visibility: "public", location: source.location, caption: "Original", media: [],
+            createdAt: source.createdAt, publishedAt: source.createdAt, expiresAt: .distantFuture,
+            locationName: "Shared spot", locationId: source.locationId)
+        let file = context.directory.appending(path: "ProfilePostLayouts/\(context.backend.privateMapEditorNamespace).json")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let old = MapPostStore.OwnerProfileSnapshot.Placement(locationID: UUID(), latitude: 47.63, longitude: -122.34)
+        try JSONEncoder().encode(["placements": [shared.id: old, source.id: old]]).write(to: file)
+        context.fixture.spatialAvailable = true
+        context.fixture.failNextAfterCommit = true
+        try await context.seed([source, shared], projectedPublic: [shared])
+        #expect(context.editor.records.first { $0.id == shared.id }?.latitude == old.latitude)
+        #expect(context.editor.records.first { $0.id == source.id }?.latitude == source.location.latitude)
+        try await waitUntil { context.editor.syncIssue != nil && !context.editor.isSyncing }
+        let state = try context.diskState()
+        #expect(state.queue.importedProfileLayout == true)
+        #expect(state.queue.inFlight?.spatialPosts?.map(\.id) == [shared.id])
+        context.editor.retrySync()
+        try await waitUntil { !context.editor.isSyncing && context.backend.ownedMemories[shared.id]?.editRevision == 1 }
+        #expect(context.fixture.spatialBodies.count == 2)
+        #expect(context.fixture.spatialBodies.first == context.fixture.spatialBodies.last)
+        let newer = CLLocationCoordinate2D(latitude: 47.64, longitude: -122.33)
+        context.editor.movePost(shared.id, to: newer, isDraft: false)
+        try await waitUntil { !context.editor.isSyncing && context.backend.ownedMemories[shared.id]?.editRevision == 2 }
+        context.editor.configure(accountID: UUID())
+        context.editor.configure(backend: context.backend)
+        #expect(context.editor.records.first { $0.id == shared.id }?.latitude == newer.latitude)
+        #expect(context.fixture.edits.isEmpty && context.fixture.publications.isEmpty)
+    }
+
+    @Test
     func offlineMixedGroupMovesOnlyDraftsAndReplaysFrozenPositions() async throws {
         let context = PrivateEditorContext()
         defer { context.finish() }
@@ -925,7 +969,7 @@ struct PrivateMapPostEditorIntegrationTests {
         let subscription = context.backend.publicContentChanges.sink { withdrawn.formUnion($0) }
         defer { subscription.cancel() }
         let target = CLLocationCoordinate2D(latitude: 47.7102, longitude: -122.22)
-        context.editor.movePlace(group, to: target)
+        context.editor.movePost(privatePost.id, to: target)
         #expect(context.editor.records.first { $0.id == privatePost.id }?.latitude == target.latitude)
         #expect(context.editor.records.first { $0.id == published.id }?.latitude == published.location.latitude)
         try await waitUntil { context.editor.syncIssue != nil && !context.editor.isSyncing }
@@ -1046,10 +1090,13 @@ final class PrivateEditorContext {
         editor.configure(backend: backend)
     }
 
-    func diskState() throws -> PrivateMapPostEditorDiskState {
-        let file = directory.appendingPathComponent("PrivateMapPostEditors")
+    var editorFile: URL {
+        directory.appendingPathComponent("PrivateMapPostEditors")
             .appendingPathComponent(backend.privateMapEditorNamespace).appendingPathComponent("editor.json")
-        return try JSONDecoder().decode(PrivateMapPostEditorDiskState.self, from: Data(contentsOf: file))
+    }
+
+    func diskState() throws -> PrivateMapPostEditorDiskState {
+        try JSONDecoder().decode(PrivateMapPostEditorDiskState.self, from: Data(contentsOf: editorFile))
     }
 
     func finish() {

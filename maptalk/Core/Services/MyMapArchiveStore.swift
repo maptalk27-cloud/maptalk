@@ -31,6 +31,9 @@ final class MyMapArchiveStore: ObservableObject {
     /// never the intermediate POI/Reel/Bubble assignments of a server refresh.
     let privateSnapshots = CurrentValueSubject<Snapshot, Never>(
         Snapshot(pois: [], reels: [], bubbles: [], folders: []))
+    // Home and Profile use the same account-wide visit index, independent of map filters.
+    private var postLocations = MapTalkPostLocationCache()
+    var postLocationLibrary: MapTalkPostLocationLibrary { postLocations.library }
     private var snapshotUpdateDepth = 0
     private var hasPendingSnapshot = false
 
@@ -156,6 +159,7 @@ final class MyMapArchiveStore: ObservableObject {
             return
         }
         hasPendingSnapshot = false
+        postLocations.update(ownPosts: privateReels, visitedPlaces: privatePOIs, currentUserID: currentUserID)
         privateSnapshots.send(Snapshot(pois: privatePOIs, reels: privateReels,
             bubbles: privateBubbleCatalog, folders: journeyFolders))
     }

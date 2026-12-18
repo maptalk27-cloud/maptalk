@@ -30,7 +30,6 @@ struct AppRouter: View {
             MapTalkView(viewModel: .init(environment: environment), isTabActive: selectedTab == .map)
                 .environment(\.chatSurfaceActive, selectedTab == .map)
                 // Adapt only the native bar, not the map's cards or publishers.
-                .tint(.black)
                 .toolbarColorScheme(usesSatelliteChrome ? .dark : nil, for: .tabBar)
                 .toolbarBackgroundVisibility(usesSatelliteChrome ? .visible : .automatic, for: .tabBar)
                 .tabItem { Label(AppBrand.name, systemImage: "map") }
@@ -54,7 +53,7 @@ struct AppRouter: View {
                 }
                 .tag(Tab.profile)
         }
-        .tint(usesSatelliteChrome ? .white : .black)
+        .tint(usesSatelliteChrome ? .white : Color(uiColor: .label))
         .task(id: pendingChat?.id) {
             guard let request = pendingChat else { return }
             defer { consumeChat(request.id) }

@@ -79,7 +79,6 @@ enum MapPostConfirmation {
 
 struct MapPostPrompt: ViewModifier {
     @Binding var target: MapPostConfirmation?
-    var keepEditing: () -> Void = {}
     let perform: @MainActor (MapPostConfirmation) async throws -> Void
     @State private var isPerforming = false
     @State private var errorMessage: String?
@@ -99,9 +98,7 @@ struct MapPostPrompt: ViewModifier {
                         catch { errorMessage = error.localizedDescription }
                     }
                 }
-                Button(item.copy.cancel, role: .cancel) {
-                    if case .discard = item { keepEditing() }
-                }
+                Button(item.copy.cancel, role: .cancel) {}
             } message: { Text($0.copy.message) }
             .alert("Couldn’t update this Post", isPresented: Binding(
                 get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }

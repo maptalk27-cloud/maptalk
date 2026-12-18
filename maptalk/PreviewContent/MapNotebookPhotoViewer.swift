@@ -142,6 +142,7 @@ private struct MapNotebookAlbumVideo: View {
     let recordID: UUID
     let store: MapPostStore
     let active: Bool
+    @Environment(\.appEnv) private var environment
     @State private var url: URL?
     @State private var unavailable = false
     var body: some View {
@@ -153,10 +154,9 @@ private struct MapNotebookAlbumVideo: View {
             else { ProgressView().tint(.white) }
         }.task(id: active) {
             guard active else { return }
-            guard let row = store.selectedRecord, row.id == recordID,
-                  let live = row.photos.first(where: { $0.id == photo.id || (photo.url.isFileURL && $0.url == photo.url) })
-            else { unavailable = true; return }
-            let file = await store.privatePlaybackURL(recordID: recordID, mediaID: live.id)
+            guard store.selectedID == recordID else { return }
+            unavailable = false
+            let file = await environment.mapPostNotebook.playbackURL(for: photo, in: recordID, selection: store)
             guard !Task.isCancelled else { return }
             url = file
             unavailable = file == nil

@@ -382,10 +382,7 @@ struct CompactRealCard: View {
                     .clipped()
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        let attachment = extraCount > 0 && element.offset == sources.count - 1
-                            ? real.attachments.dropFirst(6).first ?? element.element
-                            : element.element
-                        handleMediaTap(for: attachment)
+                        handleMediaTap(for: element.element)
                     }
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(extraCount > 0 && element.offset == sources.count - 1
@@ -543,7 +540,7 @@ struct CompactRealCard: View {
         let media = sources.indices.contains(index) ? sources[index] : nil
         let extra = style == .collapsed && index == 5 ? max(0,postAttachmentCount-6) : 0
         return Button {
-            handleMediaTap(for: extra > 0 ? real.attachments.dropFirst(6).first ?? media : media)
+            handleMediaTap(for: media)
         } label: {
             Color(uiColor: .secondarySystemBackground).overlay { collageTile(for: media) }
                 .overlay { if extra > 0 { postPhotoOverflow(extra) } }.clipped().contentShape(Rectangle())
@@ -560,7 +557,7 @@ struct CompactRealCard: View {
                     Color.clear // The compact map sheet owns the single active player.
                 } else if let item, case let .video(url, poster) = item.kind {
                     ExperienceDetailView.AutoPlayVideoView(url: url, poster: poster, accentColor: lightboxAccentColor,
-                        mode: .card, usesAspectFit: false, isMuted: true,
+                        mode: .card, usesAspectFit: false,
                         isPlaybackActive: isPlaybackActive && !hasChildPresentation, singlePostID: real.id)
                 } else { collageTile(for: item) }
             }.clipped().contentShape(Rectangle())
@@ -784,12 +781,7 @@ struct CompactRealCard: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            if style == .collapsed, overflowCount > 0,
-                               element.offset == maxVisibleMediaCount - 1 {
-                                handleMediaTap(for: real.attachments.dropFirst(maxVisibleMediaCount).first ?? element.element)
-                            } else {
-                                handleMediaTap(for: element.element)
-                            }
+                            handleMediaTap(for: element.element)
                         }
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(style == .collapsed && overflowCount > 0 && element.offset == maxVisibleMediaCount - 1
@@ -841,10 +833,7 @@ struct CompactRealCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        let attachment = extraCount > 0 && element.offset == sources.count - 1
-                            ? real.attachments.dropFirst(6).first ?? element.element
-                            : element.element
-                        handleMediaTap(for: attachment)
+                        handleMediaTap(for: element.element)
                     }
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(extraCount > 0 && element.offset == sources.count - 1

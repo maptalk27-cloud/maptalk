@@ -9,12 +9,6 @@ import Testing
 
 @MainActor
 struct MapEditablePostNotebookTests {
-    private func selectBlankPage(_ store: MapPostStore) -> UUID? {
-        guard let id = store.ensureLeadingNotebookDraft() else { return nil }
-        store.select(id)
-        return store.selectedID
-    }
-
     private let account = UUID()
     private let point = CLLocationCoordinate2D(latitude: 47.61, longitude: -122.33)
 
@@ -60,7 +54,11 @@ struct MapEditablePostNotebookTests {
         }.write(to: photo)
         note.photos = [.init(url: photo)]
         store.update(note)
-        _ = try #require(store.ensureLeadingNotebookDraft())
+        _ = try #require(store.openSampleSibling())
+        var sibling = try #require(store.selectedRecord)
+        sibling.caption = "Another saved Post"
+        store.update(sibling)
+        store.select(note.id)
 
         func card(expanded: Bool) -> some View {
             MapEditablePostCard(store: store, isExpanded: expanded, onExpand: {}, onClose: {})
@@ -82,8 +80,7 @@ struct MapEditablePostNotebookTests {
             host.view.layoutIfNeeded()
             try await Task.sleep(for: .milliseconds(180))
             host.view.layoutIfNeeded()
-            // Find by actual viewport and content dimensions, not the handoff probe. The
-            // horizontal pager has a leading empty page; only inspect the visible Post.
+            // Inspect the currently visible Post, not its sibling or the handoff probe.
             let scrolls = descendants(host.view).compactMap { $0 as? UIScrollView }
             let horizontal = try #require(scrolls.first { $0.contentSize.width > $0.bounds.width * 1.5 && $0.bounds.width > 300 })
             let page = try #require(scrolls.first { scroll in
@@ -97,20 +94,6 @@ struct MapEditablePostNotebookTests {
             #expect(overflows == (longPost && expanded))
             #expect(page.isScrollEnabled == (longPost && expanded))
             #expect(store.selectedID == note.id)
-        }
-    }
-
-    @Test
-    func folderGridLabelsEachPostByItsOwnTitleWithAndWithoutMedia() {
-        var note = legacyRecord(UUID(), time: 1, caption: "Body, not the explicit title")
-        let media = MapPostStore.samplePhotos[0]
-        for hasMedia in [false, true] {
-            note.photos = hasMedia ? [media] : []
-            note.title = "  Post title\n"
-            #expect(note.folderEntryTitle(resolvedTitle: "Projected") == "Post title")
-            note.title = " \n "
-            #expect(note.folderEntryTitle(resolvedTitle: " Projected \n") == "Projected")
-            #expect(note.folderEntryTitle(resolvedTitle: " ") == MapNotebookTile.dateTitle(note.createdAt))
         }
     }
 
@@ -154,7 +137,7 @@ struct MapEditablePostNotebookTests {
     }
 
     @Test
-    func singleAndGroupedPinsStayTheSameSizeAndGridKeepsItsOwnTileBounds() throws {
+    func singleAndGroupedPinsStayTheSameSize() throws {
         let fixture = NotebookFixture(account)
         defer { fixture.clean() }
         let store = fixture.store
@@ -162,14 +145,11 @@ struct MapEditablePostNotebookTests {
         var note = try #require(store.selectedRecord)
         note.title = "A long notebook title that shouldn't widen a map pin"
         store.update(note)
-        let gridTile = UIHostingController(rootView: MapNotebookTile(record: note))
         let marker = UIHostingController(rootView: PostPlaceMapMarker(
             post: note.mapPost(ownerID: account), count: 1, isSelected: true))
         let group = UIHostingController(rootView: PostPlaceMapMarker(
             post: note.mapPost(ownerID: account), count: 2, isSelected: false, firstMediaOnly: true))
-        let expected = CGSize(width: MapNotebookTile.width, height: MapNotebookTile.height)
         let roomy = CGSize(width: 360, height: 240)
-        #expect(gridTile.sizeThatFits(in: expected) == expected)
         #expect(marker.sizeThatFits(in: roomy) == PostPlaceMapMarker.markerSize)
         #expect(group.sizeThatFits(in: roomy) == PostPlaceMapMarker.markerSize)
     }
@@ -185,12 +165,12 @@ struct MapEditablePostNotebookTests {
         first.title = "First visit"
         store.update(first)
         #expect(store.isNotebookEntry(first.id))
-        let secondID = try #require(selectBlankPage(store))
+        let secondID = try #require(store.openSampleSibling())
         var second = try #require(store.selectedRecord)
         #expect(second.id == secondID && second.title == nil)
         second.caption = "Text without a title"
         store.update(second)
-        _ = try #require(selectBlankPage(store))
+        _ = try #require(store.openSampleSibling())
         var third = try #require(store.selectedRecord)
         third.photos = [.init(url: URL(string: "https://example.invalid/demo.jpg")!)]
         store.update(third)
@@ -201,7 +181,7 @@ struct MapEditablePostNotebookTests {
         store.update(second) // No-op binding change is not a write.
         store.close()
         let reopened = fixture.reopen()
-        reopened.openNotebookAtPlace(containing: third.id)
+        reopened.select(first.id)
         #expect(reopened.selectedID == first.id)
         #expect(reopened.selectedRecord?.title == "Edited first visit")
         #expect(reopened.records.allSatisfy { $0.placeName == "Original archive place" })
@@ -212,26 +192,26 @@ struct MapEditablePostNotebookTests {
     }
 
     @Test
-    func explicitAddIsDirectAndAnUntouchedOrWhitespacePageNeverPersists() throws {
+    func emptyOrWhitespacePinsNeverPersist() throws {
         let fixture = NotebookFixture(account)
         defer { fixture.clean() }
         let store = fixture.store
         store.openNew(at: point)
         let emptyID = try #require(store.selectedID)
         #expect(!store.isNotebookEntry(emptyID))
-        #expect(selectBlankPage(store) == emptyID)
+        #expect(store.recordsAtSelectedPlace.map(\.id) == [emptyID])
         store.close()
         #expect(fixture.reopen().records.isEmpty)
         store.openNew(at: point)
         var first = try #require(store.selectedRecord)
         first.title = "Title only"
         store.update(first)
-        _ = try #require(selectBlankPage(store))
+        _ = try #require(store.openSampleSibling())
         var next = try #require(store.selectedRecord)
         next.caption = "Second"
         store.update(next)
-        store.select(first.id)
-        let thirdID = try #require(selectBlankPage(store))
+        store.openNew(at: point)
+        let thirdID = try #require(store.selectedID)
         #expect(store.selectedID == thirdID && thirdID != next.id)
         var blank = try #require(store.selectedRecord)
         blank.title = "  "
@@ -241,12 +221,12 @@ struct MapEditablePostNotebookTests {
         store.close()
         let again = fixture.reopen()
         #expect(Set(again.records.map(\.id)) == [first.id, next.id])
-        again.openNotebookAtPlace(containing: first.id)
-        #expect(again.selectedID == next.id)
+        again.select(first.id)
+        #expect(again.selectedID == first.id)
     }
 
     @Test
-    func rightSwipeAndPlusShareOneLeadingPageWithoutWritingOrCountingIt() throws {
+    func pagingStopsAtNewestAndReopensTheTappedPost() throws {
         let fixture = NotebookFixture(account)
         defer { fixture.clean() }
         let store = fixture.store
@@ -254,7 +234,7 @@ struct MapEditablePostNotebookTests {
         var older = try #require(store.selectedRecord)
         older.caption = "First"
         store.update(older)
-        _ = try #require(selectBlankPage(store))
+        _ = try #require(store.openSampleSibling())
         var newer = try #require(store.selectedRecord)
         newer.title = "Second"
         store.update(newer)
@@ -263,25 +243,17 @@ struct MapEditablePostNotebookTests {
         store.update(older)
         store.select(newer.id)
         store.commitPendingEdits()
-        let blank = try #require(store.ensureLeadingNotebookDraft())
-        #expect(store.ensureLeadingNotebookDraft() == blank && store.selectedID == newer.id)
-        let incoming = try #require(store.records.first { $0.id == blank })
-        #expect(store.showsComposerLayout(for: incoming, editingRecordID: nil))
-        #expect(!store.showsComposerLayout(for: newer, editingRecordID: nil))
+        #expect(!store.selectNeighbor(in: store.recordsAtSelectedPlace, offset: -1))
         #expect(store.selectedID == newer.id)
-        #expect(store.notebookPagerRecords(allowsAdding: true).map(\.id) == [blank, newer.id, older.id])
-        #expect(store.notebookPagerRecords(allowsAdding: false).map(\.id) == [newer.id, older.id])
-        store.select(blank) // Native scrollPosition selection.
-        #expect(store.showsComposerLayout(for: incoming, editingRecordID: nil))
-        #expect(!store.showsComposerLayout(for: newer, editingRecordID: blank))
-        #expect(selectBlankPage(store) == blank)
-        let pin = try #require(store.mapObservation.snapshot.places.first)
-        #expect(pin.count == 2 && pin.cover.id == newer.id)
-        #expect(!fixture.reopen().records.contains { $0.id == blank })
+        #expect(store.recordsAtSelectedPlace.map(\.id) == [newer.id, older.id])
+        #expect(!store.showsComposerLayout(for: newer, editingRecordID: nil))
+        #expect(store.mapObservation.snapshot.recordIDs == [older.id, newer.id])
+        #expect(store.mapObservation.snapshot.selectedID == newer.id)
+        #expect(fixture.reopen().records.count == 2)
         store.close()
         let next = fixture.reopen()
-        next.openNotebookAtPlace(containing: newer.id)
-        #expect(next.selectedID == older.id && next.records.count == 2)
+        next.select(newer.id)
+        #expect(next.selectedID == newer.id && next.records.count == 2)
     }
 
     @Test
@@ -295,7 +267,7 @@ struct MapEditablePostNotebookTests {
         store.update(entry)
         store.close()
         let reopened = fixture.reopen()
-        reopened.openNotebookAtPlace(containing: entry.id)
+        reopened.select(entry.id)
         entry.title = nil
         reopened.update(entry)
         reopened.close()
@@ -321,17 +293,15 @@ struct MapEditablePostNotebookTests {
             distanceMeters: 0, category: nil, previousPosts: source)
         #expect(!String(decoding: try JSONEncoder().encode(recent), as: UTF8.self).contains("\"title\""))
         let imported = try #require(store.importHistory(history))
-        store.openNotebookAtPlace(containing: imported)
+        #expect(imported == empty.id)
+        store.select(recent.id)
         #expect(store.selectedID == recent.id && store.selectedRecord?.title == nil)
         #expect(store.deleteNotebookEntry(recent.id))
         #expect(store.selectedID == older.id)
         #expect(store.deleteNotebookEntry(empty.id))
         #expect(store.selectedID == older.id)
-        let ephemeral = try #require(selectBlankPage(store))
-        store.select(older.id)
         #expect(store.deleteNotebookEntry(older.id))
         #expect(store.selectedID == nil && store.records.isEmpty)
-        #expect(!store.isDeletedNotebookEntry(ephemeral))
         let reopened = fixture.reopen()
         #expect(reopened.mapObservation.snapshot.suppressedNotebookSourceIDs == Set(source.map(\.id)))
         #expect(reopened.importHistory(history) == nil)
@@ -355,7 +325,7 @@ struct MapEditablePostNotebookTests {
     }
 
     @Test
-    func folderFrontMatchesTheFirstGridTileWithoutTakingOverTheEditorBookmark() throws {
+    func eachMarkerUsesItsOwnPostsMedia() throws {
         let fixture = NotebookFixture(account)
         defer { fixture.clean() }
         let store = fixture.store
@@ -369,26 +339,23 @@ struct MapEditablePostNotebookTests {
             .init(coordinate: point, title: "Notebook", locationID: group),
             distanceMeters: 0, category: nil, previousPosts: [older, first].map { $0.mapPost(ownerID: account) })))
         store.select(older.id)
-        let place = try #require(store.mapObservation.snapshot.places.first)
-        #expect(store.selectedID == older.id && place.cover.id == older.id)
-        let front = try #require(place.folderFront())
-        #expect(front.id == first.id)
+        #expect(store.mapObservation.snapshot.selectedID == older.id)
+        let front = try #require(store.mapObservation.snapshot.records.first { $0.id == first.id })
         let original = front.mapPost(ownerID: account)
         #expect(PostMediaCover(attachments: original.attachments, side: 40, firstOnly: true).attachments.map(\.id) == [photos[0].id])
         #expect(PostMediaCover(attachments: original.attachments, side: 40).attachments.count == 2)
-        #expect(place.folderFront(omitting: first.id)?.id == older.id)
 
         var textOnly = front
         textOnly.photos = []
         store.update(textOnly)
-        let textFront = try #require(store.mapObservation.snapshot.places.first?.folderFront())
+        let textFront = try #require(store.mapObservation.snapshot.records.first { $0.id == first.id })
         #expect(textFront.id == first.id && textFront.photos.isEmpty)
         #expect(store.deleteNotebookEntry(first.id))
-        #expect(store.mapObservation.snapshot.places.first?.folderFront()?.id == older.id)
+        #expect(store.mapObservation.snapshot.records.first?.id == older.id)
     }
 
     @Test
-    func collectionDateCoverAndCustomNameAreIndependentOfEntriesAndAccount() throws {
+    func samePlaceRecordsSurviveReopenAndStayAccountScoped() throws {
         let fixture = NotebookFixture(account)
         defer { fixture.clean() }
         let store = fixture.store
@@ -399,38 +366,27 @@ struct MapEditablePostNotebookTests {
             .init(coordinate: point, title: "Legacy label", locationID: group),
             distanceMeters: 0, category: nil, previousPosts: sources)
         _ = try #require(store.importHistory(history))
-        let place = try #require(store.mapObservation.snapshot.places.first)
-        #expect(place.notebookCollectionDate == members[1].createdAt)
-        #expect(place.notebookCollectionTitle == nil)
-        #expect(place.folderFront()?.id == members[11].id)
-        #expect(place.folderFront(omitting: members[11].id)?.id == members[10].id)
-        store.openNew(at: point) // The editor is on a different, unsigned blank pin.
-        store.openNotebookAtPlace(containing: place.cover.id)
-        let draft = try #require(selectBlankPage(store))
+        store.openNew(at: point)
+        store.select(members[11].id)
+        #expect(store.mapObservation.snapshot.recordIDs == Set(members.map(\.id)))
+        let draft = try #require(store.openSampleSibling())
         #expect(store.selectedRecord?.locationID == group)
-        #expect(store.mapObservation.snapshot.places.first { $0.id == group }?.count == 12)
         var saved = try #require(store.selectedRecord)
         saved.title = "Personal entry"
         store.update(saved)
-        #expect(store.renameNotebookCollection(group, to: "  A shared sky  "))
         store.close()
         let restored = fixture.reopen()
-        let after = try #require(restored.mapObservation.snapshot.places.first)
-        #expect(after.id == group && after.count == 13 && after.notebookCollectionTitle == "A shared sky")
-        #expect(after.notebookCollectionDate == place.notebookCollectionDate)
+        #expect(restored.mapObservation.snapshot.records.count == 13)
         #expect(restored.records.first { $0.id == draft }?.title == "Personal entry")
         #expect(restored.records.allSatisfy { $0.placeName == "Legacy place" })
-        #expect(restored.renameNotebookCollection(group, to: "  "))
-        #expect(restored.mapObservation.snapshot.places.first?.notebookCollectionTitle == nil)
-        #expect(restored.mapObservation.snapshot.places.first?.notebookCollectionDate == place.notebookCollectionDate)
         restored.configure(accountID: UUID())
-        #expect(restored.mapObservation.snapshot.places.isEmpty)
-        restored.openNotebookAtPlace(containing: place.cover.id)
-        #expect(restored.selectedID == nil && !restored.renameNotebookCollection(group, to: "No"))
+        #expect(restored.mapObservation.snapshot.records.isEmpty)
+        restored.select(members[11].id)
+        #expect(restored.selectedID == nil)
     }
 
     @Test
-    func wholeGroupMoveKeepsItsNameUntilSplitToOneWithoutRenamingEntries() throws {
+    func coincidentPinsStaySeparateAndLiftingOnePostKeepsTitles() throws {
         let fixture = NotebookFixture(account)
         defer { fixture.clean() }
         let store = fixture.store
@@ -438,33 +394,25 @@ struct MapEditablePostNotebookTests {
         var first = try #require(store.selectedRecord)
         first.title = "In the morning"
         store.update(first)
-        _ = try #require(selectBlankPage(store))
+        _ = try #require(store.openSampleSibling())
         var second = try #require(store.selectedRecord)
         second.title = "After dark"
         store.update(second)
-        let original = try #require(store.mapObservation.snapshot.places.first)
-        #expect(store.renameNotebookCollection(original.id, to: "Two moments"))
         store.openNew(at: .init(latitude: 47.62, longitude: -122.34))
         var other = try #require(store.selectedRecord)
         other.caption = "A different day"
         store.update(other)
-        store.movePlace(original.id, to: other.coordinate, joining: other.locationID)
-        var group = try #require(store.mapObservation.snapshot.places.first { $0.id == other.locationID })
-        #expect(group.count == 3 && group.notebookCollectionTitle == "Two moments")
-        #expect(group.notebookCollectionDate == original.notebookCollectionDate)
-        store.movePost(first.id, to: point)
-        group = try #require(store.mapObservation.snapshot.places.first { $0.id == other.locationID })
-        #expect(group.count == 2 && group.notebookCollectionTitle == "Two moments")
-        #expect(store.deleteNotebookEntry(second.id))
-        let single = try #require(store.mapObservation.snapshot.places.first { $0.id == other.locationID })
-        #expect(single.count == 1 && single.notebookCollectionTitle == nil)
-        #expect(!store.renameNotebookCollection(other.locationID, to: "Wrong target"))
+        store.movePost(first.id, to: other.coordinate)
+        #expect(store.mapObservation.snapshot.recordIDs == [first.id, second.id, other.id])
+        #expect(store.records.first { $0.id == second.id }?.locationID == second.locationID)
+        #expect(store.records.first { $0.id == second.id }?.latitude == point.latitude)
+        #expect(store.records.first { $0.id == second.id }?.title == second.title)
         #expect(store.records.first { $0.id == first.id }?.title == first.title)
         #expect(store.records.first { $0.id == other.id }?.title == nil)
     }
 
     @Test
-    func resumeTracksTheMostRecentAuthoredRecordThroughSplitAndMerge() throws {
+    func selectionStaysOnTheTappedPostThroughSplit() throws {
         let fixture = NotebookFixture(account)
         defer { fixture.clean() }
         let store = fixture.store
@@ -472,7 +420,7 @@ struct MapEditablePostNotebookTests {
         var left = try #require(store.selectedRecord)
         left.caption = "First written"
         store.update(left)
-        store.openNew(at: .init(latitude: 47.62, longitude: -122.34))
+        _ = try #require(store.openSampleSibling())
         var right = try #require(store.selectedRecord)
         right.caption = "Second written"
         store.update(right)
@@ -480,13 +428,10 @@ struct MapEditablePostNotebookTests {
         left.title = "Last actual write"
         store.update(left)
         store.select(right.id)
-        store.movePlace(left.locationID, to: right.coordinate, joining: right.locationID)
-        store.openNotebookAtPlace(containing: right.id)
-        #expect(store.selectedID == left.id)
-        store.movePost(left.id, to: point)
-        store.openNotebookAtPlace(containing: right.id)
         #expect(store.selectedID == right.id)
-        store.openNotebookAtPlace(containing: left.id)
+        store.movePost(left.id, to: .init(latitude: 47.62, longitude: -122.34))
+        #expect(store.selectedID == right.id)
+        store.select(left.id)
         #expect(store.selectedID == left.id && store.selectedRecord?.title == left.title)
     }
 
@@ -516,12 +461,10 @@ struct MapEditablePostNotebookTests {
         var entry = try #require(store.selectedRecord)
         entry.caption = "Existing"
         store.update(entry)
-        let target = try #require(selectBlankPage(store))
+        let target = try #require(store.openSampleSibling())
         store.importMedia([.init(itemIdentifier: UUID().uuidString)], recordID: target)
         #expect(store.importingRecordIDs.contains(target))
         #expect(!store.deleteNotebookEntry(target))
-        let independentBlank = try #require(selectBlankPage(store))
-        #expect(independentBlank != target && store.importingRecordIDs.contains(target))
         store.select(entry.id)
         #expect(store.deleteNotebookEntry(entry.id))
         #expect(store.selectedID == target && store.records.contains { $0.id == target })
@@ -544,13 +487,13 @@ struct MapEditablePostNotebookTests {
         for text in ["A", "A title"] { entry.title = text; store.update(entry) }
         #expect(changes == 0)
         store.commitPendingEdits()
-        #expect(store.mapObservation.snapshot.places.first?.cover.title == "A title")
+        #expect(store.mapObservation.snapshot.records.first?.title == "A title")
         let afterCommit = changes
         entry.caption = "New text"
         store.update(entry)
         #expect(changes == afterCommit)
         store.close()
-        #expect(store.mapObservation.snapshot.places.first?.cover.caption == "New text")
+        #expect(store.mapObservation.snapshot.records.first?.caption == "New text")
     }
 
     @Test
@@ -570,9 +513,7 @@ struct MapEditablePostNotebookTests {
         store.update(entry)
         #expect(store.selectedRecord?.title == entry.title && store.selectedRecord?.placeName.isEmpty == true)
         #expect(!store.deleteNotebookEntry(entry.id))
-        #expect(store.ensureLeadingNotebookDraft() == nil)
-        #expect(store.notebookPagerRecords(allowsAdding: true).isEmpty)
-        #expect(!store.renameNotebookCollection(entry.locationID, to: "Never persisted here"))
+        #expect(store.recordsAtSelectedPlace.map(\.id) == [entry.id])
         store.close()
         #expect(store.records.count == 1 && store.records[0].title == entry.title)
         store.configure(accountID: UUID()) // Cancel any asynchronous transport before cleanup.

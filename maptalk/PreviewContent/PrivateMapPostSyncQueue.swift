@@ -64,6 +64,7 @@ struct PrivateMapPostSyncQueue: Codable {
     var inFlight: Mutation?
     var conflict: String?
     var pendingWholeGroupRecordIDs: Set<UUID> = []
+    var importedProfileLayout: Bool?
     /// User-chosen recovery never declares an uncertain request uncommitted.
     /// Keep its exact snapshot for recovery; it is not automatically replayed.
     var recoveredMutations: [Mutation] = []

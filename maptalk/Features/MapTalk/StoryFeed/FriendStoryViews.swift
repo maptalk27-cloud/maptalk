@@ -116,6 +116,19 @@ struct FriendStoriesRow: View {
     }
 }
 
+/// Scope imports and selection to this page, never to the home map's open draft.
+private struct FeedPostSelection<Content: View>: View {
+    @StateObject private var selection: MapPostStore
+    let content: (MapPostStore) -> Content
+
+    init(record: MapEditablePostRecord, owner: UUID, content: @escaping (MapPostStore) -> Content) {
+        _selection = StateObject(wrappedValue: MapPostStore.layoutSession(owner: owner, records: [record], selected: record.id))
+        self.content = content
+    }
+
+    var body: some View { content(selection) }
+}
+
 /// Reuses the original cards for person stories and the separate Posts feed.
 /// Cards keep ownership of media, comments, author controls and Bubbles.
 struct FriendStoryContentView: View {
@@ -161,6 +174,7 @@ struct FriendStoryContentView: View {
 #endif
     @State private var readyPageIDs: Set<String> = []
     @State private var openedSharedPostID: UUID?
+    @State private var editingPostID: UUID?
     @State private var selectedProfile: UserMapViewModel.Context?
     @State private var isKeyboardVisible = false
     @State private var activeChildPresentations: Set<UUID> = []
@@ -172,7 +186,7 @@ struct FriendStoryContentView: View {
             && selectedProfile == nil && !isKeyboardVisible && activeChildPresentations.isEmpty
     }
     private var canNavigate: Bool {
-        isPlaybackActive && selectedProfile == nil
+        isPlaybackActive && selectedProfile == nil && editingPostID == nil
             && !isKeyboardVisible && activeChildPresentations.isEmpty
     }
 
@@ -193,6 +207,8 @@ struct FriendStoryContentView: View {
 
     var body: some View {
         postPager
+            .scrollDisabled(editingPostID != nil)
+            .interactiveDismissDisabled(editingPostID != nil || isExpanded)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .clipped()
@@ -238,6 +254,7 @@ struct FriendStoryContentView: View {
                 .environment(\.appEnv, environment)
         })
         .onChangeCompat(of: page.id) { _ in
+            editingPostID = nil
             activeChildPresentations.removeAll()
             if openedSharedPostID != page.memoryID { openedSharedPostID = nil }
         }
@@ -539,9 +556,24 @@ struct FriendStoryContentView: View {
     private func content(for candidate: FriendStoryPage) -> some View {
         switch candidate.content {
         case let .reel(real):
-            ExperienceDetailView.postPreview(displayedReel(real), author: pagerUserProvider(candidate.authorID),
-                isExpanded: isExpanded, classic: feedPresentation == .posts, onExpand: onExpand,
-                onJourney: { onJourney($0, candidate) }, journeyProvider: journeyProvider, userProvider: userProvider)
+            let post = displayedReel(real)
+            Group {
+                if feedPresentation == .posts, post.userId == environment.currentUser.id,
+                   let record = MapPostStore.layoutRecord(post, at: post.locationID ?? post.id, owner: post.userId) {
+                    FeedPostSelection(record: record, owner: post.userId) { selection in
+                        MapEditablePostCard(store: selection, isExpanded: isExpanded,
+                            originalProvider: { $0 == post.id ? (post, post.visibility == .privateOnly) : nil },
+                            ownerNotebook: environment.mapPostNotebook, journeyProvider: journeyProvider,
+                            userProvider: userProvider, onOpenBubble: { onJourney($0, candidate) },
+                            onExpand: onExpand, onClose: onClose)
+                            .inFeed(editing: $editingPostID)
+                    }
+                } else {
+                    ExperienceDetailView.postPreview(post, author: pagerUserProvider(candidate.authorID),
+                        isExpanded: isExpanded, classic: feedPresentation == .posts, onExpand: onExpand,
+                        onJourney: { onJourney($0, candidate) }, journeyProvider: journeyProvider, userProvider: userProvider)
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if !candidate.isMediaReady {
                     ProgressView()
