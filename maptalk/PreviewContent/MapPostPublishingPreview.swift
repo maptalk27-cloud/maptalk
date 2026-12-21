@@ -8,15 +8,15 @@ import UIKit
 /// present simulated publication states against the signed-in user's records.
 struct MapPostPublishingPreview: View {
     @StateObject private var sample = PublishingSample()
-    @State private var showsCard = false
-    @State private var detent: PresentationDetent = .fraction(ProfileCardPagingLayout.postFraction)
+    @StateObject private var presentation = MapExperiencePresentation(
+        compactDetent: .fraction(ProfileCardPagingLayout.postFraction), keepsSheetMountedOnSelection: true)
 
     var body: some View {
         Map(initialPosition: .region(PublishingSample.region)) {
             Annotation("Pier 62", coordinate: PublishingSample.coordinate) {
                 Button {
                     guard sample.selectSample() else { return }
-                    openCard()
+                    presentation.presentNewContent()
                 } label: {
                     Image(systemName: "rectangle.stack.fill")
                         .font(.system(size: 17, weight: .medium))
@@ -44,18 +44,14 @@ struct MapPostPublishingPreview: View {
         .task {
             guard !sample.didPrepare else { return }
             await sample.prepare()
-            if !Task.isCancelled, sample.selectSample() { openCard() }
+            if !Task.isCancelled, sample.selectSample() { presentation.presentNewContent() }
         }
-        .sheet(isPresented: $showsCard, onDismiss: sample.store.close) {
-            MapEditablePostCard(store: sample.store, isExpanded: detent == .large,
-                onExpand: { detent = .large }, onClose: { showsCard = false })
-                .mapNotebookSheet(detent: $detent)
+        .mapCardSheet(presentation, onDismiss: sample.store.close) {
+            PostSheet(detent: presentation.nativeDetentSelection()) { sheet in
+                MapEditablePostCard(store: sample.store, sheet: sheet,
+                                    onClose: { presentation.dismiss(preservingDetent: true) })
+            }
         }
-    }
-
-    private func openCard() {
-        detent = .fraction(ProfileCardPagingLayout.postFraction)
-        showsCard = true
     }
 }
 

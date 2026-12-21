@@ -298,7 +298,7 @@ struct PostMapLayer {
         ForEach(layout.stacks + (layout.motion?.outgoing ?? []), id: \.markerKey) { stack in
             Annotation("", coordinate: stack.coordinate, anchor: .bottom) {
                 if let post = covers[stack.id]?() {
-                    let marker = PostPlaceMapMarker(post: post, count: stack.count, isSelected: false, firstMediaOnly: true)
+                    let marker = PostPlaceMapMarker(post: post, count: stack.count, isSelected: false)
                         .postCoverMotion(layout.motion, key: stack.markerKey)
                     Button {
                         guard let camera, camera.distance > 150, stack.bounds.width > 0 || stack.bounds.height > 0 else {

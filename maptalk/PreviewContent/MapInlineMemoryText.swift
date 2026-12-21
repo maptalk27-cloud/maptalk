@@ -141,15 +141,7 @@ struct MapInlineMemoryText: UIViewRepresentable {
     let bubbleBadge: ([UUID], Bool, CGFloat) -> UIImage?
     let onInsert: (NSRange) -> Void
     let onBubble: (Int) -> Void
-    var focus: Binding<Bool>?
-    var textStyle: UIFont.TextStyle = .body
-    var plainAlbumCaption = false
-    var lineLimit: Int?
-    var accessibilityID = "inline-memory.body"
-    var accessibilityName = "Post body"
-    var insertCommandTitle = "Insert Memory"
-    var insertionAllowed = true
-    var onProseTap: (() -> Void)?
+    private let insertCommandTitle = "Insert Memory"
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -176,8 +168,8 @@ struct MapInlineMemoryText: UIViewRepresentable {
         view.textContainer.lineFragmentPadding = 0
         view.adjustsFontForContentSizeCategory = true
         view.delegate = context.coordinator
-        view.accessibilityIdentifier = accessibilityID
-        view.accessibilityLabel = accessibilityName
+        view.accessibilityIdentifier = "inline-memory.body"
+        view.accessibilityLabel = "Post body"
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapBubble(_:)))
         tap.delegate = context.coordinator
@@ -196,29 +188,6 @@ struct MapInlineMemoryText: UIViewRepresentable {
            document == base, coordinator.visible != base { return }
         coordinator.unacknowledgedBase = nil
         if view.isEditable != isEditable { view.isEditable = isEditable }
-        let limit = isEditable ? 0 : (lineLimit ?? 0)
-        if view.textContainer.maximumNumberOfLines != limit {
-            view.textContainer.maximumNumberOfLines = limit
-            view.textContainer.lineBreakMode = limit == 0 ? .byWordWrapping : .byTruncatingTail
-            view.invalidateIntrinsicContentSize()
-        }
-        if let focus, let last = coordinator.focusRequested, last != focus.wrappedValue || (focus.wrappedValue && !view.isFirstResponder) {
-            coordinator.focusRequested = focus.wrappedValue
-            if isEditable, focus.wrappedValue, !view.isFirstResponder {
-                DispatchQueue.main.async { [weak view] in
-                    guard let view, view.window != nil, view.isEditable, focus.wrappedValue else { return }
-                    view.becomeFirstResponder()
-                }
-            } else if view.isFirstResponder, !focus.wrappedValue { view.resignFirstResponder() }
-        } else if let focus, coordinator.focusRequested == nil {
-            coordinator.focusRequested = false
-            if focus.wrappedValue {
-                DispatchQueue.main.async { [weak view] in
-                    guard let view, view.window != nil, view.isEditable, focus.wrappedValue else { return }
-                    view.becomeFirstResponder()
-                }
-            }
-        }
         let labels = document.groups.map(bubbleLabel)
         let changed = coordinator.visible != document
         let modeChanged = coordinator.editing != isEditable
@@ -245,16 +214,8 @@ struct MapInlineMemoryText: UIViewRepresentable {
         coordinator.labels = labels
         coordinator.scheme = scheme
         coordinator.typeSize = dynamicTypeSize
-        let font = UIFont.preferredFont(forTextStyle: textStyle, compatibleWith: view.traitCollection)
-        var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.label]
-        if plainAlbumCaption {
-            // Set the empty editor's base font as well as its attributed runs. UIKit
-            // otherwise has no run to inherit after deleting the final character.
-            view.font = font
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = 2
-            attrs[.paragraphStyle] = paragraph
-        }
+        let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: view.traitCollection)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.label]
         let content = NSMutableAttributedString(string: "")
         for (i, part) in document.text.components(separatedBy: MapInlineMemoryDocument.token).enumerated() {
             if i > 0 {
@@ -289,7 +250,7 @@ struct MapInlineMemoryText: UIViewRepresentable {
         let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         // Give the empty prompt a real text-view hit area, not padding around
         // an otherwise tiny tappable view. Keep reader and populated sizes.
-        let minimum: CGFloat = isEditable && (plainAlbumCaption || document.text.isEmpty) ? 44 : 32
+        let minimum: CGFloat = isEditable && document.text.isEmpty ? 44 : 32
         return CGSize(width: width, height: max(minimum, ceil(size.height)))
     }
 
@@ -300,20 +261,13 @@ struct MapInlineMemoryText: UIViewRepresentable {
         var scheme: ColorScheme?
         var typeSize: DynamicTypeSize?
         var editing: Bool?
-        var focusRequested: Bool?
         var writingToStore = false
         var unacknowledgedBase: MapInlineMemoryDocument?
         var pending: (document: MapInlineMemoryDocument, offset: Int, focused: Bool)?
         init(_ parent: MapInlineMemoryText) { self.parent = parent }
 
-        func textViewDidBeginEditing(_ textView: UITextView) {
-            focusRequested = true
-            if let focus = parent.focus, !focus.wrappedValue { focus.wrappedValue = true }
-        }
         func textViewDidEndEditing(_ textView: UITextView) {
             unacknowledgedBase = nil
-            focusRequested = false
-            if let focus = parent.focus, focus.wrappedValue { focus.wrappedValue = false }
         }
 
         func textViewDidChange(_ textView: UITextView) {
@@ -364,7 +318,7 @@ struct MapInlineMemoryText: UIViewRepresentable {
 
         func textView(_ textView: UITextView, editMenuForTextIn range: NSRange,
                       suggestedActions: [UIMenuElement]) -> UIMenu? {
-            guard parent.isEditable, parent.insertionAllowed else { return nil }
+            guard parent.isEditable else { return nil }
             let action = UIAction(title: parent.insertCommandTitle, image: UIImage(systemName: "bubble.left")) {
                 [weak self, weak textView] _ in
                 guard let self, let textView else { return }
@@ -381,7 +335,7 @@ struct MapInlineMemoryText: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard let view = gestureRecognizer.view as? UITextView else { return false }
-            return (!parent.isEditable && parent.onProseTap != nil) || groupIndex(at: touch.location(in: view), in: view) != nil
+            return groupIndex(at: touch.location(in: view), in: view) != nil
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -390,7 +344,6 @@ struct MapInlineMemoryText: UIViewRepresentable {
         @objc func tapBubble(_ tap: UITapGestureRecognizer) {
             guard let view = tap.view as? UITextView else { return }
             if let i = groupIndex(at: tap.location(in: view), in: view) { parent.onBubble(i) }
-            else if !parent.isEditable { parent.onProseTap?() }
         }
 
         private func groupIndex(at point: CGPoint, in view: UITextView) -> Int? {
@@ -412,7 +365,7 @@ struct MapInlineMemoryText: UIViewRepresentable {
 
         func updateAccessibility(_ view: UITextView) {
             var actions: [UIAccessibilityCustomAction] = []
-            if parent.isEditable, parent.insertionAllowed {
+            if parent.isEditable {
                 actions.append(UIAccessibilityCustomAction(name: parent.insertCommandTitle) { [weak self, weak view] _ in
                     guard let self, let view else { return false }
                     self.requestInsertion(view.selectedRange, view: view)

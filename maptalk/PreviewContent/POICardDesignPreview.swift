@@ -512,7 +512,7 @@ struct POICardDesignPreview: View {
         return FriendStoryContentView(group: group, page: current,
             pageIndex: group.pages.firstIndex(where: { $0.id == current.id }) ?? 0,
             pagerPages: pages, pagerUserProvider: originalUserProvider,
-            selectedPageID: selection, viewedKeys: [], isExpanded: isExpanded,
+            selectedPageID: selection, viewedKeys: [], detent: presentation.poi.nativeDetentSelection(),
             isPlaybackActive: presentation.isPresented && friendPlaceDetail == nil
                 && !interactionPresentation.pausesPlayback,
             onPreviousPage: { sliceIndex = max(0, sliceIndex - 1) },

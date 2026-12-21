@@ -111,7 +111,7 @@ struct MapOverlays: MapContent {
                 let marker = { () -> AnyView in
                     if useTimelineStyle {
                         return AnyView(
-                            UserMapMarker(category: rated.poi.category)
+                            UserMapMarker(category: rated.poi.category, highlighted: isSelected || isUnseen)
                                 .frame(width: 24, height: 26)
                         )
                     } else if displayMode == .content {
@@ -187,7 +187,7 @@ private struct POIContentMapMarker: View {
                 unreadShadowRadius: 4
             )
 
-            UserMapMarker(category: category)
+            UserMapMarker(category: category, highlighted: isSelected || isUnseen)
                 .frame(width: innerFrameSize, height: innerFrameSize)
         }
         .frame(width: outerSize + 8, height: outerSize + 8)

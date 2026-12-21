@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 private struct ProfileTimelineSlider: View {
@@ -88,42 +89,34 @@ private struct ProfileTimelineSlider: View {
 
 /// Calendar buckets use the same visit-local days as the archive. A half-open
 /// range keeps the two handles distinct even when just one day is selected.
-private struct ProfileTimeline {
-    struct Group: Hashable {
-        let city: String
+private final class ProfileTimeline: ObservableObject {
+    struct Sample {
+        let id: String
         let kind: ProfileKind
+        let day: Int?
     }
     let boundaries: [Date]
     let counts: [Int]
-    let cities: [String]
-    let dated: [Group: [Int: Int]]
-    let undated: [Group: Int]
+    let samples: [Sample]
+    let tree: ProfilePlaceTree
     var all: Range<Int> { counts.indices }
 
     init(entries: [ProfileEntry], calendar: Calendar = .current) {
-        let samples = entries.map { entry in
-            (Group(city: ProfileFilterState.city(entry), kind: entry.kind),
-             entry.date == .distantPast ? nil : ProfileFilterState.calendarDay(entry))
-        }
-        let dates = samples.compactMap { $0.1 }
+        tree = ProfilePlaceTree(entries: entries, regions: CityResolver.shared.regions)
+        let days = entries.map { $0.date == .distantPast ? nil : ProfileFilterState.calendarDay($0) }
+        let dates = days.compactMap { $0 }
         let first = dates.min() ?? .now
         let last = dates.max() ?? first
         let origin = calendar.startOfDay(for: first)
         let length = dates.isEmpty ? 0 : 1 + (calendar.dateComponents([.day], from: origin, to: last).day ?? 0)
         boundaries = (0...length).map { calendar.date(byAdding: .day, value: $0, to: origin) ?? origin }
         var totals = Array(repeating: 0, count: length)
-        var dated: [Group: [Int: Int]] = [:]
-        var undated: [Group: Int] = [:]
-        for (group, date) in samples {
-            guard let date else { undated[group, default: 0] += 1; continue }
-            let index = calendar.dateComponents([.day], from: origin, to: date).day ?? 0
-            totals[index] += 1
-            dated[group, default: [:]][index, default: 0] += 1
+        samples = zip(entries, days).map { entry, date in
+            let day = date.map { calendar.dateComponents([.day], from: origin, to: $0).day ?? 0 }
+            if let day { totals[day] += 1 }
+            return Sample(id: entry.id, kind: entry.kind, day: day)
         }
         counts = totals
-        self.dated = dated
-        self.undated = undated
-        cities = Set(samples.map { $0.0.city }).sorted()
     }
 
     func selection(for filters: ProfileFilterState) -> Range<Int> {
@@ -145,59 +138,52 @@ private struct ProfileTimeline {
 struct ProfileRangeFilterSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Binding private var filters: ProfileFilterState
-    @State private var selectedCities: Set<String>
+    static let detents: Set<PresentationDetent> = [.height(480), .large]
+    static let mapDetents: Set<PresentationDetent> = [.height(558), .large]
+
+    @State private var draft: ProfileFilterState
     @State private var selectedLayers: Set<ProfileKind>
     private let layers: Binding<Set<ProfileKind>>?
     @State private var selection: Range<Int>?
-    private let timeline: ProfileTimeline
+    @State private var query = ""
+    @State private var expanded: Set<Int> = []
+    @FocusState private var searching: Bool
+    @StateObject private var timeline: ProfileTimeline
 
     init(entries: [ProfileEntry], filters: Binding<ProfileFilterState>,
          layers: Binding<Set<ProfileKind>>? = nil) {
-        let data = ProfileTimeline(entries: entries)
-        timeline = data
+        _timeline = StateObject(wrappedValue: ProfileTimeline(entries: entries))
         _filters = filters
         self.layers = layers
         _selectedLayers = State(initialValue: layers?.wrappedValue ?? Set(ProfileKind.allCases))
-        _selectedCities = State(initialValue: filters.wrappedValue.cities)
-        _selection = State(initialValue: filters.wrappedValue.dates != nil
-            ? data.selection(for: filters.wrappedValue) : nil)
+        _draft = State(initialValue: filters.wrappedValue)
     }
 
-    private var range: Range<Int> {
-        guard let selection, selection.upperBound <= timeline.counts.count else { return timeline.all }
-        return selection
-    }
-
-    private func includes(_ group: ProfileTimeline.Group) -> Bool {
-        selectedLayers.contains(group.kind) && (selectedCities.isEmpty || selectedCities.contains(group.city))
-    }
-
+    private var range: Range<Int> { selection ?? timeline.all }
+    private var selectedIDs: Set<String> { draft.placeRecordIDs }
     private var allLayers: Bool { selectedLayers.count == ProfileKind.allCases.count }
 
-    private var histogram: [Int] {
-        guard !selectedCities.isEmpty || !allLayers else { return timeline.counts }
-        return timeline.dated.reduce(into: Array(repeating: 0, count: timeline.counts.count)) { bins, item in
-            guard includes(item.key) else { return }
-            for (index, count) in item.value { bins[index] += count }
-        }
-    }
-
     var body: some View {
-        let bins = histogram
-        let undated = timeline.undated.reduce(0) { count, item in
-            count + (includes(item.key) ? item.value : 0)
-        }
-        let total = bins[range].reduce(0, +) + (range == timeline.all ? undated : 0)
-        VStack(alignment: .leading, spacing: 18) {
+        let scope = timeline.samples.filter { selectedLayers.contains($0.kind) }
+        let eligible = Set(scope.compactMap { item in
+            (item.day.map(range.contains) ?? (range == timeline.all)) ? item.id : nil
+        })
+        let bins = selectedIDs.isEmpty && allLayers ? timeline.counts :
+            scope.reduce(into: Array(repeating: 0, count: timeline.counts.count)) { bins, sample in
+                if let day = sample.day, selectedIDs.isEmpty || selectedIDs.contains(sample.id) { bins[day] += 1 }
+            }
+        let total = selectedIDs.isEmpty ? eligible.count : eligible.intersection(selectedIDs).count
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(layers != nil ? "Type" : (bins.isEmpty ? "Where" : "When")).font(.headline)
                 Spacer()
                 Button("Reset") {
                     selectedLayers = Set(ProfileKind.allCases)
-                    selectedCities = []; selection = nil
+                    draft = .init(); selection = nil
+                    query = ""; expanded = []; searching = false
                 }
                     .font(.subheadline)
-                    .disabled(allLayers && selectedCities.isEmpty && range == timeline.all)
+                    .disabled(allLayers && selectedIDs.isEmpty && range == timeline.all && query.isEmpty)
             }
             if layers != nil {
                 HStack(spacing: 8) {
@@ -223,37 +209,29 @@ struct ProfileRangeFilterSheet: View {
                 }
                 Text("Where").font(.headline)
             }
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 8)], spacing: 8) {
-                    cityButton("All", selected: selectedCities.isEmpty) { selectedCities = [] }
-                    ForEach(timeline.cities, id: \.self) { city in
-                        cityButton(city, selected: selectedCities.contains(city)) {
-                            if !selectedCities.insert(city).inserted { selectedCities.remove(city) }
-                        }
-                    }
-                }
-            }
-            Button {
-                var result = ProfileFilterState()
-                result.cities = selectedCities
-                if range != timeline.all {
-                    result.dates = timeline.boundaries[range.lowerBound]..<timeline.boundaries[range.upperBound]
-                }
-                filters = result
-                layers?.wrappedValue = selectedLayers
-                dismiss()
-            } label: {
+            placePicker(eligible: eligible)
+            Button { dismiss() } label: {
                 Text(total == 1 ? "Show 1 result" : "Show \(total) results")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity, minHeight: 46)
-                    .foregroundStyle(.white)
-                    .background(Color.black, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .foregroundStyle(Color(.systemBackground))
+                    .background(Color.primary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 22)
         .padding(.top, 28)
         .padding(.bottom, 12)
+        .onAppear {
+            if filters.dates != nil { selection = timeline.selection(for: filters) }
+        }
+        .onDisappear {
+            var result = draft
+            result.dates = range == timeline.all ? nil :
+                timeline.boundaries[range.lowerBound]..<timeline.boundaries[range.upperBound]
+            if filters != result { filters = result }
+            if let layers, layers.wrappedValue != selectedLayers { layers.wrappedValue = selectedLayers }
+        }
     }
 
     private func typeButton(_ kind: ProfileKind, _ title: LocalizedStringKey) -> some View {
@@ -278,15 +256,93 @@ struct ProfileRangeFilterSheet: View {
         .accessibilityIdentifier("profile-c.map.layer." + kind.rawValue)
     }
 
-    private func cityButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(verbatim: title).font(.subheadline).lineLimit(1).minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity, minHeight: 38)
-                .foregroundStyle(selected ? Color.primary : .secondary)
-                .background(Color.primary.opacity(selected ? 0.1 : 0.035), in: Capsule())
-                .overlay { if selected { Capsule().strokeBorder(.primary.opacity(0.45)) } }
+    private func placePicker(eligible: Set<String>) -> some View {
+        let rows = timeline.tree.rows(query: query, expanded: expanded)
+        let isSearch = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(spacing: 4) {
+            HStack(spacing: 9) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Search countries, regions or cities", text: $query)
+                    .textFieldStyle(.plain).font(.callout)
+                    .autocorrectionDisabled().submitLabel(.search)
+                    .focused($searching).onSubmit { searching = false }
+                    .accessibilityIdentifier("profile.filter.search")
+                if !query.isEmpty {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Clear search")
+                }
+            }
+            .padding(.leading, 13).padding(.trailing, query.isEmpty ? 12 : 0)
+            .frame(height: 44)
+            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(rows) { row in
+                        placeRow(row, eligible: eligible, isSearch: isSearch)
+                    }
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .id(isSearch)
+            .overlay {
+                if rows.isEmpty {
+                    Text(isSearch ? "No matching regions or cities" : "No regions or cities yet")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func placeRow(_ row: ProfilePlaceTree.Row, eligible: Set<String>, isSearch: Bool) -> some View {
+        let node = timeline.tree.nodes[row.id]
+        let all = node.records.isSubset(of: selectedIDs)
+        let partial = !all && !selectedIDs.isDisjoint(with: node.records)
+        let opens = !isSearch && !node.children.isEmpty
+        let open = expanded.contains(node.id)
+        let count = node.records.intersection(eligible).count
+        func toggle() { draft.toggle(node, in: timeline.tree) }
+        return HStack(spacing: 0) {
+            Button(action: toggle) {
+                Image(systemName: all ? "checkmark.circle.fill" : partial ? "minus.circle.fill" : "circle")
+                    .font(.system(size: 20, weight: .regular))
+                    .foregroundStyle(all || partial ? Color.primary : Color(.tertiaryLabel))
+                    .frame(width: 44, height: 46).contentShape(Rectangle())
+            }
+            .accessibilityLabel(node.title)
+            .accessibilityValue(all ? "Selected" : partial ? "Partially selected" : "Not selected")
+            .accessibilityAddTraits(all ? .isSelected : [])
+            Button {
+                if opens {
+                    withAnimation(.easeInOut(duration: 0.19)) {
+                        if !expanded.insert(node.id).inserted { expanded.remove(node.id) }
+                    }
+                } else { toggle() }
+            } label: {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: node.title).font(.body.weight(row.depth == 0 ? .medium : .regular))
+                            .lineLimit(2).multilineTextAlignment(.leading)
+                        if isSearch && !node.context.isEmpty {
+                            Text(verbatim: node.context).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Text(count, format: .number).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                    if !isSearch {
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary).rotationEffect(.degrees(open ? 90 : 0))
+                            .opacity(opens ? 1 : 0).frame(width: 14)
+                    }
+                }
+                .padding(.vertical, 5).frame(minHeight: 46).contentShape(Rectangle())
+            }
+            .accessibilityHint(opens ? (open ? "Collapse" : "Expand") : "Toggle selection")
+        }
+        .padding(.leading, CGFloat(row.depth) * 17)
+        .transition(.opacity)
     }
 }

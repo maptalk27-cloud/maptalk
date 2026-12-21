@@ -8,10 +8,10 @@ struct UserProfileView: View {
     @ObservedObject var viewModel: UserMapViewModel
     let personalArchive: PersonalArchive
     @State private var explainingFriendPreview = false
-    @State private var ownerHeaderOffscreen = false
+    @State private var summaryHeight: CGFloat = 0
     @State private var archiveHeaderHeight = ProfileArchiveLayout.tabHeight
     @State private var archivePage: ProfileKind? = .post
-    @State private var pageProgress: CGFloat = 0
+    @State private var motion = ArchiveMotion()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     struct PersonalArchive {
@@ -84,103 +84,132 @@ struct UserProfileView: View {
         .accessibilityIdentifier("profile.settings")
     }
 
-    private enum ArchiveAnchor { case start }
+    // Keep the three native scroll positions alive. Only the indicator reads
+    // fractional horizontal progress; list layout never depends on it.
+    @Observable fileprivate final class ArchiveMotion {
+        var progress: CGFloat = 0
+        let pages = ProfileKind.allCases.map { Page($0) }
+
+        @Observable final class Page: Identifiable {
+            let id: ProfileKind
+            var position = ScrollPosition()
+            @ObservationIgnored var y: CGFloat = 0
+
+            init(_ id: ProfileKind) { self.id = id }
+        }
+
+        func align(to current: ProfileKind, header: CGFloat) {
+            guard let active = pages.first(where: { $0.id == current }) else { return }
+            let collapse = min(header, max(0, active.y))
+            for page in pages where page !== active {
+                // Keep a deeper list's place if both headers are already pinned.
+                if min(header, page.y) != collapse { page.position.scrollTo(y: collapse) }
+            }
+        }
+    }
 
     private func ownerArchiveScroll(_ profile: PersonalArchive) -> some View {
-        GeometryReader { viewport in
-            ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Spacer()
-                                settingsButton
-                            }
-                            .padding(.horizontal, 20)
-                            profileSummary(profile).padding(.horizontal, 24)
-                        }
-                        .padding(.top, 8)
-                        .padding(.bottom, 23)
-                        .onScrollVisibilityChange(threshold: 0.01) { ownerHeaderOffscreen = !$0 }
-                        // Anchor the natural start, not the floating position of a pinned header.
-                        Color.clear.frame(height: 1).id(ArchiveAnchor.start).accessibilityHidden(true)
-                        Section {
-                            archivePager(profile, proxy: proxy, height: viewport.size.height)
-                        } header: {
-                            profileTabs(profile) { resetArchiveScroll(proxy) }
-                                .padding(.horizontal, 24)
-                                .frame(maxWidth: .infinity)
-                                .background { Color(.systemBackground) }
-                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { archiveHeaderHeight = $0 }
-                        }
+        let kinds = ProfileKind.allCases
+        let selection = profile.section
+        return GeometryReader { viewport in
+            ScrollView(.horizontal) {
+                HStack(spacing: 0) {
+                    ForEach(motion.pages) { page in
+                        archiveColumn(profile, page: page, size: viewport.size)
+                            .frame(width: viewport.size.width, height: viewport.size.height)
+                            .zIndex(selection.wrappedValue == page.id ? 1 : 0)
+                            .id(page.id)
                     }
                 }
-                .refreshable { await viewModel.refreshFromBackend() }
+                .scrollTargetLayout()
+            }
+            .scrollIndicators(.hidden)
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $archivePage, anchor: .leading)
+            .onAppear { archivePage = selection.wrappedValue }
+            .onScrollGeometryChange(for: CGFloat.self) { scroll in
+                let x = scroll.contentOffset.x + scroll.contentInsets.leading
+                return min(CGFloat(kinds.count - 1), max(0, x / max(1, scroll.containerSize.width)))
+            } action: { _, progress in
+                motion.progress = progress
+            }
+            .onScrollPhaseChange { _, phase, context in
+                if phase == .interacting { motion.align(to: selection.wrappedValue, header: summaryHeight) }
+                guard phase == .idle, context.geometry.containerSize.width > 0 else { return }
+                let geometry = context.geometry
+                let index = Int(((geometry.contentOffset.x + geometry.contentInsets.leading) / geometry.containerSize.width).rounded())
+                guard kinds.indices.contains(index), kinds[index] != selection.wrappedValue else { return }
+                selection.wrappedValue = kinds[index]
             }
         }
         .clipped()
         .coordinateSpace(name: ProfileArchiveLayout.viewport)
-        // This is in front of the scroll view, not a background behind its rows.
-        // Only the paint extends above the viewport; the system owns the status icons.
-        .overlay(alignment: .top) {
-            Color.clear.frame(height: 1)
-                .background(.background, ignoresSafeAreaEdges: .top)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
         .background(Color(.systemBackground))
     }
 
-    private func resetArchiveScroll(_ proxy: ScrollViewProxy) {
-        if ownerHeaderOffscreen { proxy.scrollTo(ArchiveAnchor.start, anchor: .top) }
+    private func archiveColumn(_ profile: PersonalArchive, page: ArchiveMotion.Page, size: CGSize) -> some View {
+        @Bindable var page = page
+        let active = profile.section.wrappedValue == page.id
+        let header = summaryHeight
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                profile.archive(proxy, page.id)
+                    .environment(\.profilePinnedArchiveHeight, archiveHeaderHeight)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 12)
+                    .padding(.bottom, 40)
+                    .frame(maxWidth: .infinity, minHeight: max(0, size.height - archiveHeaderHeight), alignment: .topLeading)
+                    .padding(.top, header + archiveHeaderHeight)
+                    .overlay(alignment: .top) {
+                        if active {
+                            // Stay in the native scroll surface so a drag starting
+                            // on the header also scrolls. Pin only the tab strip.
+                            archiveHeader(profile, page: page)
+                                .visualEffect { effect, geometry in
+                                    let frame = geometry.frame(in: .named(ProfileArchiveLayout.viewport))
+                                    return effect.offset(x: -frame.minX, y: max(0, -frame.minY - header))
+                                }
+                        }
+                    }
+            }
+            .scrollClipDisabled()
+            .scrollPosition($page.position)
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top }
+                action: { _, y in page.y = y }
+            .refreshable { await viewModel.refreshFromBackend() }
+        }
+        .accessibilityHidden(!active)
+        .allowsHitTesting(active)
     }
 
-    private func archivePager(_ profile: PersonalArchive, proxy: ScrollViewProxy, height: CGFloat) -> some View {
-        let minimum = max(0, height - archiveHeaderHeight)
-        let kinds = ProfileKind.allCases
-        let header = archiveHeaderHeight
-        return ScrollView(.horizontal) {
-            HStack(alignment: .top, spacing: 0) {
-                ForEach(kinds, id: \.self) { kind in
-                    let active = profile.section.wrappedValue == kind
-                    profile.archive(proxy, kind)
-                        .environment(\.profilePinnedArchiveHeight, archiveHeaderHeight)
-                        .padding(.horizontal, 24)
-                        .padding(.top, 12)
-                        .padding(.bottom, 40)
-                        .containerRelativeFrame(.horizontal)
-                        .frame(minHeight: minimum, alignment: .topLeading)
-                        // Only the selected list determines the outer scroll range.
-                        .frame(height: active ? nil : minimum, alignment: .topLeading)
-                        .visualEffect { effect, geometry in
-                            let top = geometry.frame(in: .named(ProfileArchiveLayout.viewport)).minY
-                            return effect.offset(y: active ? 0 : max(0, header - top))
-                        }
-                        .accessibilityHidden(!active)
-                        .allowsHitTesting(active)
-                        .id(kind)
+    private func archiveHeader(_ profile: PersonalArchive, page: ArchiveMotion.Page) -> some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Spacer()
+                    settingsButton
+                }
+                .padding(.horizontal, 20)
+                profileSummary(profile).padding(.horizontal, 24)
+            }
+            .padding(.top, 8)
+            .padding(.bottom, 24)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { summaryHeight = $0 }
+            VStack(spacing: 0) {
+                profileTabs(profile)
+                if let bar = profile.filterBar {
+                    ProfileFilterChips(filters: bar.$state)
                 }
             }
-            .scrollTargetLayout()
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { archiveHeaderHeight = $0 }
+                .onChange(of: profile.filterBar?.state) { _, _ in
+                    if page.y > summaryHeight { page.position.scrollTo(y: summaryHeight) }
+                }
         }
-        .scrollIndicators(.hidden)
-        .scrollTargetBehavior(.paging)
-        .scrollPosition(id: $archivePage, anchor: .leading)
-        .onAppear { archivePage = profile.section.wrappedValue }
-        .onScrollGeometryChange(for: CGFloat.self) { scroll in
-            let x = scroll.contentOffset.x + scroll.contentInsets.leading
-            return min(CGFloat(kinds.count - 1), max(0, x / max(1, scroll.containerSize.width)))
-        } action: { _, progress in
-            pageProgress = progress
-        }
-        .onScrollPhaseChange { _, phase, context in
-            guard phase == .idle, context.geometry.containerSize.width > 0 else { return }
-            let geometry = context.geometry
-            let index = Int(((geometry.contentOffset.x + geometry.contentInsets.leading) / geometry.containerSize.width).rounded())
-            guard kinds.indices.contains(index), kinds[index] != profile.section.wrappedValue else { return }
-            resetArchiveScroll(proxy)
-            profile.section.wrappedValue = kinds[index]
-        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(Color(.systemBackground))
     }
 
     private func profileToolIcon(_ symbol: String) -> some View {
@@ -230,7 +259,7 @@ struct UserProfileView: View {
         }
     }
 
-    private func profileTabs(_ profile: PersonalArchive, beforeSwitch: @escaping () -> Void) -> some View {
+    private func profileTabs(_ profile: PersonalArchive) -> some View {
         let selection = profile.section
         return HStack(spacing: 0) {
             HStack(spacing: 0) {
@@ -243,7 +272,7 @@ struct UserProfileView: View {
                     let selected = selection.wrappedValue == kind
                     Button {
                         guard !selected else { return }
-                        beforeSwitch()
+                        motion.align(to: selection.wrappedValue, header: summaryHeight)
                         selection.wrappedValue = kind
                         withAnimation(reduceMotion ? nil : .smooth(duration: 0.3)) { archivePage = kind }
                     } label: {
@@ -273,13 +302,12 @@ struct UserProfileView: View {
                     let step = geometry.size.width / CGFloat(ProfileKind.allCases.count)
                     Capsule().fill(.primary.opacity(0.72))
                         .frame(width: 24, height: 1.5)
-                        .position(x: (pageProgress + 0.5) * step, y: 0.75)
+                        .position(x: (motion.progress + 0.5) * step, y: 0.75)
                 }
                 .frame(height: 1.5)
                 .allowsHitTesting(false)
             }
             profile.filterBar
-                .onChange(of: profile.filterBar?.state) { _, _ in beforeSwitch() }
         }
     }
 

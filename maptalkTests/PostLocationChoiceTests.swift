@@ -371,6 +371,30 @@ struct PostLocationChoiceTests {
     }
 
     @Test
+    func territoryUnionsWholeDisksIncludingInsideCentersAndBridges() throws {
+        let cache = MapPostPinCoverageCache()
+        func paint(_ distances: [Double]) {
+            let places = distances.map {
+                ratedPlace(at: point(north: $0), checkIns: [.init(userId: ownerID)])
+            }
+            cache.update(library: .init(ownPosts: [], visitedPlaces: places, currentUserID: ownerID), origin: nil)
+        }
+        paint([10_000, 22_000])
+        #expect(cache.polygons.count == 2)
+        // A point 4 km from the first center reaches across the gap despite being inside.
+        paint([10_000, 22_000, 14_000])
+        let merged = try #require(cache.polygons.first?.polygon.boundingMapRect)
+        #expect(cache.polygons.count == 1)
+        #expect(merged.contains(MKMapPoint(point(north: 5_200))))
+        #expect(merged.contains(MKMapPoint(point(north: 26_800))))
+        paint([14_000, 10_000, 14_000, 22_000])
+        #expect(cache.polygons.count == 1)
+        let repeated = try #require(cache.polygons.first?.polygon.boundingMapRect)
+        #expect(abs(repeated.minY - merged.minY) < 0.01)
+        #expect(abs(repeated.maxY - merged.maxY) < 0.01)
+    }
+
+    @Test
     func mapPlacementPaintsOwnedVisitsAndGPSButNotAnOldPost() {
         let visited = point(north: 25_000)
         let postOnly = point(north: 50_000)
@@ -389,6 +413,15 @@ struct PostLocationChoiceTests {
         cache.update(library: library, origin: nil)
         #expect(isPainted(visited))
         #expect(!isPainted(origin.coordinate))
+        let extended = MapTalkPostLocationLibrary(ownPosts: [], visitedPlaces: [
+            ratedPlace(at: visited, checkIns: [.init(userId: ownerID)]),
+            ratedPlace(at: point(north: 29_000), checkIns: [.init(userId: ownerID)])
+        ], currentUserID: ownerID)
+        #expect(!isPainted(point(north: 32_000)))
+        cache.update(library: extended, origin: nil)
+        #expect(isPainted(point(north: 20_200)))
+        #expect(isPainted(point(north: 32_000)))
+        #expect(!isPainted(point(north: 34_200)))
         cache.update(library: library, origin: origin)
         #expect(isPainted(visited))
         #expect(isPainted(point(north: 4_800)))

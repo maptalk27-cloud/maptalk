@@ -1,8 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Home owns one native presentation. Its two feeds replace content inside
-/// that controller; they do not replace the controller or its detent IDs.
+/// Home's POI and person stories retain the native zoom transition.
 struct HomeCardNativePresenter: UIViewControllerRepresentable {
     @ObservedObject var presentation: MapTalkCardPresentation
     let compactFraction: CGFloat
@@ -376,14 +375,8 @@ struct HomeCardNativePresenter: UIViewControllerRepresentable {
                 presentation.nativePresentationChanged(false)
             }
             onDismiss()
-            // A tap received while closing is handled at the native completion,
-            // not by a delay or a second simultaneous modal presentation.
-            if !isDetached {
-                // A resumed selection publishes fresh SwiftUI content. Its
-                // update supplies the new root/size/source together; don't
-                // present the previous cached root under the new identity.
-                if !presentation.resumePendingPresentation() { synchronize() }
-            }
+            // didDismiss resumes queued selections. The next SwiftUI update
+            // supplies the new host and content; never re-present the old root.
         }
 
         func detach() {

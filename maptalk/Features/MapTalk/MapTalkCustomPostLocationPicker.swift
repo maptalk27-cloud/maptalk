@@ -317,7 +317,7 @@ private struct PostLocationRegionSheet: View {
     let regions: [PostLocationRegion]
     let onJump: (PostLocationRegion) -> Void
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var names = PostLocationRegionNameResolver.shared
+    private let names = CityResolver.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -332,7 +332,7 @@ private struct PostLocationRegionSheet: View {
                                     .font(.system(size: 19, weight: .regular))
                                     .foregroundStyle(Color(red: 0.17, green: 0.49, blue: 0.38))
                                     .frame(width: 28)
-                                Text(names.title(for: region))
+                                Text(names.name(at: region.coordinate) ?? region.fallbackTitle)
                                     .font(.system(size: 16, weight: .medium))
                                     .foregroundStyle(.black)
                                 Spacer(minLength: 8)
@@ -345,7 +345,7 @@ private struct PostLocationRegionSheet: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("maptalk.post.region.\(region.id)")
-                        .onAppear { names.resolve(region) }
+                        .onAppear { names.resolve(region.coordinate) }
                         PublishLocationDivider()
                     }
                 }

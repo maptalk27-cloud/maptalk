@@ -60,13 +60,7 @@ final class MapPostInlineAuthorUITests: XCTestCase {
         nav.buttons["Cancel"].tap()
         app.buttons["map-journey-exit"].tap()
         XCTAssertTrue(edit.waitForExistence(timeout: 5))
-        let preview = app.buttons["maptalk.editable-post.done-editing"].firstMatch
-        XCTAssertTrue(preview.isEnabled, "The Bubble is content; a caption is not required.")
-        preview.tap()
-        let backToEditing = app.buttons["maptalk.editable-post.edit-toggle"].firstMatch
-        XCTAssertTrue(backToEditing.waitForExistence(timeout: 5))
-        backToEditing.tap()
-        XCTAssertTrue(edit.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["maptalk.editable-post.publication"].firstMatch.isEnabled)
     }
 
     @MainActor
@@ -75,11 +69,10 @@ final class MapPostInlineAuthorUITests: XCTestCase {
         let app = openNewEmptyNotebookPost()
         defer { app.terminate() }
 
-        let caption = app.textViews["maptalk.editable-post.caption"].firstMatch
+        let caption = app.descendants(matching: .any)["maptalk.editable-post.caption"].firstMatch
         let title = app.textFields["maptalk.editable-post.title"].firstMatch
         XCTAssertTrue(caption.waitForExistence(timeout: 5))
-        // Physical tap on the placeholder, not element.typeText (which may choose a focus target).
-        caption.coordinate(withNormalizedOffset: .zero).withOffset(.init(dx: 25, dy: 13)).tap()
+        caption.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4), "A single tap must open the keyboard.")
         app.typeText("Quiet morning")
         XCTAssertEqual(caption.value as? String, "Quiet morning")
@@ -91,11 +84,9 @@ final class MapPostInlineAuthorUITests: XCTestCase {
         XCTAssertEqual(caption.value as? String, "Quiet morning here")
         XCTAssertEqual(title.value as? String, "Lanai")
 
-        app.buttons["maptalk.editable-post.done-editing"].firstMatch.tap()
-        let edit = app.buttons["maptalk.editable-post.edit-toggle"].firstMatch
-        XCTAssertTrue(edit.waitForExistence(timeout: 5))
-        edit.tap()
-        XCTAssertTrue(caption.waitForExistence(timeout: 5))
+        let grip = app.buttons["Sheet Grabber"].firstMatch
+        grip.swipeDown()
+        XCTAssertTrue(caption.waitForExistence(timeout: 4))
         XCTAssertEqual(caption.value as? String, "Quiet morning here")
     }
 

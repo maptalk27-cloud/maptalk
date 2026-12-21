@@ -218,7 +218,7 @@ struct MyMapMapDestination: View {
     }
 
     private func poiMarker(_ category: POICategory, focused: Bool) -> some View {
-        UserMapMarker(category: category)
+        UserMapMarker(category: category, highlighted: focused)
             .scaleEffect(focused ? 1.28 : 1)
             .shadow(color: focused ? Color.black.opacity(0.3) : .clear, radius: 7, y: 3)
     }

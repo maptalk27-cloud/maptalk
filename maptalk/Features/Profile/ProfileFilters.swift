@@ -1,16 +1,44 @@
 import SwiftUI
 
 struct ProfileFilterState: Equatable {
-    var cities: Set<String> = []
+    struct Place: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let records: Set<String>
+    }
+
+    var places: [Place] = [] {
+        didSet { placeRecordIDs = places.reduce(into: []) { $0.formUnion($1.records) } }
+    }
+    private(set) var placeRecordIDs: Set<String> = []
     var dates: Range<Date>?
-    var hasConstraints: Bool { dates != nil || !cities.isEmpty }
+    var hasConstraints: Bool { dates != nil || !placeRecordIDs.isEmpty }
+
+    mutating func toggle(_ node: ProfilePlaceTree.Node, in tree: ProfilePlaceTree) {
+        let removing = node.records.isSubset(of: placeRecordIDs)
+        var next = places.filter { $0.records.isDisjoint(with: node.records) }
+        if removing {
+            // Deselecting a city within a selected region keeps its siblings.
+            for place in places where !place.records.isDisjoint(with: node.records) {
+                var rest = place.records.subtracting(node.records)
+                for child in tree.nodes where !rest.isEmpty && child.records.isSubset(of: rest) {
+                    next.append(child.selection)
+                    rest.subtract(child.records)
+                }
+                if !rest.isEmpty { next.append(Place(id: place.id, title: place.title, records: rest)) }
+            }
+        } else {
+            next.append(node.selection)
+        }
+        places = next
+    }
 
     func filtered(entries: [ProfileEntry], section: ProfileKind?) -> [ProfileEntry] {
         if section == nil && !hasConstraints { return entries }
         return entries.filter { entry in
             if let section, entry.kind != section { return false }
             if let dates, entry.date == .distantPast || !dates.contains(Self.calendarDay(entry)) { return false }
-            return cities.isEmpty || cities.contains(Self.city(entry))
+            return placeRecordIDs.isEmpty || placeRecordIDs.contains(entry.id)
         }
     }
 
@@ -22,12 +50,55 @@ struct ProfileFilterState: Equatable {
         calendar.timeZone = .current
         return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12)) ?? entry.date
     }
+}
 
-    static func city(_ entry: ProfileEntry) -> String {
-        let id = entry.post?.id ?? entry.poi?.poi.id ?? entry.placeID.flatMap(UUID.init(uuidString:))
-        if let id, let label = PreviewData.locationLabel(for: id), let city = UserMapCity.city(from: label) { return city }
-        guard let coordinate = entry.coordinate else { return "Unknown location" }
-        return UserMapCity.label(for: coordinate)
+private extension ProfilePlaceTree.Node {
+    var selection: ProfileFilterState.Place {
+        .init(id: "\(context)/\(title)", title: title, records: records)
+    }
+}
+
+struct ProfileFilterChips: View {
+    @Binding var filters: ProfileFilterState
+
+    var body: some View {
+        if filters.hasConstraints {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if let dates = filters.dates {
+                        chip(dateLabel(dates)) { filters.dates = nil }
+                    }
+                    ForEach(filters.places) { place in
+                        chip(place.title) { filters.places.removeAll { $0.id == place.id } }
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .frame(height: 40)
+        }
+    }
+
+    private func dateLabel(_ dates: Range<Date>) -> String {
+        let first = dates.lowerBound, last = dates.upperBound.addingTimeInterval(-1)
+        if Calendar.current.isDate(first, inSameDayAs: last) {
+            return first.formatted(.dateTime.month(.abbreviated).day().year())
+        }
+        return (first..<last).formatted(.interval.month(.abbreviated).day().year())
+    }
+
+    private func chip(_ label: String, remove: @escaping () -> Void) -> some View {
+        Button(action: remove) {
+            HStack(spacing: 6) {
+                Text(verbatim: label).font(.caption.weight(.medium))
+                Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 11).frame(height: 28)
+            .background(Color(.secondarySystemBackground), in: Capsule())
+            .frame(height: 40).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Remove \(label)")
     }
 }
 
@@ -53,7 +124,7 @@ struct ProfileFilterBar: View {
         .sheet(isPresented: $showingFilters) {
             ProfileRangeFilterSheet(entries: entries.filter { $0.kind == section }, filters: $state)
                 .presentationBackground(Color(.systemBackground))
-                .presentationDetents([.height(410), .large])
+                .presentationDetents(ProfileRangeFilterSheet.detents)
                 .presentationDragIndicator(.visible)
         }
         .onChange(of: section) { showingFilters = false }
@@ -89,6 +160,13 @@ struct ProfileOwnerMapTools: View {
     private var filtered: Bool { filters.hasConstraints || layers.count != ProfileKind.allCases.count }
 
     var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            controls
+            if !editing { ProfileFilterChips(filters: $filters) }
+        }
+    }
+
+    private var controls: some View {
         HStack(spacing: 0) {
             if !editing {
                 Button { showingFilters = true } label: {
@@ -128,7 +206,7 @@ struct ProfileOwnerMapTools: View {
         .sheet(isPresented: $showingFilters) {
             ProfileRangeFilterSheet(entries: entries, filters: $filters, layers: $layers)
                 .presentationBackground(Color(.systemBackground))
-                .presentationDetents([.height(498), .large])
+                .presentationDetents(ProfileRangeFilterSheet.mapDetents)
                 .presentationDragIndicator(.visible)
         }
         #if DEBUG && targetEnvironment(simulator)

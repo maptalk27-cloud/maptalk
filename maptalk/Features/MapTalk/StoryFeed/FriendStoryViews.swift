@@ -139,7 +139,8 @@ struct FriendStoryContentView: View {
     let pagerUserProvider: (UUID) -> User?
     let selectedPageID: Binding<String>
     let viewedKeys: Set<String>
-    let isExpanded: Bool
+    @Binding var detent: PresentationDetent
+    private var isExpanded: Bool { detent == .large }
     let isPlaybackActive: Bool
     let onPreviousPage: () -> Void
     let onNextPage: () -> Void
@@ -152,6 +153,7 @@ struct FriendStoryContentView: View {
     let userProvider: (UUID) -> User?
     let placeProvider: (UUID) -> RatedPOI?
     var feedPresentation: MapTalkFeedPresentation = .personStory
+    var postSheet: PostSheetContent? = nil
     var readDwellMilliseconds: Int = 400
     var showsFloatingHeader = true
     var showsVisitExpression = false
@@ -167,14 +169,12 @@ struct FriendStoryContentView: View {
     @Environment(\.experiencePOIHeaderActions) private var headerActions
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appEnv) private var environment
-    @Environment(\.postCardPalette) private var postCardPalette
     @Environment(\.profileCardSheetMotion) private var sheetMotion
 #if DEBUG
     @Environment(\.poiVisitCountPreviewStyle) private var visitCountPreviewStyle
 #endif
     @State private var readyPageIDs: Set<String> = []
     @State private var openedSharedPostID: UUID?
-    @State private var editingPostID: UUID?
     @State private var selectedProfile: UserMapViewModel.Context?
     @State private var isKeyboardVisible = false
     @State private var activeChildPresentations: Set<UUID> = []
@@ -186,7 +186,7 @@ struct FriendStoryContentView: View {
             && selectedProfile == nil && !isKeyboardVisible && activeChildPresentations.isEmpty
     }
     private var canNavigate: Bool {
-        isPlaybackActive && selectedProfile == nil && editingPostID == nil
+        isPlaybackActive && selectedProfile == nil && postSheet?.editing != true
             && !isKeyboardVisible && activeChildPresentations.isEmpty
     }
 
@@ -207,8 +207,7 @@ struct FriendStoryContentView: View {
 
     var body: some View {
         postPager
-            .scrollDisabled(editingPostID != nil)
-            .interactiveDismissDisabled(editingPostID != nil || isExpanded)
+            .scrollDisabled(postSheet?.editing == true)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .clipped()
@@ -232,8 +231,7 @@ struct FriendStoryContentView: View {
                         .ignoresSafeArea(.container, edges: .bottom)
                 }
             }
-        .background(feedPresentation == .posts
-            ? postCardPalette.background : .black)
+        .background(feedPresentation == .posts ? Color.clear : .black)
         // Match the Bubble Post viewport for every media type. Switching
         // photo/text ↔ video must not change the pager's safe-area geometry.
         // POI keeps its existing full-bleed rule.
@@ -254,7 +252,6 @@ struct FriendStoryContentView: View {
                 .environment(\.appEnv, environment)
         })
         .onChangeCompat(of: page.id) { _ in
-            editingPostID = nil
             activeChildPresentations.removeAll()
             if openedSharedPostID != page.memoryID { openedSharedPostID = nil }
         }
@@ -381,7 +378,7 @@ struct FriendStoryContentView: View {
             }),
             isExpanded: isExpanded, motion: motion, isActive: playbackEnabled,
             usesFixedCompactCanvas: true,
-            background: { _ in postCardPalette.background }) { item in
+            background: { _ in .clear }) { item in
                 if let candidate = pagesByMemory[item.id] {
                     preparedPage(candidate, mediaOnly: false)
                 }
@@ -558,15 +555,14 @@ struct FriendStoryContentView: View {
         case let .reel(real):
             let post = displayedReel(real)
             Group {
-                if feedPresentation == .posts, post.userId == environment.currentUser.id,
+                if let postSheet, post.userId == environment.currentUser.id,
                    let record = MapPostStore.layoutRecord(post, at: post.locationID ?? post.id, owner: post.userId) {
                     FeedPostSelection(record: record, owner: post.userId) { selection in
-                        MapEditablePostCard(store: selection, isExpanded: isExpanded,
+                        MapEditablePostCard(store: selection, sheet: postSheet, embeddedInPager: true,
                             originalProvider: { $0 == post.id ? (post, post.visibility == .privateOnly) : nil },
                             ownerNotebook: environment.mapPostNotebook, journeyProvider: journeyProvider,
                             userProvider: userProvider, onOpenBubble: { onJourney($0, candidate) },
-                            onExpand: onExpand, onClose: onClose)
-                            .inFeed(editing: $editingPostID)
+                            onClose: onClose)
                     }
                 } else {
                     ExperienceDetailView.postPreview(post, author: pagerUserProvider(candidate.authorID),
@@ -1381,8 +1377,6 @@ struct MapTalkPostCoverEntry: View {
     let post: RealPost?
     let isResuming: Bool
     let isVisible: Bool
-    let isActive: Bool
-    let isReturning: Bool
     let needsCardClearance: Bool
     let canvasSize: CGSize
     let idleBottomInset: CGFloat
@@ -1394,7 +1388,6 @@ struct MapTalkPostCoverEntry: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.mapTalkCardSources) private var sources
     @State private var isPressed = false
     @State private var drag = MapTalkPostEntryDrag()
     @GestureState private var isDragging = false
@@ -1403,18 +1396,10 @@ struct MapTalkPostCoverEntry: View {
 
     private let shape = RoundedRectangle(cornerRadius: 19, style: .continuous)
 
-    private var mapCenter: CGPoint {
-        MapTalkPostEntryGeometry.restingCenter(position, canvasSize: canvasSize,
-            topInset: topInset, idleBottomInset: idleBottomInset)
-    }
-
     private var restingCenter: CGPoint {
-        // POI clearance is a temporary projection, never a saved drag. Posts
-        // uses the map placement while hidden, so its native return has one
-        // stable destination even after entering from the lifted POI button.
         MapTalkPostEntryGeometry.restingCenter(position, canvasSize: canvasSize,
             topInset: topInset, idleBottomInset: idleBottomInset,
-            clearanceBottomInset: needsCardClearance && !isActive ? bottomInset : nil)
+            clearanceBottomInset: needsCardClearance ? bottomInset : nil)
     }
 
     private var displayedCenter: CGPoint {
@@ -1426,7 +1411,7 @@ struct MapTalkPostCoverEntry: View {
     }
 
     private var canFloat: Bool {
-        isVisible && !isActive && !reduceMotion && scenePhase == .active && !isPressed && !drag.isActive
+        isVisible && !reduceMotion && scenePhase == .active && !isPressed && !drag.isActive
     }
 
     private func constrained(_ point: CGPoint) -> CGPoint {
@@ -1464,11 +1449,11 @@ struct MapTalkPostCoverEntry: View {
         .frame(width: MapTalkPostEntryGeometry.size.width,
                height: MapTalkPostEntryGeometry.size.height)
         .contentShape(shape)
-        .highPriorityGesture(dragGesture, including: isActive ? .subviews : .all)
+        .highPriorityGesture(dragGesture)
         .position(displayedCenter)
-        .animation(reduceMotion || isActive ? nil : .easeOut(duration: 0.18), value: restingCenter)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: restingCenter)
         .transaction {
-            if reduceMotion || drag.isActive || isActive {
+            if reduceMotion || drag.isActive {
                 $0.animation = nil
                 $0.disablesAnimations = true
             }
@@ -1530,48 +1515,19 @@ struct MapTalkPostCoverEntry: View {
 
     private var coverButton: some View {
         Button {
-            // A returning entry is already visible and must accept a tap.
-            // Queue the reopen without moving the ongoing zoom's destination.
-            if isReturning {
-                action()
-                return
-            }
             guard !isDragging, Date.now >= suppressTapUntil else { return }
-            // Capture the map placement including its gentle float, not POI's
-            // temporary lift. POI→Post replaces the already-mounted card;
-            // its hidden source can return to the map placement immediately.
-            let now = Date.now
-            let center = CGPoint(x: mapCenter.x,
-                                 y: mapCenter.y + floatingOffset(at: now))
-            updateDragImmediately {
-                position = center
-                floatMotion = MapTalkPostEntryFloat(at: now)
-            }
             action()
         } label: {
-            coverFace
-                // The real destination must exist beneath the shrinking
-                // native snapshot, even before UIKit finishes its callback.
-                // Keep geometry still during return; taps can queue a reopen.
-                .opacity(isActive && !isReturning ? 0 : 1)
-                .background {
-                    if let sources {
-                        MapTalkCardSourceAnchor(id: .posts, registry: sources)
-                    }
-                }
-                .accessibilityHidden(true)
+            coverFace.accessibilityHidden(true)
         }
         .buttonStyle(MapTalkPostCoverPressStyle { isPressed = $0 })
         .accessibilityLabel("Posts")
-        .accessibilityValue(isActive && !isReturning ? "Open" : "Closed")
         .accessibilityHint(post == nil ? "Retry loading posts. Drag to move."
-            : isActive && !isReturning ? "Refresh posts. Swipe down on the card to close."
             : isResuming ? "Continue where you left off. Drag to move."
             : "Browse posts. Drag to move.")
         .accessibilityIdentifier("maptalk.post-entry")
     }
 
-    // Only the artwork hides; its live native geometry anchor stays mounted.
     private var coverFace: some View {
             Color(white: 0.22)
                 .frame(width: MapTalkPostEntryGeometry.size.width,
@@ -1601,18 +1557,11 @@ struct MapTalkPostCoverEntry: View {
                     )
                 }
                 .overlay(alignment: .bottom) {
-                    HStack(spacing: 3) {
-                        Text("Posts")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white)
-                        if isActive && !isReturning {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 7, weight: .bold))
-                                .foregroundStyle(.white)
-                        }
-                    }
-                    .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
-                    .padding(.bottom, 7)
+                    Text("Posts")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
+                        .padding(.bottom, 7)
                 }
                 .clipShape(shape)
                 .overlay { shape.strokeBorder(.white.opacity(0.92), lineWidth: 1.5) }

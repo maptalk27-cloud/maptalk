@@ -1,11 +1,13 @@
 import SwiftUI
 import Combine
+import CoreLocation
 import UIKit
 
 struct AppRouter: View {
     private enum Tab: Hashable { case map, chats, profile }
 
     @Environment(\.appEnv) private var environment
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
     @Environment(\.mapFlickChatRequest) private var pendingChat
     @Environment(\.consumeMapFlickChatRequest) private var consumeChat
@@ -54,6 +56,21 @@ struct AppRouter: View {
                 .tag(Tab.profile)
         }
         .tint(usesSatelliteChrome ? .white : Color(uiColor: .label))
+        .modifier(MapDaylight(enabled: selectedTab == .map))
+        .task(id: scenePhase, priority: .utility) {
+            guard scenePhase == .active, let backend = environment.backend else { return }
+            let snapshots = environment.myMapArchive.privateSnapshots
+                .combineLatest(backend.$savedPlaces)
+                .debounce(for: .seconds(1), scheduler: RunLoop.main)
+                .buffer(size: 1, prefetch: .keepFull, whenFull: .dropOldest)
+            for await (archive, saved) in snapshots.values {
+                guard !Task.isCancelled, backend.isActive else { return }
+                let points = archive.pois.map(\.poi.coordinate) + archive.reels.map(\.center)
+                await CityResolver.shared.fill(points + saved.map {
+                    .init(latitude: $0.place.coordinate.latitude, longitude: $0.place.coordinate.longitude)
+                })
+            }
+        }
         .task(id: pendingChat?.id) {
             guard let request = pendingChat else { return }
             defer { consumeChat(request.id) }

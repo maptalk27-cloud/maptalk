@@ -37,55 +37,24 @@ struct PostMediaLayoutReferenceTests {
     }
 
     @Test
-    func privatePortraitKeepsItsRatioAndFollowsTheCaptionColumn() async throws {
+    func draftAlbumRevealsRemainingTilesWithTheSameGrid() async throws {
         for expanded in [false, true] {
-            for caption in [false, true] {
-                let rows = try await photoRows(count: 1, caption: caption, expanded: expanded)
-                let tile = try #require(rows.first?.first)
-                #expect(abs(tile.width / tile.height - 0.75) < 0.02)
-                let readingInset = PostReadingStyle.avatarSize + PostReadingStyle.avatarGap
-                #expect(caption ? abs(tile.minX - readingInset) < 2 : abs(tile.midX - 150) < 2)
+            let rows = try await photoRows(expanded: expanded)
+            #expect(rows.count == (expanded ? 3 : 2))
+            for row in rows {
+                #expect(row.count == 3)
+                let first = try #require(row.first)
+                #expect(abs(first.minX - 16) < 2)
+                #expect(abs(first.width - 87) < 2)
+                #expect(abs(first.height - first.width) < 2)
             }
-        }
-    }
-
-    @Test
-    func multiPhotoRowsFollowTheTextColumnWithoutGrowing() async throws {
-        for expanded in [false, true] {
-            // Five tests an incomplete mosaic row; seven adds a separate
-            // continuation row below the first six when the card expands.
-            for caption in [false, true] {
-                let rows = try await photoRows(count: expanded ? 7 : 5, caption: caption, expanded: expanded)
-                #expect(rows.count == (expanded ? 3 : 2))
-                let readingInset = PostReadingStyle.avatarSize + PostReadingStyle.avatarGap
-                let expectedSide = (300 - 2 * readingInset - 2 * 4) / 3
-                for row in rows {
-                    let first = try #require(row.first)
-                    #expect(abs(first.minX - readingInset) < 2)
-                    #expect(abs(first.width - expectedSide) < 2)
-                    #expect(abs(first.height - expectedSide) < 2)
-                }
-            }
-        }
-    }
-
-    @Test
-    func revealingThirdRowDoesNotGrowOrShrinkATightTwoRowPreview() async throws {
-        let compact = try await photoRows(count: 6, caption: true, expanded: false, referenceHeight: 210)
-        let expanded = try await photoRows(count: 9, caption: true, expanded: true, referenceHeight: 210)
-        let first = try #require(compact.first?.first)
-        #expect(first.width < 60) // The height budget, not the width, constrains these squares.
-        #expect(expanded.count == 3)
-        for row in expanded {
-            let tile = try #require(row.first)
-            #expect(abs(tile.width - first.width) < 2)
-            #expect(abs(tile.height - first.height) < 2)
         }
     }
 
     /// Scan the actual image pixels so the frame of a full-width layout
     /// cannot accidentally satisfy an alignment test for a narrower mosaic.
-    private func photoRows(count: Int, caption: Bool, expanded: Bool, referenceHeight: CGFloat = 308) async throws -> [[CGRect]] {
+    private func photoRows(expanded: Bool) async throws -> [[CGRect]] {
+        let count = expanded ? 9 : 6
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("post-layout-\(UUID()).png")
         defer { try? FileManager.default.removeItem(at: url) }
         let format = UIGraphicsImageRendererFormat()
@@ -96,15 +65,18 @@ struct PostMediaLayoutReferenceTests {
             graphics.fill(source)
         }.write(to: url)
         let visible = CGRect(x: 0, y: 0, width: 300, height: expanded ? 420 : 260)
-        let photos = (0..<count).map { _ in MapEditablePostPhoto(url: url) }
-        let owner = User(id: UUID(), handle: "author", avatarURL: nil)
-        let card = MapPostReadingColumn(author: owner, createdAt: .now, pictures: photos, playingVideo: nil,
-                hasCaption: caption, isExpanded: expanded, canvas: CGSize(width: 336, height: referenceHeight),
-                onMediaTap: { _ in }, onRevealAll: {}, stopVideo: {}) {
-                    Text("Header")
-                } caption: { Text("Caption") }
-                .frame(width: visible.width, height: visible.height, alignment: .topLeading)
-                .background(.white)
+        let photos = (0..<9).map { _ in MapEditablePostPhoto(url: url) }
+        let card = PostAlbumNotebookContent(count: photos.count, editing: true, expanded: expanded, text: "Caption") {
+            Text("Caption")
+        } grid: { n, side, _ in
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(side), spacing: 3), count: 3), spacing: 3) {
+                ForEach(photos.prefix(n)) { photo in
+                    MapPostNotebookImage(photo: photo, size: CGSize(width: side, height: side))
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        } footer: { EmptyView() }
+        .frame(width: visible.width, height: visible.height, alignment: .topLeading)
+        .background(.white)
         let host = UIHostingController(rootView: card)
         host.safeAreaRegions = []
         let window = UIWindow(frame: visible)

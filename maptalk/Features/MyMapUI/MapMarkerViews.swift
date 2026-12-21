@@ -1,56 +1,6 @@
-import Combine
 import MapKit
 import SwiftUI
 import UIKit
-
-// MARK: - Utilities
-
-@MainActor
-final class TimelineCityResolver: ObservableObject {
-    @Published private var labels: [String: String] = [:]
-
-    func label(for coordinate: CLLocationCoordinate2D, preferred: String? = nil) -> String {
-        let key = Self.cacheKey(for: coordinate)
-        if let cached = labels[key] {
-            return cached
-        }
-        if let preferred, preferred.isEmpty == false {
-            return preferred
-        }
-        return Self.fallbackLabel(for: coordinate)
-    }
-
-    private static func cacheKey(for coordinate: CLLocationCoordinate2D) -> String {
-        String(format: "%.3f,%.3f", coordinate.latitude, coordinate.longitude)
-    }
-
-    private static func fallbackLabel(for coordinate: CLLocationCoordinate2D) -> String {
-        let candidates: [(String, CLLocationCoordinate2D)] = [
-            ("Xi'an, Shaanxi, China", .init(latitude: 34.341, longitude: 108.939)),
-            ("Hangzhou, Zhejiang, China", .init(latitude: 30.274, longitude: 120.155)),
-            ("Suzhou, Jiangsu, China", .init(latitude: 31.298, longitude: 120.583)),
-            ("Seattle, Washington, USA", .init(latitude: 47.6062, longitude: -122.3321))
-        ]
-
-        let current = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-        var best: (String, CLLocationDistance)?
-        for candidate in candidates {
-            let dist = current.distance(from: CLLocation(latitude: candidate.1.latitude, longitude: candidate.1.longitude))
-            if best == nil || dist < best!.1 {
-                best = (candidate.0, dist)
-            }
-        }
-
-        // This is only a synchronous fallback for records that have no
-        // authored/repository city label. Keep it at metro scale: a broad
-        // regional guess (for example Portland → Seattle) is worse than an
-        // honest coordinate until reverse-geocoded metadata is available.
-        if let best, best.1 < 80_000 {
-            return best.0
-        }
-        return String(format: "Lat %.3f, Lon %.3f", coordinate.latitude, coordinate.longitude)
-    }
-}
 
 struct DiamondShape: Shape {
     func path(in rect: CGRect) -> Path {
@@ -72,7 +22,7 @@ func poiPreview(for rated: RatedPOI, size: CGFloat) -> some View {
 
     return ZStack {
         fillColor
-        UserMapMarker(category: rated.poi.category)
+        UserMapMarker(category: rated.poi.category, highlighted: true)
             .frame(width: size, height: size * 1.1)
     }
     .frame(width: size, height: size)
@@ -84,14 +34,19 @@ func poiPreview(for rated: RatedPOI, size: CGFloat) -> some View {
 
 struct UserMapMarker: View {
     let category: POICategory
+    var highlighted = false
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            let diamond = RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(markerGradient)
                 .frame(width: 20, height: 20)
                 .rotationEffect(.degrees(45))
-                .shadow(color: markerGlow.opacity(0.45), radius: 6, y: 2)
+            if highlighted {
+                diamond.shadow(color: markerGlow.opacity(0.45), radius: 6, y: 2)
+            } else {
+                diamond
+            }
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .stroke(Color.white.opacity(0.4), lineWidth: 0.8)
                 .frame(width: 20, height: 20)

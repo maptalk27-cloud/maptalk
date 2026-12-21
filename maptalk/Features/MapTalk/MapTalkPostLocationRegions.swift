@@ -1,4 +1,3 @@
-import Combine
 import CoreLocation
 import Foundation
 import MapKit
@@ -82,7 +81,7 @@ enum MapTalkPostLocationRegions {
         // into one enormous navigation region. Input order cannot alter groups.
         return groups.map { points in
             let anchor = points[0]
-            let id = "region:\(Int64((anchor.latitude * 1_000_000).rounded())):\(Int64((anchor.longitude * 1_000_000).rounded()))"
+            let id = CityResolver.key(anchor.coordinate)
             return PostLocationRegion(id: id, coordinate: anchor.coordinate, mapRegion: viewport(points),
                                       fallbackTitle: fallbackTitle(anchor.coordinate))
         }
@@ -116,73 +115,5 @@ enum MapTalkPostLocationRegions {
         let latitude = String(format: "%.1f°%@", abs(coordinate.latitude), coordinate.latitude < 0 ? "S" : "N")
         let longitude = String(format: "%.1f°%@", abs(coordinate.longitude), coordinate.longitude < 0 ? "W" : "E")
         return "Region · \(latitude), \(longitude)"
-    }
-}
-
-/// Resolve only visible region rows, never every POI or every map movement.
-/// Shared in-memory results survive reopening the picker; failures also cache
-/// the honest coordinate fallback instead of retrying on every row appearance.
-@MainActor
-final class PostLocationRegionNameResolver: ObservableObject {
-    typealias Lookup = @MainActor (CLLocationCoordinate2D) async -> String?
-    static let shared = PostLocationRegionNameResolver()
-
-    @Published private(set) var names: [String: String] = [:]
-    private var pending: [String: Task<Void, Never>] = [:]
-    private var tail: Task<Void, Never>?
-    private let lookup: Lookup
-    private let spacing: Duration
-    private let defaults: UserDefaults?
-    private let storageKey = "maptalk.postLocationRegionNames.v1.\(Locale.current.identifier)"
-    private var savedNames: [String: String] = [:]
-    private var savedOrder: [String] = []
-
-    init(spacing: Duration = .seconds(1), defaults: UserDefaults? = .standard, lookup: Lookup? = nil) {
-        self.spacing = spacing
-        self.defaults = defaults
-        self.lookup = lookup ?? { coordinate in
-            let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-            guard let placemark = try? await CLGeocoder().reverseGeocodeLocation(location).first else { return nil }
-            let locality = placemark.locality?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let area = placemark.administrativeArea?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let components = [locality, area].compactMap { $0 }.filter { !$0.isEmpty }
-            var seen = Set<String>()
-            let title = components.filter { seen.insert($0).inserted }.joined(separator: ", ")
-            return title.isEmpty ? nil : title
-        }
-        if let stored = defaults?.dictionary(forKey: storageKey) as? [String: String] {
-            savedOrder = Array(stored.keys.sorted().suffix(256))
-            savedNames = Dictionary(uniqueKeysWithValues: savedOrder.compactMap { key in stored[key].map { (key, $0) } })
-            names = savedNames
-        }
-    }
-
-    func title(for region: PostLocationRegion) -> String { names[region.id] ?? region.fallbackTitle }
-
-    @discardableResult
-    func resolve(_ region: PostLocationRegion) -> Task<Void, Never> {
-        if names[region.id] != nil { return Task {} }
-        if let request = pending[region.id] { return request }
-        let previous = tail
-        let request = Task { [weak self] in
-            await previous?.value
-            guard let self else { return }
-            if previous != nil { try? await Task.sleep(for: spacing) }
-            let name = await lookup(region.coordinate)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let name, !name.isEmpty {
-                names[region.id] = name
-                savedNames[region.id] = name
-                savedOrder.removeAll { $0 == region.id }
-                savedOrder.append(region.id)
-                while savedOrder.count > 256 { savedNames[savedOrder.removeFirst()] = nil }
-                defaults?.set(savedNames, forKey: storageKey)
-            } else {
-                names[region.id] = region.fallbackTitle
-            }
-            pending[region.id] = nil
-        }
-        pending[region.id] = request
-        tail = request
-        return request
     }
 }

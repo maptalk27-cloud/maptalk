@@ -120,6 +120,7 @@ struct POI: Identifiable, Hashable {
     var coordinate: CLLocationCoordinate2D
     var category: POICategory
     var directoryKind: POIDirectoryKind? = nil
+    var directoryCity: PlaceRegion? = nil
 
     static func == (lhs: POI, rhs: POI) -> Bool {
         lhs.id == rhs.id

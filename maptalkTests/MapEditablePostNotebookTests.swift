@@ -13,6 +13,14 @@ struct MapEditablePostNotebookTests {
     private let point = CLLocationCoordinate2D(latitude: 47.61, longitude: -122.33)
 
     @Test
+    func editingAloneDoesNotPreventNativeDismissal() {
+        #expect(!PostExit.free.preventsDismissal)
+        #expect(!PostExit.editing.preventsDismissal)
+        #expect(PostExit.unsaved(UUID()).preventsDismissal)
+        #expect(PostExit.blocked.preventsDismissal)
+    }
+
+    @Test
     func privatePhotoViewerRetainsPageIdentityAcrossSyncButDoesNotRetainDeletedPhotos() throws {
         let local = URL(fileURLWithPath: "/tmp/retained-photo.jpg")
         let first = MapEditablePostPhoto(url: local)
@@ -61,8 +69,10 @@ struct MapEditablePostNotebookTests {
         store.select(note.id)
 
         func card(expanded: Bool) -> some View {
-            MapEditablePostCard(store: store, isExpanded: expanded, onExpand: {}, onClose: {})
-                .appEnvironment(.detachedReaderPreview)
+            PostSheet(detent: .constant(expanded ? .large : .fraction(ProfileCardPagingLayout.postFraction))) { sheet in
+                MapEditablePostCard(store: store, sheet: sheet, onClose: {})
+                    .appEnvironment(.detachedReaderPreview)
+            }
         }
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 405))
         let host = UIHostingController(rootView: card(expanded: false))
@@ -148,7 +158,7 @@ struct MapEditablePostNotebookTests {
         let marker = UIHostingController(rootView: PostPlaceMapMarker(
             post: note.mapPost(ownerID: account), count: 1, isSelected: true))
         let group = UIHostingController(rootView: PostPlaceMapMarker(
-            post: note.mapPost(ownerID: account), count: 2, isSelected: false, firstMediaOnly: true))
+            post: note.mapPost(ownerID: account), count: 2, isSelected: false))
         let roomy = CGSize(width: 360, height: 240)
         #expect(marker.sizeThatFits(in: roomy) == PostPlaceMapMarker.markerSize)
         #expect(group.sizeThatFits(in: roomy) == PostPlaceMapMarker.markerSize)
@@ -246,7 +256,7 @@ struct MapEditablePostNotebookTests {
         #expect(!store.selectNeighbor(in: store.recordsAtSelectedPlace, offset: -1))
         #expect(store.selectedID == newer.id)
         #expect(store.recordsAtSelectedPlace.map(\.id) == [newer.id, older.id])
-        #expect(!store.showsComposerLayout(for: newer, editingRecordID: nil))
+        #expect(store.isNotebookEntry(newer))
         #expect(store.mapObservation.snapshot.recordIDs == [older.id, newer.id])
         #expect(store.mapObservation.snapshot.selectedID == newer.id)
         #expect(fixture.reopen().records.count == 2)

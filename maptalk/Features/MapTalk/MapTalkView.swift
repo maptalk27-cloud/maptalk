@@ -54,7 +54,6 @@ struct MapTalkView: View {
         FriendFootprintMapInteractionGate()
     @State private var pendingRegionCause: RegionChangeCause = .initial
     @State private var reelAlignTrigger: Int = 0
-    @State private var controlsBottomPadding: CGFloat = 0
     @State private var focusedJourneyHeader: JourneyPost?
     @State private var journeyEntry: JourneyEntry?
     @State private var journeyStack: [JourneyPost] = []
@@ -74,15 +73,15 @@ struct MapTalkView: View {
     @State private var postFlight = PostMapClusters.FlightSampler()
     @State private var didOpenEditablePostPreview = false
     @State private var positionedEditablePostLocationID: UUID?
-    @State private var isEditablePostSheetPresented = false
-    @State private var isEditablePostSheetMounted = false
-    @State private var editablePostDetent: PresentationDetent = .fraction(ProfileCardPagingLayout.postFraction)
+    private var draftSheet: MapExperiencePresentation { cardPresentation.drafts }
     @State private var organizerBubble: JourneyPost?
     @State private var postProbeAfterEditableSheet: MapPostProbeRequest?
     @State private var editablePostDrag = MapEditablePostPinDrag()
+    @State private var publishedPost: RealPost?
     @State private var queuedPublishDestination: MapTalkPublishDestination?
     @State private var queuedPlaceFeedback: SavedPlaceFeedback?
     @State private var savedPlaceFeedback: SavedPlaceFeedback?
+    @State private var checkInPulse: SavedPlaceFeedback?
     @State private var publishAcknowledgement: String?
     @State private var publishAcknowledgementID = UUID()
     @State private var isActivityPresented = false
@@ -107,6 +106,7 @@ struct MapTalkView: View {
         let memoryID: UUID
         let placeName: String
         let audience: MapPublishAudience
+        let coordinate: CLLocationCoordinate2D
     }
 
     private struct MapPostProbeRequest: Identifiable {
@@ -128,7 +128,7 @@ struct MapTalkView: View {
     }
     private var allowsRoadMemoryTap: Bool {
         showsRecordedRoad && mapWorkEnabled && !cardPresentation.isMounted && !isEditingPostMap
-            && !isEditablePostSheetMounted && mapPostProbe == nil
+            && !draftSheet.isMounted && mapPostProbe == nil
             && publishDestination == nil && !isActivityPresented
     }
 
@@ -150,9 +150,10 @@ struct MapTalkView: View {
             feedbackOverlay
         }
         .overlay(alignment: .bottom) {
-            mapPostEditingOverlay
+            mapPostNamingOverlay
         }
         .onChange(of: environment.currentUser.id) { _, _ in
+            checkInPulse = nil
             postEditor.finishEditing()
             organizerBubble = nil
         }
@@ -163,15 +164,15 @@ struct MapTalkView: View {
             guard usesHomePostMap else { return }
             editablePostMapSnapshot = snapshot
         }
-        .sheet(isPresented: $isEditablePostSheetPresented, onDismiss: finishEditablePostSheet) {
-            MapEditablePostCard(store: editablePostPreview,
-                isExpanded: editablePostDetent == .large,
-                drag: editablePostDrag, includesOriginalPosts: true,
-                journeyProvider: organizerJourney(for:), userProvider: environment.user(for:),
-                onOpenBubble: { organizerBubble = $0 },
-                onExpand: { editablePostDetent = .large },
-                onClose: dismissMapPostProbe)
-                .inMapSheet(detent: $editablePostDetent)
+        .mapCardSheet(draftSheet, onDismiss: finishEditablePostSheet) {
+            PostSheet(detent: draftSheet.nativeDetentSelection()) { sheet in
+                MapEditablePostCard(store: editablePostPreview, sheet: sheet, drag: editablePostDrag,
+                    journeyProvider: organizerJourney(for:), userProvider: environment.user(for:),
+                    onOpenBubble: { organizerBubble = $0 },
+                    onPublished: { record in
+                        publishedPost = record.mapPost(ownerID: environment.currentUser.id)
+                    }, onClose: dismissMapPostProbe)
+            }
                 .fullScreenCover(item: $organizerBubble) { bubble in
                     if let authorized = organizerJourney(for: bubble.id) {
                         let record = UserMapRecord(id: authorized.id, timestamp: authorized.createdAt,
@@ -195,19 +196,15 @@ struct MapTalkView: View {
                                       editing: placingPost, enabled: usesHomePostMap))
     }
 
-    @ViewBuilder
-    private var mapPostEditingOverlay: some View {
-        if usesHomePostMap, mapPostProbe != nil,
-           editablePostMapSnapshot.hasSelection || (usesNotebookPrototype && isEditablePostSheetMounted) {
-            EmptyView()
-        } else {
-            mapPostNamingOverlay
-        }
+    // A published draft leaves the map before the native sheet finishes closing.
+    // That is not a new pin awaiting a title.
+    private var pendingMapPin: MapPostProbeRequest? {
+        draftSheet.isMounted ? nil : mapPostProbe
     }
 
     @ViewBuilder
     private var mapPostNamingOverlay: some View {
-        if let probe = mapPostProbe, publishDestination == nil {
+        if let probe = pendingMapPin, publishDestination == nil {
             MapPostDroppedPinCard(isAllowed: isMapPostPinAllowed(probe),
                 hasLiveLocation: viewModel.publishableLiveLocation != nil,
                 asksForPlaceName: !usesNotebookPrototype, name: $mapPostPinName,
@@ -224,7 +221,7 @@ struct MapTalkView: View {
                 MapTalkPOIFeedbackOverlay(
                     placeName: feedback.placeName,
                     audience: feedback.audience,
-                    onSkip: { savedPlaceFeedback = nil },
+                    onSkip: { finishCheckIn(feedback) },
                     onSave: { endorsement, customEmoji, comment in
                         if let backend = environment.backend {
                             try await backend.savePOIFeedback(memoryID: feedback.memoryID,
@@ -233,7 +230,7 @@ struct MapTalkView: View {
                             checkInID: feedback.memoryID, endorsement: endorsement, customEmoji: customEmoji, comment: comment) {
                             throw BackendClientError.message("This check-in is no longer available.")
                         }
-                        savedPlaceFeedback = nil
+                        finishCheckIn(feedback)
                     }
                 )
                 .id(feedback.memoryID)
@@ -241,6 +238,14 @@ struct MapTalkView: View {
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: savedPlaceFeedback?.memoryID)
+    }
+
+    private func finishCheckIn(_ feedback: SavedPlaceFeedback) {
+        guard savedPlaceFeedback?.memoryID == feedback.memoryID else { return }
+        savedPlaceFeedback = nil
+        guard mapWorkEnabled else { return }
+        checkInPulse = feedback
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     private var mapContent: some View {
@@ -280,7 +285,6 @@ struct MapTalkView: View {
                 return post
             }()
             let postSurfaceMounted = cardPresentation.mountedFlow == .posts
-            let postSurfaceReturning = cardPresentation.closingContent?.flow == .posts
             let canOfferMapRecommendation = usesHomePostMap && mapWorkEnabled
                 && !cardPresentation.isMounted && recommendedPage == nil
                 && focusedJourneyHeader == nil && publishDestination == nil && mapPostProbe == nil
@@ -288,9 +292,7 @@ struct MapTalkView: View {
             let hasPostPreviewEntry = showsSocialFeedPreview && (postSurfaceMounted
                 || previewPage != nil || viewModel.postFeedIssue != nil || viewModel.isLoadingPosts)
             let showsPostPreviewEntry = hasPostPreviewEntry && mapWorkEnabled
-                && (!postSurfaceMounted || postSurfaceReturning)
-                && (!experiencePresentation.isExpanded || postSurfaceReturning)
-                && !experiencePresentation.isResettingPresentation && focusedJourneyHeader == nil
+                && !postSurfaceMounted && !experiencePresentation.isExpanded && focusedJourneyHeader == nil
                 && publishDestination == nil && !isActivityPresented
                 && !isActivityOverExperiencePresented
 
@@ -465,7 +467,10 @@ struct MapTalkView: View {
             let baseControlsPadding = ControlsLayout.basePadding(for: geometry)
             // Both floating controls use the same card edge and breathing
             // room. Neither should reserve the tab bar's height twice.
-            let previewControlsPadding: CGFloat = {
+            let controlsBottomPadding: CGFloat = {
+                guard draftSheet.isPresented ||
+                        (experiencePresentation.isPresented && cardPresentation.closingContent == nil)
+                else { return baseControlsPadding }
                 let accessoryHeight = friendStoryNavigation.isActive
                     && (!isBrowsingPostPreview || friendStoryNavigation.isBrowsingBubble)
                     ? FriendStoryLayout.floatingHeight : 0
@@ -780,7 +785,7 @@ struct MapTalkView: View {
                     if friendStoryNavigation.isActive {
                         return AnyView(FriendStoryFlow(
                             navigation: friendStoryNavigation,
-                            detent: Binding(get: { presentation.detent }, set: { presentation.detent = $0 }),
+                            detent: presentation.nativeDetentSelection(),
                             compactDetent: presentation.compactDetent,
                             viewedKeys: storyReadStore.viewedKeys,
                             userProvider: viewModel.user(for:),
@@ -1099,6 +1104,7 @@ struct MapTalkView: View {
                         // map gesture. Reading positionedByUser later in camera
                         // callbacks can instead describe a much earlier pan.
                         if position.positionedByUser {
+                            if checkInPulse != nil { checkInPulse = nil }
                             flightController.cancelActiveTransition()
                         }
                         cameraPositionStore.observeNativePosition(position)
@@ -1240,7 +1246,7 @@ struct MapTalkView: View {
                         if usesHomePostMap {
                             posts.annotations(proxy: mapProxy, camera: currentCamera,
                                 viewport: MapCameraViewport(size: geometry.size, topInset: friendFootprintTopExclusion,
-                                    bottomInset: isEditablePostSheetMounted || cardPresentation.isMounted
+                                    bottomInset: draftSheet.isMounted || cardPresentation.isMounted
                                         ? geometry.size.height * ProfileCardPagingLayout.postFraction : 85),
                                 clusters: $postClusters, reduceMotion: reduceMotion) { target in
                                 flightController.cancelActiveTransition()
@@ -1249,11 +1255,18 @@ struct MapTalkView: View {
                             }
                             postEditor.annotations(in: posts)
                         }
-                        if let probe = mapPostProbe, !hasEditablePostSelection {
+                        if let probe = pendingMapPin {
                             MapPostPinAnnotations(coordinate: probe.coordinate, isAllowed: isMapPostPinAllowed(probe))
                         }
+                        if let publishedPost, draftSheet.isMounted {
+                            Annotation("", coordinate: publishedPost.center, anchor: .bottom) {
+                                PostPlaceMapMarker(post: publishedPost, count: 1, isSelected: true)
+                                    .allowsHitTesting(false)
+                            }
+                            .annotationTitles(.hidden)
+                        }
                     }
-                    let nativeMap = RecordedRoadCanvas(position: position, modes: isMovingEditablePost ? [] : .all,
+                    let nativeMap = RecordedRoadCanvas(position: position, modes: postEditor.mapInteractionModes,
                         store: showsRecordedRoad ? environment.recordedRoads : nil, permitsTap: allowsRoadMemoryTap,
                         layers: layers)
                     nativeMap.mapStyle(mapLayer.mapStyle)
@@ -1269,7 +1282,12 @@ struct MapTalkView: View {
                     .overlay {
                         if usesHomePostMap {
                             let frame = geometry.frame(in: .global)
-                            trace.highlight(editablePostDrag, using: mapProxy, frame: frame)
+                            if let pulse = checkInPulse {
+                                trace.checkIn(at: pulse.coordinate, using: mapProxy) {
+                                    if checkInPulse?.memoryID == pulse.memoryID { checkInPulse = nil }
+                                }
+                                .id(pulse.memoryID)
+                            }
                             postEditor.overlay(proxy: mapProxy, frame: frame)
                                 .onChange(of: canBeginMapPostProbe) { _, allowed in
                                     if !allowed { postEditor.finishEditing() }
@@ -1278,6 +1296,12 @@ struct MapTalkView: View {
                     }
                     .onChange(of: posts.pins, initial: true) { _, _ in
                         postClusters = posts.resolve(using: mapProxy, size: geometry.size)
+                    }
+                    .onChange(of: draftSheet.isMounted) { _, mounted in
+                        guard !mounted, let publishedPost else { return }
+                        self.publishedPost = nil
+                        guard mapWorkEnabled, let tip = mapProxy.convert(publishedPost.center, to: .global) else { return }
+                        PostPublishFlight(post: publishedPost).play(from: tip)
                     }
                     .onChange(of: editablePostMapSnapshot.selectedID) { _, _ in
                         keepEditablePostVisible(using: mapProxy, canvasSize: geometry.size,
@@ -1524,8 +1548,6 @@ struct MapTalkView: View {
                     MapTalkPostCoverEntry(post: previewPost,
                         isResuming: postPreviewResumePageID != nil,
                         isVisible: showsPostPreviewEntry,
-                        isActive: postSurfaceMounted,
-                        isReturning: postSurfaceReturning,
                         needsCardClearance: cardPresentation.mountedFlow == .personStory
                             && cardPresentation.closingContent == nil,
                         canvasSize: geometry.size,
@@ -1542,16 +1564,13 @@ struct MapTalkView: View {
                                 viewModel.refreshPosts()
                             }
                     }
-                    // Keep its placement/float state and zoom anchor alive when
-                    // covered by an expanded POI, a publisher or another modal.
-                    // Visibility also pauses its timeline without unmounting it.
-                    .opacity(showsPostPreviewEntry || postSurfaceMounted ? 1 : 0)
+                    .opacity(showsPostPreviewEntry ? 1 : 0)
                     .allowsHitTesting(showsPostPreviewEntry)
                     .accessibilityHidden(!showsPostPreviewEntry)
                     .zIndex(1)
                 }
 
-                if focusedJourneyHeader == nil && mapPostProbe == nil {
+                if focusedJourneyHeader == nil && pendingMapPin == nil {
                     VStack {
                         Spacer()
                         HStack {
@@ -1560,6 +1579,7 @@ struct MapTalkView: View {
                                 mapLayer: $mapLayer,
                                 onTapLocate: {
                                     profilePlacePreview = nil
+                                    if draftSheet.isMounted { dismissMapPostProbe() }
                                     // Keep the departing card's live content
                                     // intact until native dismissal completes.
                                     if !cardPresentation.isMounted {
@@ -1595,6 +1615,7 @@ struct MapTalkView: View {
                         }
                         .padding(.trailing, 20)
                         .padding(.bottom, controlsBottomPadding)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controlsBottomPadding)
                         .opacity(publishDestination == nil ? 1 : 0)
                         .allowsHitTesting(publishDestination == nil)
                         .animation(.easeOut(duration: 0.16), value: publishDestination)
@@ -1610,13 +1631,9 @@ struct MapTalkView: View {
                     && ((cardPresentation.activeFlow == .personStory && friendStoryNavigation.routes.isEmpty)
                         || friendStoryNavigation.isBrowsingBubble)
                     ? FriendStoryLayout.floatingHeight : 0,
-                selectedSource: cardPresentation.activeFlow == .posts
-                    ? (usesHomePostMap ? nil : .posts)
-                    : poiTransitionSourceID.map(MapTalkCardTransitionID.poi),
-                usesPostBackdrop: cardPresentation.activeFlow == .posts
-                    && friendStoryNavigation.routes.isEmpty,
+                selectedSource: poiTransitionSourceID.map(MapTalkCardTransitionID.poi),
                 sheetContent: experienceSheet(cardPresentation.activeFlow, cardPresentation.current),
-                onDismiss: { finishExperienceSheet(cardPresentation.activeFlow) }))
+                onDismiss: finishExperienceSheet))
             .overlay(alignment: .top) {
                 if let publishAcknowledgement, savedPlaceFeedback == nil {
                     Label(publishAcknowledgement, systemImage: "checkmark.circle.fill")
@@ -1731,7 +1748,6 @@ struct MapTalkView: View {
                     settledFriendFootprintRegion = initialRegion
                     pendingRegionCause = .initial
                 }
-                controlsBottomPadding = baseControlsPadding
                 if mapWorkEnabled {
                     viewModel.onAppear()
                     ensureSelectionIfNeeded()
@@ -1740,7 +1756,7 @@ struct MapTalkView: View {
                 initializeEditablePostPreview()
             }
             .onReceive(viewModel.$region.dropFirst()) { newRegion in
-                guard mapWorkEnabled, mapPostProbe == nil else { return }
+                guard mapWorkEnabled, mapPostProbe == nil || (draftSheet.isMounted && !draftSheet.isPresented) else { return }
                 let cause = pendingRegionCause
                 pendingRegionCause = .other
                 if (cause == .initial || cause == .user),
@@ -1968,18 +1984,7 @@ struct MapTalkView: View {
             }
             .onChangeCompat(of: experiencePresentation.isPresented) { isActive in
                 if isActive { dismissMapPostProbe() }
-                if isActive == false {
-                    flushPendingViewedStory(nil)
-                }
-                let target = isActive ? previewControlsPadding : baseControlsPadding
-                setControlsPaddingForPresentation(target)
-            }
-            .onChangeCompat(of: cardPresentation.closingContent != nil) { isClosing in
-                // Move the dock with the start of a native return, not a
-                // second time after its completion. A cancelled pull restores
-                // clearance for the card that remains on screen.
-                setControlsPaddingForPresentation(isClosing || !cardPresentation.isPresented
-                    ? baseControlsPadding : previewControlsPadding)
+                else { flushPendingViewedStory(nil) }
             }
             .onChangeCompat(of: experiencePresentation.detent) { detent in
                 if friendStoryNavigation.isActive,
@@ -1988,15 +1993,8 @@ struct MapTalkView: View {
                    friendStoryNavigation.routes.isEmpty {
                     focusFriendStoryPage(page, geometry: geometry)
                 }
-                if detent == experiencePresentation.compactDetent, experiencePresentation.isPresented {
-                    setControlsPaddingForPresentation(previewControlsPadding)
-                } else if experiencePresentation.isPresented == false {
-                    setControlsPaddingForPresentation(baseControlsPadding)
-                }
             }
             .onChangeCompat(of: geometry.size) { _ in
-                controlsBottomPadding = experiencePresentation.isPresented
-                    ? previewControlsPadding : baseControlsPadding
                 if friendStoryNavigation.isActive, friendStoryNavigation.routes.isEmpty,
                    let page = friendStoryNavigation.session?.currentPage {
                     focusFriendStoryPage(page, geometry: geometry)
@@ -2004,15 +2002,6 @@ struct MapTalkView: View {
             }
             .onChangeCompat(of: activePreviewFraction) { _ in
                 configureProfileCardHeight()
-            }
-            .onChangeCompat(of: baseControlsPadding) { newValue in
-                guard experiencePresentation.isPresented == false else { return }
-                controlsBottomPadding = newValue
-            }
-            .onChangeCompat(of: previewControlsPadding) { newValue in
-                guard experiencePresentation.isPresented,
-                      cardPresentation.closingContent == nil else { return }
-                setControlsPaddingForPresentation(newValue)
             }
             .onChangeCompat(of: viewModel.mode) { _ in
                 collapseDetent()
@@ -2097,13 +2086,6 @@ private extension MapTalkView {
             ? ControlsLayout.postPreviewFraction : ControlsLayout.previewFraction
     }
 
-    func setControlsPaddingForPresentation(_ padding: CGFloat) {
-        guard abs(controlsBottomPadding - padding) >= 1 else { return }
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-            controlsBottomPadding = padding
-        }
-    }
-
     func updateMapActivity() {
         viewModel.setMapActivity(mapWorkEnabled)
         viewModel.setPublishingLocationActive(mapWorkEnabled
@@ -2177,10 +2159,6 @@ private extension MapTalkView {
             ?? archive.legacyJourneyCatalog.first { $0.id == id }
     }
 
-    private var hasEditablePostSelection: Bool {
-        usesHomePostMap && editablePostMapSnapshot.hasSelection
-    }
-
     private var canBeginMapPostProbe: Bool {
         usesHomePostMap && mapWorkEnabled
             && !cardPresentation.isMounted && publishDestination == nil
@@ -2198,7 +2176,7 @@ private extension MapTalkView {
     }
 
     private var placingPost: Bool {
-        isEditingPostMap || isMovingEditablePost || (mapPostProbe != nil && !hasEditablePostSelection)
+        isEditingPostMap || isMovingEditablePost || pendingMapPin != nil
     }
 
     @ViewBuilder
@@ -2240,9 +2218,9 @@ private extension MapTalkView {
             currentLocation: viewModel.publishableLiveLocation) {
             editablePostPreview.openNew(at: coordinate)
             presentEditablePostSheet()
-        } else if isEditablePostSheetMounted {
+        } else if draftSheet.isMounted {
             postProbeAfterEditableSheet = mapPostProbe
-            isEditablePostSheetPresented = false
+            draftSheet.dismiss(preservingDetent: true)
         } else {
             editablePostPreview.close()
         }
@@ -2250,12 +2228,12 @@ private extension MapTalkView {
 
     private func dismissMapPostProbe() {
         editablePostDrag.cancel()
-        if usesHomePostMap, mapPostProbe != nil || isEditablePostSheetMounted {
-            if isEditablePostSheetMounted {
+        if usesHomePostMap, mapPostProbe != nil || draftSheet.isMounted {
+            if draftSheet.isMounted {
                 // Retain the record until the native
                 // slide finishes. Close and swipe-down have the same return.
                 postProbeAfterEditableSheet = nil
-                isEditablePostSheetPresented = false
+                draftSheet.dismiss(preservingDetent: true)
                 return
             }
             editablePostPreview.close()
@@ -2290,8 +2268,8 @@ private extension MapTalkView {
         return MapPostEditor(drag: editablePostDrag, ownerID: owner, editingEnvironment: environment,
             snapshot: { editablePostMapSnapshot },
             enabled: { environment.currentUser.id == owner && canBeginMapPostProbe },
-            sheetVisible: { isEditablePostSheetMounted },
-            expanded: { isEditablePostSheetMounted && editablePostDetent == .large },
+            sheetVisible: { draftSheet.isMounted },
+            expanded: { draftSheet.isMounted && draftSheet.isExpanded },
             previewID: { editablePostPreview.selectedID },
             preview: openEditablePostRecord, dismissPreview: dismissMapPostProbe,
             create: beginMapPostProbe,
@@ -2376,28 +2354,21 @@ private extension MapTalkView {
 
     private func presentEditablePostSheet() {
         guard usesHomePostMap, editablePostPreview.selectedRecord != nil,
-              !isEditablePostSheetMounted else { return }
-        editablePostDetent = .fraction(ProfileCardPagingLayout.postFraction)
+              !draftSheet.isMounted else { return }
         postProbeAfterEditableSheet = nil
-        isEditablePostSheetMounted = true
-        // Existing feed selections wait for this native sheet's actual dismissal,
-        // rather than trying to present a second controller over the editor.
-        cardPresentation.nativePresentationBegan()
-        isEditablePostSheetPresented = true
+        draftSheet.presentNewContent()
     }
 
     private func finishEditablePostSheet() {
         organizerBubble = nil
         editablePostDrag.cancel()
         editablePostDrag.sheetFrame = .zero
-        isEditablePostSheetMounted = false
         editablePostPreview.close()
         positionedEditablePostLocationID = nil
         mapPostProbe = postProbeAfterEditableSheet
         postProbeAfterEditableSheet = nil
         mapPostPinName = ""
-        cardPresentation.nativeTransitionEnded()
-        _ = cardPresentation.resumePendingPresentation()
+        if !cardPresentation.resumePendingPresentation() { presentQueuedPublisherIfNeeded() }
     }
 
     private func keepEditablePostVisible(using mapProxy: MapProxy, canvasSize: CGSize,
@@ -3281,11 +3252,18 @@ private extension MapTalkView {
             && environment.backend?.pendingPublications[requestID] == nil
         switch result {
         case let .poi(place):
+            var city: PlaceRegion?
+            if case let .place(visit) = draft, case let .existing(selected) = visit.target,
+               CityResolver.key(selected.poi.coordinate) == CityResolver.key(place.poi.coordinate) {
+                city = selected.poi.directoryCity
+            }
+            CityResolver.shared.resolve(place.poi.coordinate, hint: city)
             if visiblePublicly {
                 selectedRealId = nil
                 selectedStoryId = place.id
             }
         case let .reel(reel):
+            CityResolver.shared.resolve(reel.center)
             if visiblePublicly {
                 selectedRealId = reel.id
                 selectedStoryId = reel.id
@@ -3309,7 +3287,7 @@ private extension MapTalkView {
             // only after the publishing sheet has actually dismissed.
             publishAcknowledgement = nil
             queuedPlaceFeedback = SavedPlaceFeedback(memoryID: requestID,
-                placeName: place.poi.name, audience: audience)
+                placeName: place.poi.name, audience: audience, coordinate: place.poi.coordinate)
         }
         publishDestination = nil
         if environment.backend != nil, visiblePublicly {
@@ -3333,7 +3311,7 @@ private extension MapTalkView {
 
         centerMapOnLivePublishLocation(for: destination)
 
-        if cardPresentation.isMounted {
+        if draftSheet.isMounted || cardPresentation.isMounted {
             // Native sheets cannot hand off cleanly to one another. Finish
             // reading the current capsule first, then open the chosen creator.
             queuedPublishDestination = destination
@@ -3645,9 +3623,11 @@ private struct MapTalkScopedSheetChrome: ViewModifier {
             content
                 .environment(\.profileCardSheetMotion, profileMotion)
                 .modifier(ProfileCardSheetChrome(presentation: presentation, motion: profileMotion))
-        } else {
+        } else if feedPresentation == .personStory {
             content.modifier(FriendStorySheetChrome(presentation: presentation,
-                navigation: navigation, motion: homeMotion, feedPresentation: feedPresentation))
+                navigation: navigation, motion: homeMotion))
+        } else {
+            content
         }
     }
 }
@@ -3659,26 +3639,28 @@ private struct MapTalkExperienceSheetHost: ViewModifier {
     let compactFraction: CGFloat
     let expandedTopInset: CGFloat
     let selectedSource: MapTalkCardTransitionID?
-    let usesPostBackdrop: Bool
     let sheetContent: AnyView
-    let onDismiss: () -> Void
-    @Environment(\.postCardPalette) private var palette
+    let onDismiss: (MapTalkFeedPresentation) -> Void
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if isProfile {
-            content.sheet(isPresented: Binding(get: { presentation.isPresented },
-                set: presentation.nativePresentationChanged), onDismiss: onDismiss) {
-                    sheetContent.interactiveDismissDisabled(requiresExplicitExit || presentation.current.isExpanded)
-                }
-        } else {
-            content.background(HomeCardNativePresenter(presentation: presentation,
-                compactFraction: compactFraction, expandedTopInset: expandedTopInset,
-                selectedSource: selectedSource,
-                requiresExplicitExit: requiresExplicitExit,
-                backgroundColor: usesPostBackdrop ? UIColor(palette.background) : .clear,
-                content: sheetContent, onDismiss: onDismiss)
-                .allowsHitTesting(false))
+        let flow = presentation.activeFlow
+        let usesSheet = isProfile || flow == .posts
+        // Keep the map's identity stable when changing presentation hosts.
+        return content.background {
+            if !usesSheet {
+                HomeCardNativePresenter(presentation: presentation,
+                    compactFraction: compactFraction, expandedTopInset: expandedTopInset,
+                    selectedSource: selectedSource, requiresExplicitExit: requiresExplicitExit,
+                    backgroundColor: .clear, content: sheetContent, onDismiss: { onDismiss(.personStory) })
+                    .allowsHitTesting(false)
+            }
+        }
+        .mapCardSheet(presentation.current, enabled: usesSheet, onDismiss: { onDismiss(flow) }) {
+            if isProfile {
+                sheetContent.interactiveDismissDisabled(requiresExplicitExit || presentation.current.isExpanded)
+            } else {
+                sheetContent
+            }
         }
     }
 }

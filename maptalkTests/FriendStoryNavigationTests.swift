@@ -778,31 +778,27 @@ struct FriendStoryNavigationTests {
     }
 
     @Test
-    func expandedHomeCardReplacementKeepsTheNativeSurfaceMounted() {
-        let cards = MapTalkCardPresentation(poiCompactFraction: 0.35, postCompactFraction: 0.48)
-        cards.perform(in: .personStory) { cards.poi.presentExpandedContent() }
-        var didOpenPost = false
-        cards.perform(in: .posts) {
-            #expect(cards.isPresented, "Replacing content must not first dismiss the native surface")
-            didOpenPost = true
-            cards.posts.presentNewContent()
+    func switchingHomeSheetsWaitsForDismissalAndStartsCompact() {
+        for first in [MapTalkFeedPresentation.personStory, .posts] {
+            let next: MapTalkFeedPresentation = first == .posts ? .personStory : .posts
+            let cards = MapTalkCardPresentation(poiCompactFraction: 0.35, postCompactFraction: 0.48)
+            cards.perform(in: first) { cards.current.presentExpandedContent() }
+            cards.perform(in: next) { cards.current.presentNewContent() }
+
+            #expect(cards.activeFlow == first)
+            #expect(cards.isMounted && !cards.isPresented)
+            #expect(cards.current.isExpanded)
+            #expect(cards.didDismiss(first))
+            #expect(cards.activeFlow == next)
+            #expect(cards.isPresented)
+            #expect(cards.current.detent == cards.current.compactDetent)
+            #expect(cards.didDismiss(first), "Ignore late callbacks from the outgoing host")
             #expect(cards.isPresented)
         }
-
-        #expect(didOpenPost, "A live replacement must not wait for onDismiss or another run loop")
-        #expect(cards.isPresented)
-        #expect(cards.activeFlow == .posts)
-        #expect(cards.posts.isPresented)
-        #expect(cards.posts.detent == .fraction(0.48))
-        #expect(!cards.poi.isPresented)
-        #expect(cards.poi.detent == .large, "The inactive owner does not donate its detent to Post")
-        #expect(cards.didDismiss(.personStory), "A stale outgoing callback cannot clear the new card")
-        #expect(cards.isPresented)
-        #expect(cards.posts.isPresented)
     }
 
     @Test
-    func rapidLiveHomeCardReplacementsDoNotScheduleDeferredReopens() async {
+    func onlyLatestSelectionOpensAfterHomeSheetCloses() {
         let cards = MapTalkCardPresentation(poiCompactFraction: 0.35, postCompactFraction: 0.48)
         cards.perform(in: .personStory) { cards.poi.presentNewContent() }
         var opened: [String] = []
@@ -810,70 +806,32 @@ struct FriendStoryNavigationTests {
             opened.append("post")
             cards.posts.presentNewContent()
         }
-        #expect(opened == ["post"])
-        #expect(cards.isPresented)
-        #expect(cards.didDismiss(.personStory))
         cards.perform(in: .personStory) {
             opened.append("latest-poi")
             cards.poi.presentNewContent()
         }
-        #expect(opened == ["post", "latest-poi"])
-        #expect(cards.isPresented)
-
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.main.async { continuation.resume() }
-        }
-
-        #expect(opened == ["post", "latest-poi"], "There is no delayed request to reopen an earlier card")
-        #expect(cards.activeFlow == .personStory)
-        #expect(cards.isPresented)
-        #expect(cards.poi.isPresented)
-        #expect(cards.poi.detent == .fraction(0.35))
-        #expect(!cards.posts.isPresented)
-        #expect(cards.didDismiss(.personStory), "An old callback cannot close a newly reopened owner")
-        #expect(cards.didDismiss(.posts))
-        #expect(cards.poi.isPresented)
+        #expect(opened.isEmpty)
+        #expect(cards.didDismiss(.personStory))
+        #expect(opened == ["latest-poi"])
+        #expect(cards.poi.isPresented && !cards.posts.isPresented)
+        #expect(!cards.resumePendingPresentation())
     }
 
     @Test
-    func homeCardCloseCanReopenImmediatelyWithoutWaitingForDismissCallback() {
-        for previousFlow in [MapTalkFeedPresentation.personStory, .posts] {
-            for nextFlow in [MapTalkFeedPresentation.personStory, .posts] {
-                let cards = MapTalkCardPresentation(poiCompactFraction: 0.35, postCompactFraction: 0.48)
-                cards.perform(in: previousFlow) { cards.current.presentExpandedContent() }
-                cards.nativePresentationChanged(false)
-                #expect(!cards.isPresented)
-                #expect(!cards.current.isPresented)
-                #expect(cards.isMounted, "The return source stays mounted until native zoom finishes")
-
-                var didReopen = false
-                cards.perform(in: nextFlow) {
-                    didReopen = true
-                    cards.current.presentNewContent()
-                }
-
-                #expect(didReopen, "A missing or delayed onDismiss must not swallow the next tap")
-                #expect(cards.isPresented)
-                #expect(cards.activeFlow == nextFlow)
-                #expect(cards.current.isPresented)
-                #expect(cards.current.detent == cards.current.compactDetent)
-                #expect(cards.poi.isPresented == (nextFlow == .personStory))
-                #expect(cards.posts.isPresented == (nextFlow == .posts))
-
-                let revision = cards.current.contentRevision
-                #expect(cards.didDismiss(previousFlow),
-                        "A stale callback must preserve the reopened card, including the same flow")
-                #expect(cards.isPresented)
-                #expect(cards.current.isPresented)
-                #expect(cards.current.contentRevision == revision)
-
-                cards.nativePresentationChanged(false)
-                #expect(!cards.didDismiss(nextFlow), "A genuine close still allows host cleanup")
-                #expect(!cards.isPresented)
-                #expect(!cards.isMounted)
-                cards.perform(in: nextFlow) { cards.current.presentNewContent() }
-                #expect(cards.isPresented, "Finishing a genuine close must not lock the next open")
-            }
+    func sameFlowUpdatesInPlaceUnlessAlreadyClosing() {
+        for flow in [MapTalkFeedPresentation.personStory, .posts] {
+            let cards = MapTalkCardPresentation(poiCompactFraction: 0.35, postCompactFraction: 0.48)
+            cards.perform(in: flow) { cards.current.presentNewContent() }
+            cards.perform(in: flow) { cards.current.presentExpandedContent() }
+            #expect(cards.isPresented && cards.current.isExpanded)
+            cards.nativePresentationChanged(false)
+            cards.perform(in: flow) { cards.current.presentNewContent() }
+            #expect(!cards.isPresented)
+            #expect(cards.didDismiss(flow))
+            #expect(cards.isPresented && !cards.current.isExpanded)
+            cards.nativePresentationChanged(false)
+            #expect(!cards.didDismiss(flow))
+            #expect(!cards.isMounted)
         }
     }
 

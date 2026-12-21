@@ -5,7 +5,7 @@ import Network
 import PhotosUI
 import SwiftUI
 
-enum MapEditablePostAudience: String, Codable, CaseIterable, Identifiable {
+nonisolated enum MapEditablePostAudience: String, Codable, CaseIterable, Identifiable, Sendable {
     case privateOnly = "private"
     case friends
     case publicAll = "public"
@@ -41,7 +41,7 @@ enum MapEditablePostAudience: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-struct MapEditablePostPhoto: Identifiable, Codable, Equatable {
+nonisolated struct MapEditablePostPhoto: Identifiable, Codable, Equatable, Sendable {
     var id: UUID
     /// Photo URL or video poster. A posterless video stores its video URL here
     /// as a backwards-compatible nonoptional placeholder; use posterURL to draw.
@@ -62,7 +62,7 @@ struct MapEditablePostPhoto: Identifiable, Codable, Equatable {
     }
 }
 
-struct MapEditablePostRecord: Identifiable, Codable, Equatable {
+nonisolated struct MapEditablePostRecord: Identifiable, Codable, Equatable, Sendable {
     var id: UUID
     var locationID: UUID
     var latitude: Double
@@ -95,7 +95,7 @@ struct MapEditablePostRecord: Identifiable, Codable, Equatable {
 
     /// A display copy for the real account map only. Never promote the real
     /// place name into the notebook authoring field or put it in the sync queue.
-    func mapPinArtwork(usingPlaceName: Bool) -> Self {
+    @MainActor func mapPinArtwork(usingPlaceName: Bool) -> Self {
         guard usingPlaceName, title == nil, let name = PostLocationPolicy.normalizedName(placeName) else { return self }
         var display = self
         display.title = name
@@ -104,7 +104,7 @@ struct MapEditablePostRecord: Identifiable, Codable, Equatable {
 
     /// A render-only projection for existing marker/cover components. It is
     /// never inserted into a repository, outbox, archive, or backend request.
-    func mapPost(ownerID: UUID) -> RealPost {
+    @MainActor func mapPost(ownerID: UUID) -> RealPost {
         return .init(id: id, userId: ownerID, center: coordinate, radiusMeters: 220,
             message: RealPost.readerMessage(title: title, body: caption),
             attachments: photos.prefix(9).map { media in
@@ -123,7 +123,7 @@ struct MapEditablePostRecord: Identifiable, Codable, Equatable {
 }
 
 extension MapEditablePostRecord {
-    func applyingContent(to original: RealPost?, owner: UUID) -> RealPost {
+    @MainActor func applyingContent(to original: RealPost?, owner: UUID) -> RealPost {
         let edited = mapPost(ownerID: owner)
         var post = original ?? edited
         post.center = edited.center
@@ -160,7 +160,7 @@ extension RealPost {
 }
 
 /// Read and round-trip the old local labels only; they no longer drive the map.
-struct NotebookCollectionMetadata: Codable, Equatable {
+nonisolated struct NotebookCollectionMetadata: Codable, Equatable, Sendable {
     var createdAt: Date
     var title: String?
 }
@@ -282,57 +282,7 @@ final class MapEditablePostMapObservation: ObservableObject {
 final class MapPostStore: ObservableObject {
     @Published private(set) var records: [MapEditablePostRecord] = []
     @Published var selectedID: UUID? {
-        didSet {
-            if selectedID != oldValue {
-                if let selectedRecord {
-                    // Capture how this page was opened. The first keystroke or
-                    // imported photo must not turn a compose screen into a delete screen.
-                    isComposingNewEntry = startsNewComposition(selectedRecord)
-                } else {
-                    isComposingNewEntry = false
-                }
-                publishMapSnapshot()
-            }
-        }
-    }
-    private var isComposingNewEntry = false
-
-    private func startsNewComposition(_ record: MapEditablePostRecord) -> Bool {
-        newLocationIDs.contains(record.locationID) && record.placeName.isEmpty && !hasContent(record)
-    }
-
-    /// Page appearance is known while the finger is still dragging. Looking
-    /// at a neighboring page must not select it, start editing or write a draft.
-    func showsComposerLayout(for record: MapEditablePostRecord, editingRecordID: UUID?) -> Bool {
-        guard !record.isPlacementOnly else { return false }
-        if record.id == editingRecordID { return true }
-        if supportsNotebookEditing { return !isNotebookEntry(record) }
-        return record.id == selectedID ? isComposingNewEntry : startsNewComposition(record)
-    }
-
-    func opensInComposition(_ record: MapEditablePostRecord) -> Bool {
-        guard selectedID == record.id, !record.isPlacementOnly else { return false }
-        return isComposingNewEntry
-    }
-
-    func canFinishComposing(_ record: MapEditablePostRecord) -> Bool {
-        selectedID == record.id && !record.isPlacementOnly && record.audience == .privateOnly
-            && !startsNewComposition(record) && (!supportsNotebookEditing || isNotebookEntry(record))
-    }
-
-    /// Leave the composer, not the Post. A new record stays in composition across
-    /// keystrokes/imports until the author explicitly asks to preview it.
-    @discardableResult
-    func finishComposing(_ id: UUID) -> Bool {
-        guard let record = selectedRecord, record.id == id, canFinishComposing(record) else { return false }
-        isComposingNewEntry = false
-        commitPendingEdits()
-        return true
-    }
-
-    func showsDeleteInEditor(for record: MapEditablePostRecord) -> Bool {
-        selectedID == record.id && !record.isPlacementOnly && record.hasAttachedBubble != true && !isComposingNewEntry
-            && (!supportsNotebookEditing || isNotebookEntry(record))
+        didSet { if selectedID != oldValue { publishMapSnapshot() } }
     }
     @Published private(set) var importingRecordIDs: Set<UUID> = []
     @Published var importIssue: String?
@@ -347,15 +297,16 @@ final class MapPostStore: ObservableObject {
         set { reportSyncIssue(newValue, for: nil) }
     }
     private func reportSyncIssue(_ message: String?, for ids: Set<UUID>?) {
+        guard message != syncProblem?.message || ids != syncProblem?.recordIDs else { return }
         syncProblem = message.map { SyncProblem(message: $0, recordIDs: ids) }
     }
     func syncIssue(for id: UUID) -> String? {
         guard let problem = syncProblem, problem.recordIDs?.contains(id) != false else { return nil }
         return problem.message
     }
-    @Published private var syncingRecordIDs: Set<UUID> = []
+    private var syncingRecordIDs: Set<UUID> = []
     func isSyncing(_ id: UUID) -> Bool { syncingRecordIDs.contains(id) }
-    @Published private(set) var isSyncing = false
+    private(set) var isSyncing = false
     @Published private(set) var deletingEntryID: UUID?
     @Published private(set) var changingPublicationID: UUID?
     let mapObservation = MapEditablePostMapObservation()
@@ -725,6 +676,8 @@ final class MapPostStore: ObservableObject {
     private var importedLibraryRevision: UUID?
     private var didSeedDemo = false
     private var hasPendingSave = false
+    private static let disk = DispatchQueue(label: "mapflick.post-editor.disk", qos: .utility)
+    private var writeTicket = 0
     private var newLocationIDs = Set<UUID>()
     private var lastRecordNames: [UUID: String] = [:]
     /// Most recently authored first, independent of browsing/cover preference.
@@ -763,7 +716,7 @@ final class MapPostStore: ObservableObject {
             .debounce(for: .milliseconds(450), scheduler: RunLoop.main)
             .sink { [weak self] requestedAccount in
                 guard let self, self.accountID == requestedAccount else { return }
-                self.flush()
+                self.autosave()
             }
     }
 
@@ -1162,7 +1115,7 @@ final class MapPostStore: ObservableObject {
     private func update(_ record: MapEditablePostRecord, pickerIntent: UInt64?) {
         guard deletingEntryID != record.id, changingPublicationID != record.id, !productionLoadFailed, accountID != nil, let index = records.firstIndex(where: { $0.id == record.id }) else { return }
         let original = records[index]
-        guard let edited = validatedUpdate(record, replacing: original) else { return }
+        guard let edited = validatedUpdate(record, replacing: original), edited != original else { return }
         if supportsNotebookEditing,
            edited.title != original.title || edited.caption != original.caption || edited.photos != original.photos || edited.inlineBubbles != original.inlineBubbles || edited.legacyBubbleMemberIDs != original.legacyBubbleMemberIDs,
            hasContent(edited) || isNotebookEntry(original) {
@@ -1218,6 +1171,7 @@ final class MapPostStore: ObservableObject {
         hasPendingSave = true
         flush()
         guard !hasPendingSave else { records[index] = original; return nil }
+        CityResolver.shared.resolve(moved.coordinate)
         publishMapSnapshot()
         return moved
     }
@@ -1317,11 +1271,12 @@ final class MapPostStore: ObservableObject {
     @discardableResult
     func openSampleSibling() -> UUID? {
         guard supportsNotebookEditing, !layoutOnly, let source = selectedRecord else { return nil }
+        finishEditing()
         let record = MapEditablePostRecord(id: UUID(), locationID: source.locationID,
             latitude: source.latitude, longitude: source.longitude, placeName: source.placeName,
             caption: "", photos: [], audience: .privateOnly, createdAt: .now)
         records.append(record)
-        select(record.id)
+        selectedID = record.id
         return record.id
     }
 
@@ -1423,7 +1378,7 @@ final class MapPostStore: ObservableObject {
         pruneRecordNames()
         if let selectedID, !records.contains(where: { $0.id == selectedID }) { self.selectedID = nil }
         publishMapSnapshot()
-        flush()
+        autosave()
     }
 
     private func pruneRecordNames() {
@@ -1454,8 +1409,17 @@ final class MapPostStore: ObservableObject {
 
     private func scheduleSave() {
         guard let accountID else { return }
+        writeTicket &+= 1
         hasPendingSave = true
         saveRequests.send(accountID)
+    }
+
+    private func autosave() {
+        guard hasPendingSave else { return }
+        guard productionNamespace != nil else { flush(); return }
+        enqueueWrite { [weak self] saved in
+            if saved, let self, !self.hasPendingSave { self.startSyncIfNeeded() }
+        }
     }
 
     private func flush() {
@@ -1555,7 +1519,10 @@ extension MapPostStore {
         productionLoadFailed = false
         productionQueue = .init()
         syncIssue = nil
-        if let file = productionStateURL, FileManager.default.fileExists(atPath: file.path) {
+        let savedFile = productionStateURL.flatMap { file in
+            Self.disk.sync { FileManager.default.fileExists(atPath: file.path) ? file : nil }
+        }
+        if let file = savedFile {
             do {
                 let saved = try JSONDecoder().decode(PrivateMapPostEditorDiskState.self, from: Data(contentsOf: file))
                 guard saved.formatVersion == 1, saved.namespace == namespace else {
@@ -1719,6 +1686,7 @@ extension MapPostStore {
     private func stopProductionSession() {
         lastPublicationCapabilityProbe = nil
         finishEditing()
+        writeTicket &+= 1
         syncTask?.cancel()
         hydrationTask?.cancel()
         syncTask = nil
@@ -1754,35 +1722,59 @@ extension MapPostStore {
         if savedOwnerArchive.value != .init() { savedOwnerArchive.send(.init()) }
     }
 
-    @discardableResult
-    private func persistProductionState(removing removedIDs: Set<UUID> = []) -> Bool {
-        guard !productionLoadFailed, let namespace = productionNamespace,
-              let directory = productionDirectory, let file = productionStateURL else { return false }
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700,
-                    .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
-            var stateRecords = recordsForPersistence, stateQueue = productionQueue
-            var unsettled = newLocationIDs
-            if !removedIDs.isEmpty {
-                stateRecords.removeAll { removedIDs.contains($0.id) }
-                for id in removedIDs { stateQueue.acknowledged.removeValue(forKey: id) }
-                stateQueue.pendingWholeGroupRecordIDs.subtract(removedIDs)
-                unsettled.formIntersection(stateRecords.map(\.locationID))
-            }
-            let state = PrivateMapPostEditorDiskState(formatVersion: 1, namespace: namespace,
-                records: stateRecords, preferredRecordIDs: [:], queue: stateQueue,
-                unsettledLocationIDs: unsettled, notebookCollections: legacyCollections)
-            let data = try JSONEncoder().encode(state)
-            try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            hasPendingSave = false
-            publishSavedOwnerArchive(stateRecords)
-            return true
-        } catch {
-            hasPendingSave = true
-            syncIssue = "Your latest edits couldn't be saved on this phone. Free up storage and try again."
-            return false
+    private func snapshot(removing ids: Set<UUID> = []) -> PrivateMapPostEditorDiskState? {
+        guard !productionLoadFailed, let namespace = productionNamespace else { return nil }
+        var state = PrivateMapPostEditorDiskState(formatVersion: 1, namespace: namespace,
+            records: recordsForPersistence, preferredRecordIDs: [:], queue: productionQueue,
+            unsettledLocationIDs: newLocationIDs, notebookCollections: legacyCollections)
+        if !ids.isEmpty {
+            state.records.removeAll { ids.contains($0.id) }
+            for id in ids { state.queue.acknowledged.removeValue(forKey: id) }
+            state.queue.pendingWholeGroupRecordIDs.subtract(ids)
+            state.unsettledLocationIDs.formIntersection(state.records.map(\.locationID))
         }
+        return state
+    }
+
+    private func finishWrite(_ state: PrivateMapPostEditorDiskState, saved: Bool) {
+        hasPendingSave = !saved
+        if saved { publishSavedOwnerArchive(state.records) }
+        else { syncIssue = "Your latest edits couldn't be saved on this phone. Free up storage and try again." }
+    }
+
+    // Explicit transactions must know whether the write succeeded before committing.
+    @discardableResult
+    private func persistProductionState(removing ids: Set<UUID> = []) -> Bool {
+        guard let file = productionStateURL, let state = snapshot(removing: ids) else { return false }
+        writeTicket &+= 1
+        let saved = Self.disk.sync { state.write(to: file) }
+        finishWrite(state, saved: saved)
+        return saved
+    }
+
+    // Submit in edit order, before returning to the UI. A late completion must
+    // never mark a later edit clean or publish an old account's snapshot.
+    private func enqueueWrite(_ completion: @escaping @MainActor (Bool) -> Void) {
+        guard let file = productionStateURL, let state = snapshot() else { completion(false); return }
+        writeTicket &+= 1
+        let ticket = writeTicket, generation = productionGeneration
+        Self.disk.async {
+            let saved = state.write(to: file)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.productionGeneration == generation else { completion(false); return }
+                if self.writeTicket == ticket { self.finishWrite(state, saved: saved) }
+                completion(saved)
+            }
+        }
+    }
+
+    // Only the sync task waits for a durable request/receipt, not the editor.
+    private func saveCheckpoint() async -> Bool {
+        let generation = productionGeneration
+        let saved = await withCheckedContinuation { continuation in
+            enqueueWrite { continuation.resume(returning: $0) }
+        }
+        return saved && productionGeneration == generation && !Task.isCancelled
     }
 
     private func recoverProductionRecord(_ original: MapEditablePostRecord) -> MapEditablePostRecord {
@@ -1805,12 +1797,14 @@ extension MapPostStore {
         var changed = false
         for entry in incoming where entry.id != deletingEntryID {
             var server = productionRecord(entry, previous: updated[entry.id])
-            // An autosave receipt trims the space between typing two words.
-            // Keep the editor's spelling only for the same acknowledged text.
+            // A receipt may trim spaces or the last newline while the person is typing.
             if selectedID == entry.id, let live = updated[entry.id], live.isDraft,
-               productionQueue.acknowledged[entry.id]?.revision == entry.revision,
-               PostCaption.visibleText(live.title) == server.title {
-                server.title = live.title
+               productionQueue.acknowledged[entry.id]?.revision == entry.revision {
+                if PostCaption.visibleText(live.title) == server.title { server.title = live.title }
+                if live.inlineBubbles == server.inlineBubbles,
+                   PostCaption.visibleText(live.caption) == PostCaption.visibleText(server.caption) {
+                    server.caption = live.caption
+                }
             }
             // There is no operation that converts a snapshot Post to an
             // ordinary draft. Missing cluster metadata in a partial read
@@ -2054,7 +2048,7 @@ extension MapPostStore {
                     url: photo.url, videoURL: photo.videoURL)
                 guard productionGeneration == generation, backend.isActive, !Task.isCancelled else { throw CancellationError() }
                 productionQueue.uploadedMedia[photo.id] = media
-                guard persistProductionState() else { throw BackendClientError.message(syncIssue ?? "Could not save media.") }
+                guard await saveCheckpoint() else { throw BackendClientError.message(syncIssue ?? "Could not save media.") }
             }
         }
         let formatter = ISO8601DateFormatter()
@@ -2117,7 +2111,7 @@ extension MapPostStore {
                         guard !changes.isEmpty else { self.syncIssue = nil; return }
                         try self.productionQueue.freezeNext(available: available, changed: changes,
                             supportsSpatial: backend.supportsPostLocationOrganizing == true)
-                        guard self.persistProductionState() else { return }
+                        guard await self.saveCheckpoint() else { return }
                     }
                     guard var mutation = self.productionQueue.inFlight else { return }
                     self.syncingRecordIDs = Set(mutation.records.map(\.id))
@@ -2130,7 +2124,7 @@ extension MapPostStore {
                             expectedSourceGroups: mutation.expectedSourceGroups)
                         guard self.productionGeneration == generation, backend.isActive, !Task.isCancelled else { return }
                         try self.productionQueue.acknowledge(mutation, memories: result)
-                        guard self.persistProductionState() else { return }
+                        guard await self.saveCheckpoint() else { return }
                         self.syncIssue = nil
                         self.mergeProductionSnapshot()
                         continue
@@ -2172,14 +2166,14 @@ extension MapPostStore {
                         mutation.posts = try await self.preparePostEdits(mutation.records, revisions: mutation.expectedRevisions,
                                                                          backend: backend, generation: generation)
                         self.productionQueue.inFlight = mutation
-                        guard self.persistProductionState() else { return }
+                        guard await self.saveCheckpoint() else { return }
                     }
                     guard let posts = mutation.posts else { return }
                     let result = try await backend.applyPrivateMapEdits(mutationID: mutation.id, posts: posts,
                         expectedSourceGroups: mutation.expectedSourceGroups)
                     guard self.productionGeneration == generation, backend.isActive, !Task.isCancelled else { return }
                     try self.productionQueue.acknowledge(mutation, memories: result)
-                    guard self.persistProductionState() else { return }
+                    guard await self.saveCheckpoint() else { return }
                     self.syncIssue = nil
                     self.mergeProductionSnapshot()
                 }

@@ -601,15 +601,13 @@ struct ExperienceDetailView: View {
         // particular, a full-resolution portrait poster must not enlarge the
         // sheet and push its author/footer outside the compact detent.
         .background {
-            if usesNeutralPreviewBackground {
-                PostCardBackdrop().ignoresSafeArea()
-            } else {
+            if !usesNeutralPreviewBackground {
+                Color.black.ignoresSafeArea()
                 background(for: currentData, isExpanded: isExpanded)
                     .accessibilityHidden(true)
             }
         }
         .modifier(PostVideoReaderScope(selectedPostID: currentData.hero?.real.id))
-        .background((usesNeutralPreviewBackground ? postCardPalette.background : .black).ignoresSafeArea())
         .overlay(alignment: .topTrailing) {
             if allowsPostManagementMenu, isExpanded, let backend = environment.backend, !actionablePosts.isEmpty {
                 BackendContentSafetyMenu(store: backend, posts: actionablePosts,

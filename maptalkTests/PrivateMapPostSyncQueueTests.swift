@@ -31,15 +31,14 @@ struct PrivateMapPostSyncQueueTests {
     }
 
     @Test
-    func organizerUsesScopedRowsAndSampleHidesUnselectedPlacements() {
+    func organizerUsesOnlyTheSuppliedRowsAtThisPlace() {
         let place = UUID()
         var shared = record(locationID: place)
         shared.audience = .friends
         let draft = record(locationID: place)
-        let mixed = [draft, shared]
-        #expect(MapNotebookReaderScope.pages(mixed, all: true, selectedID: nil, retained: []) == mixed)
-        #expect(MapNotebookReaderScope.pages(mixed, all: false, selectedID: draft.id, retained: []) == [draft])
-        #expect(MapNotebookReaderScope.pages(mixed, all: false, selectedID: draft.id, retained: [shared.id]) == mixed)
+        let store = MapPostStore.layoutSession(owner: UUID(), records: [draft, shared, record()])
+        store.select(draft.id)
+        #expect(Set(store.recordsAtSelectedPlace.map(\.id)) == [draft.id, shared.id])
     }
 
     @Test

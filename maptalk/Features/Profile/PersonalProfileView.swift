@@ -43,7 +43,7 @@ struct PersonalProfileView: View {
                 profile
                     .opacity(isMap ? 0 : 1)
                     .allowsHitTesting(!isMap).accessibilityHidden(isMap)
-                if isMap { map.zIndex(1) }
+                if isMap { map.modifier(MapDaylight()).zIndex(1) }
             }
             .toolbar(.hidden, for: .navigationBar)
             .toolbar(guest || (isMap && (fromRow || mapFocus == .hidingTabs)) ? .hidden : .automatic, for: .tabBar)

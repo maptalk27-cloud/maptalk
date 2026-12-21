@@ -2256,14 +2256,17 @@ struct MapTalkPublishComposer: View {
     }
 
     private func bubbleMetadata(for record: UserMapRecord) -> String {
+        let label: String
         switch record.kind {
         case let .poi(rated):
-            return "Place · \(rated.poi.category.displayName) · \(record.cityName)"
+            label = "Place · \(rated.poi.category.displayName)"
         case .reel:
-            return "Reel · \(record.cityName)"
+            label = "Reel"
         case .journey:
             return "Bubble"
         }
+        guard let city = CityResolver.shared.name(at: record.coordinate) else { return label }
+        return "\(label) · \(city)"
     }
 
     private func bubbleReference(for record: UserMapRecord) -> JourneyFolder.MemberReference? {

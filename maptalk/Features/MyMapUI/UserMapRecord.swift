@@ -80,26 +80,6 @@ struct UserMapRecord: Identifiable {
             ?? entries.first
     }
 
-    var cityName: String {
-        if let locationLabel,
-           let city = UserMapCity.city(from: locationLabel) {
-            return city
-        }
-        return UserMapCity.label(for: coordinate)
-    }
-
-    private var locationLabel: String? {
-        switch kind {
-        case let .poi(poi):
-            return PreviewData.locationLabel(for: poi.poi.id)
-        case let .reel(reel):
-            return PreviewData.locationLabel(for: reel.id)
-        case let .journey(journey):
-            return journey.reels.lazy.compactMap { PreviewData.locationLabel(for: $0.id) }.first
-                ?? journey.pois.lazy.compactMap { PreviewData.locationLabel(for: $0.poi.id) }.first
-        }
-    }
-
     static func make(
         reels: [RealPost],
         footprints: [UserMapViewModel.Footprint]
@@ -189,30 +169,6 @@ struct ArchiveRecordButtonStyle: PrimitiveButtonStyle {
             .accessibilityAction {
                 if isEnabled { configuration.trigger() }
             }
-    }
-}
-
-enum UserMapCity {
-    static func city(from locationLabel: String) -> String? {
-        let city = String(locationLabel.split(separator: ",", maxSplits: 1).first ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return city.isEmpty ? nil : city
-    }
-
-    static func label(for coordinate: CLLocationCoordinate2D) -> String {
-        let candidates: [(String, CLLocationCoordinate2D)] = [
-            ("Xi'an", .init(latitude: 34.341, longitude: 108.939)),
-            ("Hangzhou", .init(latitude: 30.274, longitude: 120.155)),
-            ("Suzhou", .init(latitude: 31.298, longitude: 120.583)),
-            ("Seattle", .init(latitude: 47.6062, longitude: -122.3321))
-        ]
-        let current = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-        guard let nearest = candidates.min(by: {
-            current.distance(from: CLLocation(latitude: $0.1.latitude, longitude: $0.1.longitude))
-                < current.distance(from: CLLocation(latitude: $1.1.latitude, longitude: $1.1.longitude))
-        }) else { return "Unknown location" }
-        let distance = current.distance(from: CLLocation(latitude: nearest.1.latitude, longitude: nearest.1.longitude))
-        return distance <= 50_000 ? nearest.0 : "Unknown location"
     }
 }
 

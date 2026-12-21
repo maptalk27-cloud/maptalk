@@ -204,10 +204,10 @@ final class PublishedInlineBubbleReplayUITests: XCTestCase {
         func control(_ suffix: String) -> XCUIElement {
             app.buttons["maptalk.editable-post." + suffix].firstMatch
         }
-        func check(bubble: XCUIElement, photoLabel: String) throws -> CGFloat {
+        func check(bubble: XCUIElement) throws -> CGFloat {
             XCTAssertTrue(bubble.waitForExistence(timeout: 8) && bubble.isHittable)
             XCTAssertTrue(bubble.label.contains("2 memories"))
-            let tiles = app.buttons.matching(NSPredicate(format: "label == %@", photoLabel))
+            let tiles = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'post-matrix.gallery.photo.'"))
             XCTAssertTrue(tiles.firstMatch.waitForExistence(timeout: 5))
             let frames = tiles.allElementsBoundByIndex.map(\.frame)
             XCTAssertEqual(frames.count, 2)
@@ -219,13 +219,15 @@ final class PublishedInlineBubbleReplayUITests: XCTestCase {
             return pill.minX
         }
         let read = control("read-bubble")
-        let readX = try check(bubble: read, photoLabel: "View photo")
-        control("edit-toggle").tap()
-        let editX = try check(bubble: read, photoLabel: "Replace photo")
+        XCTAssertTrue(read.waitForExistence(timeout: 8))
+        let readX = read.frame.minX
+        app.buttons["Post options"].firstMatch.tap()
+        app.buttons.matching(NSPredicate(format: "label == 'Edit' AND identifier != 'profile-c.map.edit'")).firstMatch.tap()
+        let editX = try check(bubble: read)
         XCTAssertEqual(editX, readX, accuracy: 3)
-        control("done-editing").tap()
+        XCTAssertEqual(app.textFields["maptalk.editable-post.title"].firstMatch.value as? String, "Coffee walk")
+        app.buttons["Save changes"].firstMatch.tap()
         XCTAssertTrue(read.waitForExistence(timeout: 5) && read.isHittable)
-        XCTAssertEqual(control("read-title").label, "Coffee walk")
         XCTAssertTrue(read.label.contains("2 memories"))
     }
 

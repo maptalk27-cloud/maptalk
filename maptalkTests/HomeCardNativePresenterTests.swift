@@ -97,7 +97,7 @@ struct HomeCardNativePresenterTests {
     }
 
     @Test
-    func poiAndPostReplaceContentAndSizeInsideTheSameNativeCard() async throws {
+    func switchingFlowsFinishesThePreviousPresentationFirst() async throws {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let fixture = NativeHomeCardFixture(scene: scene)
         defer { fixture.dispose() }
@@ -105,18 +105,18 @@ struct HomeCardNativePresenterTests {
         fixture.open(.personStory)
         #expect(try await waitFor { fixture.hasSettledCard })
         let card = try #require(fixture.card)
-        let poiHeight = card.view.bounds.height
-        #expect(poiHeight > 0)
+        #expect(card.view.bounds.height > 0)
 
         fixture.open(.posts)
-        #expect(try await waitFor { fixture.matchesCompactHeight(fraction: 0.48) })
-        #expect(fixture.card === card)
+        #expect(try await waitFor { fixture.hasSettledCard && fixture.matchesCompactHeight(fraction: 0.48) })
+        let post = try #require(fixture.card)
+        #expect(post !== card)
         #expect(fixture.model.activeFlow == .posts)
         #expect(fixture.model.posts.detent == .fraction(0.48))
 
         fixture.open(.personStory)
-        #expect(try await waitFor { abs(card.view.bounds.height - poiHeight) < 2 })
-        #expect(fixture.card === card)
+        #expect(try await waitFor { fixture.hasSettledCard && fixture.matchesCompactHeight(fraction: 0.35) })
+        #expect(fixture.card !== post)
         #expect(fixture.model.poi.detent == .fraction(0.35))
         #expect(fixture.events.completedDismissals == 0)
     }
@@ -158,8 +158,7 @@ struct HomeCardNativePresenterTests {
         #expect(fixture.model.poi.detent == .fraction(0.35))
         #expect(fixture.model.sources.sourceView() === fixture.poiSource)
         #expect(fixture.model.closingContent == nil)
-        #expect(fixture.events.completedDismissals == 1,
-                "The old card closes once before the queued flow is installed")
+        #expect(fixture.events.completedDismissals == 0, "A handoff is not a final close")
     }
 
     @Test
@@ -187,8 +186,7 @@ struct HomeCardNativePresenterTests {
         #expect(fixture.events.appliedFlows == [.posts, .posts])
         #expect(fixture.model.posts.detent == .fraction(0.48))
         #expect(fixture.model.closingContent == nil)
-        #expect(fixture.events.completedDismissals == 1,
-                "The previous Post must finish cleanup before its replacement opens")
+        #expect(fixture.events.completedDismissals == 0, "A handoff is not a final close")
     }
 
     @Test
@@ -255,11 +253,12 @@ struct HomeCardNativePresenterTests {
         for cycle in 0..<2 {
             fixture.open(.personStory)
             #expect(try await waitFor { fixture.hasSettledCard })
-            let card = try #require(fixture.card)
-            let poiHeight = card.view.bounds.height
+            let poi = try #require(fixture.card)
 
             fixture.open(.posts)
-            #expect(try await waitFor { fixture.matchesCompactHeight(fraction: 0.48) })
+            #expect(try await waitFor { fixture.hasSettledCard && fixture.matchesCompactHeight(fraction: 0.48) })
+            let card = try #require(fixture.card)
+            #expect(card !== poi)
             let postHeight = card.view.bounds.height
             fixture.setExpanded(true)
             #expect(try await waitFor { card.view.bounds.height > postHeight + 20 })
@@ -270,8 +269,8 @@ struct HomeCardNativePresenterTests {
                     "Expanded-to-compact must not dismiss and recreate the card")
 
             fixture.open(.personStory)
-            #expect(try await waitFor { abs(card.view.bounds.height - poiHeight) < 2 })
-            #expect(fixture.card === card)
+            #expect(try await waitFor { fixture.hasSettledCard && fixture.matchesCompactHeight(fraction: 0.35) })
+            #expect(fixture.card !== card)
             #expect(!fixture.model.poi.isExpanded)
             fixture.close()
             #expect(try await waitFor {
@@ -303,26 +302,16 @@ struct HomeCardNativePresenterTests {
                 sheet.selectedDetentIdentifier = expandedID
                 fixture.presenter.sheetPresentationControllerDidChangeSelectedDetentIdentifier(sheet)
             }
-            // Intentionally do not update the native presenter yet: the
-            // controller still contains POI while the logical selection is Post.
-            fixture.model.perform(in: .posts) { fixture.model.posts.presentNewContent() }
-            #expect(fixture.model.activeFlow == .posts)
+            fixture.open(.posts)
             if !callbackBeforeSelection {
                 sheet.selectedDetentIdentifier = expandedID
                 fixture.presenter.sheetPresentationControllerDidChangeSelectedDetentIdentifier(sheet)
             }
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                DispatchQueue.main.async { continuation.resume() }
-            }
+            #expect(try await waitFor { fixture.hasSettledCard && fixture.matchesCompactHeight(fraction: 0.48) })
+            #expect(fixture.card !== card)
             #expect(!fixture.model.posts.isExpanded,
                     "The departing POI's detent must not become the new Post's detent")
             #expect(fixture.model.posts.detent == .fraction(0.48))
-
-            fixture.synchronize()
-            #expect(try await waitFor { fixture.matchesCompactHeight(fraction: 0.48) })
-            #expect(fixture.card === card)
-            #expect(!fixture.model.posts.isExpanded)
-            #expect(sheet.selectedDetentIdentifier == sheet.detents.first?.identifier)
         }
     }
 
@@ -390,11 +379,12 @@ struct HomeCardNativePresenterTests {
         }
 
         fixture.open(.personStory)
-        #expect(try await waitFor { fixture.matchesCompactHeight(fraction: 0.35) })
-        #expect(card.view.backgroundColor == UIColor.clear,
+        #expect(try await waitFor { fixture.hasSettledCard && fixture.matchesCompactHeight(fraction: 0.35) })
+        let poi = try #require(fixture.card)
+        #expect(poi.view.backgroundColor == UIColor.clear,
                 "POI must regain its own translucent canvas rather than inherit Post color")
-        #expect(card.overrideUserInterfaceStyle == originalStyle)
-        #expect(fixture.card === card)
+        #expect(poi.overrideUserInterfaceStyle == originalStyle)
+        #expect(poi !== card)
     }
 
     @Test
@@ -406,14 +396,13 @@ struct HomeCardNativePresenterTests {
         #expect(try await waitFor {
             fixture.hasSettledCard && fixture.matchesCompactHeight(fraction: 0.35)
         })
-        let card = try #require(fixture.card)
+        var card = try #require(fixture.card)
         let sheet = try #require(card.sheetPresentationController)
         let maximum = fixture.model.motion.maximumDetentHeight
         let bottom = fixture.model.motion.bottomSafeArea
         let expandedHeight = maximum - 80 + bottom
         #expect(sheet.prefersGrabberVisible,
                 "The floating identity bar must keep the normal native card grabber")
-        let surface = try #require(sheet.presentedView)
 
         func expectPOICanvas() {
             #expect(card.view.backgroundColor == UIColor.clear,
@@ -432,21 +421,19 @@ struct HomeCardNativePresenterTests {
 
         fixture.postBackgroundColor = .white
         fixture.open(.posts)
-        #expect(try await waitFor { fixture.matchesCompactHeight(fraction: 0.48) })
-        #expect(sheet.prefersGrabberVisible)
-        #expect(card.view.backgroundColor == UIColor.white)
-        #expect(fixture.card === card,
-                "Switching to Posts must keep the same native host")
+        #expect(try await waitFor { fixture.hasSettledCard && fixture.matchesCompactHeight(fraction: 0.48) })
+        let post = try #require(fixture.card)
+        #expect(post !== card)
+        #expect(post.sheetPresentationController?.prefersGrabberVisible == true)
+        #expect(post.view.backgroundColor == UIColor.white)
         fixture.setExpanded(true)
-        #expect(try await waitFor { abs(card.view.bounds.height - (maximum + bottom)) < 2 },
+        #expect(try await waitFor { abs(post.view.bounds.height - (maximum + bottom)) < 2 },
                 "Posts use the full expanded height without a floating POI header inset")
 
-        // Validate the return direction after UIKit resizes the same native host.
         fixture.open(.personStory)
-        #expect(try await waitFor { fixture.matchesCompactHeight(fraction: 0.35) })
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.main.async { continuation.resume() }
-        }
+        #expect(try await waitFor { fixture.hasSettledCard && fixture.matchesCompactHeight(fraction: 0.35) })
+        card = try #require(fixture.card)
+        let surface = try #require(card.sheetPresentationController?.presentedView)
         #expect(try await waitFor { nativeSurfaceHasSettled(surface) })
         expectPOICanvas()
 
@@ -639,6 +626,7 @@ private final class NativeHomeCardFixture {
             self.model.current.presentNewContent()
             self.synchronize()
         }
+        if model.isMounted && !model.isPresented { synchronize() }
     }
 
     func close() {

@@ -3,40 +3,6 @@ import AVFoundation
 import Combine
 import CoreLocation
 
-/// Caption typing and Bubble selection are independent: editing prose must not
-/// delete an attachment, reset its members, or move the insertion point in UIKit.
-struct MapPostAuthorPlainCaption: View {
-    @Binding var document: MapInlineMemoryDocument
-    var focus: Binding<Bool>?
-    var albumStyle = false
-
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            if document.plainCaption.isEmpty {
-                Text("Write something…").font(albumStyle ? .body : .subheadline).foregroundStyle(.tertiary)
-                    .padding(.top, 4).allowsHitTesting(false).accessibilityHidden(true)
-            }
-            text
-        }
-    }
-
-    private var text: MapInlineMemoryText {
-        let caption = Binding<MapInlineMemoryDocument>(
-            get: { MapInlineMemoryDocument(text: document.plainCaption) },
-            set: { document = document.replacingPlainCaption($0.plainCaption) }
-        )
-        var field = MapInlineMemoryText(document: caption, isEditable: true,
-            bubbleBadge: { _, _, _ in nil }, onInsert: { _ in }, onBubble: { _ in })
-        field.focus = focus
-        field.textStyle = albumStyle ? .body : .subheadline
-        if albumStyle { field.plainAlbumCaption = true }
-        field.insertionAllowed = false
-        field.accessibilityID = "maptalk.editable-post.caption"
-        field.accessibilityName = "Post caption"
-        return field
-    }
-}
-
 private struct RemovePostMapMenu: ViewModifier {
     let remove: () -> Void
     @State private var confirming = false
@@ -65,7 +31,6 @@ struct MapPostAuthorBubbleControl: View {
     let parentTitle: String?
     @Binding var document: MapInlineMemoryDocument
     let editing: Bool
-    let canChange: Bool
     let dark: Bool
     var coordinate: CLLocationCoordinate2D?
     var onOpen: () -> Void = {}
@@ -86,7 +51,7 @@ struct MapPostAuthorBubbleControl: View {
     var body: some View {
         Group {
             if document.groups.isEmpty {
-                if editing && canChange { addButton }
+                if editing { addButton }
             } else if document.groups.count == 1 {
                 pill(0)
             } else {
@@ -102,11 +67,11 @@ struct MapPostAuthorBubbleControl: View {
         .fullScreenCover(item: $route) { route in
             OwnerPostBubbleReplay(selection: route.page,
                 parentIsCurrent: { document.groups == route.groups },
-                authorImport: canChange && editing ? coordinate.map { anchor in
+                authorImport: editing ? coordinate.map { anchor in
                     .init(coordinate: anchor, budget: min(MapPostInlineBubble.maxMembers,
                         MapPostInlineBubble.maxTotalMembers - route.groups(with: []).joined().count),
                         catalog: { catalog() }, isCurrent: { ids in
-                            editing && canChange && env.currentUser.id == route.page.owner
+                            editing && env.currentUser.id == route.page.owner
                                 && document.groups == route.groups(with: ids)
                         }, save: { previous, ids in
                             if previous.isEmpty {
@@ -161,7 +126,7 @@ struct MapPostAuthorBubbleControl: View {
         .buttonStyle(.plain)
         .accessibilityLabel("View map, \(ids.count) memories")
         .accessibilityIdentifier(index == 0 ? baseID : "\(baseID).\(index)")
-        .postMapRemoval(editing && canChange ? {
+        .postMapRemoval(editing ? {
             guard document.groups.indices.contains(index), document.groups[index] == ids else { return }
             document.setGroup([], at: index)
         } : nil)
@@ -307,7 +272,7 @@ struct MapInlineAuthorPicker: View {
         let matches = needle.isEmpty ? scoped : scoped.filter {
             $0.title.localizedCaseInsensitiveContains(needle)
                 || $0.subtitle.localizedCaseInsensitiveContains(needle)
-                || ProfileFilterState.city($0).localizedCaseInsensitiveContains(needle)
+                || CityResolver.shared.name(at: $0.coordinate)?.localizedCaseInsensitiveContains(needle) == true
         }
         let groups = Dictionary(grouping: matches) {
             calendar.startOfDay(for: ProfileFilterState.calendarDay($0))
@@ -321,7 +286,7 @@ struct MapInlineAuthorPicker: View {
                     .onSubmit(of: .search) { isSearchFocused = false }
                     .sheet(isPresented: $showingFilters) {
                         ProfileRangeFilterSheet(entries: entries, filters: $filter)
-                            .presentationDetents([.height(410), .large])
+                            .presentationDetents(ProfileRangeFilterSheet.detents)
                             .presentationDragIndicator(.visible)
                     }
                 List {
@@ -405,7 +370,7 @@ struct MapInlineAuthorPicker: View {
                     HStack(spacing: 10) {
                         MapImage(url: entry.thumbnailURL, thumbnailSize: .init(width: 48, height: 48)) {
                             $0.resizable().scaledToFill()
-                        } placeholder: { UserMapMarker(category: entry.poi?.poi.category ?? .other) }
+                        } placeholder: { UserMapMarker(category: entry.poi?.poi.category ?? .other, highlighted: true) }
                         .frame(width: 48, height: 48).clipShape(RoundedRectangle(cornerRadius: 8))
                         VStack(alignment: .leading, spacing: 3) {
                             Text(verbatim: entry.title).font(.body.weight(.medium)).lineLimit(2)

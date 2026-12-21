@@ -2,7 +2,7 @@ import XCTest
 
 @MainActor
 final class ProfileMapInPlaceTests: XCTestCase {
-    func testOwnerCanTypeAndDiscardInPlace() throws {
+    private func enterEdit() -> (XCUIApplication, XCUIElement, String, XCUIElement, XCUIElement) {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--mymap-layout-comparison", "--compare-fullscreen",
@@ -22,11 +22,27 @@ final class ProfileMapInPlaceTests: XCTestCase {
         XCTAssertTrue(save.waitForExistence(timeout: 4))
         XCTAssertGreaterThan(save.frame.midY, app.frame.height * 0.4)
         XCTAssertFalse(app.keyboards.firstMatch.exists)
-        let readCaption = app.buttons["maptalk.editable-post.read-caption"].firstMatch
-        XCTAssertTrue(readCaption.waitForExistence(timeout: 3))
-        readCaption.tap()
+        return (app, row, postID, save, options)
+    }
+
+    func testUnchangedEditDismissesDirectly() {
+        let (app, row, _, save, _) = enterEdit()
+        defer { app.terminate() }
+        let grip = app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(.init(dx: app.frame.midX, dy: save.frame.minY + 2))
+        grip.press(forDuration: 0.06, thenDragTo: grip.withOffset(.init(dx: 0, dy: app.frame.maxY - grip.screenPoint.y - 25)),
+                   withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(save.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(row.isHittable)
+        XCTAssertFalse(app.buttons["Discard Changes"].exists)
+    }
+
+    func testOwnerCanTypeAndDiscardInPlace() throws {
+        let (app, row, postID, save, options) = enterEdit()
+        defer { app.terminate() }
         let caption = app.descendants(matching: .any)["maptalk.editable-post.caption"].firstMatch
         XCTAssertTrue(caption.waitForExistence(timeout: 4))
+        caption.tap()
         let expanded = NSPredicate { _, _ in save.frame.midY < app.frame.height * 0.25 }
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: expanded, object: save)], timeout: 4), .completed)
         let original = try XCTUnwrap(caption.value as? String)
@@ -48,15 +64,14 @@ final class ProfileMapInPlaceTests: XCTestCase {
         }
         pullDown()
         let compact = NSPredicate { _, _ in save.exists && save.frame.midY > app.frame.height * 0.4 }
-        if !compact.evaluate(with: save), !app.keyboards.firstMatch.exists { pullDown() }
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: compact, object: save)], timeout: 4), .completed)
         let discard = app.buttons["Discard Changes"].firstMatch
         XCTAssertFalse(discard.exists)
         pullDown()
         XCTAssertTrue(discard.waitForExistence(timeout: 4))
         app.buttons["Keep Editing"].firstMatch.tap()
-        XCTAssertTrue(readCaption.waitForExistence(timeout: 3))
-        XCTAssertTrue(readCaption.label.contains("abc"))
+        XCTAssertTrue(caption.waitForExistence(timeout: 3))
+        XCTAssertTrue((caption.value as? String)?.contains("abc") == true)
         pullDown()
         XCTAssertTrue(discard.waitForExistence(timeout: 4))
         discard.tap()

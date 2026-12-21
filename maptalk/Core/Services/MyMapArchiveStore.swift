@@ -180,9 +180,8 @@ final class MyMapArchiveStore: ObservableObject {
         publicBubbleCatalog = publicBubbles
     }
 
-    /// A visibility acknowledgement is not an archive reload. Keep the entry's
-    /// position and immutable Bubble; retire only this parent's shared copies.
-    func withdrawServerPost(_ post: RealPost, bubble: JourneyPost?) {
+    /// A private edit or withdrawal updates just its own archive entry.
+    func upsertPrivateServerPost(_ post: RealPost, bubble: JourneyPost?) {
         guard post.userId == currentUserID, post.visibility == .privateOnly else { return }
         withSnapshotUpdate {
             if let index = privateReels.firstIndex(where: { $0.id == post.id }) {

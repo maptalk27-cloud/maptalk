@@ -3,75 +3,16 @@ import XCTest
 #if targetEnvironment(simulator)
 final class MapNotebookEntryPagingUITests: XCTestCase {
     @MainActor
-    func testDoneReturnsToSamePrivatePreviewWithPublishStillAvailable() throws {
-        continueAfterFailure = false
-        let app = XCUIApplication()
-        app.launchArguments = ["--mock-data", "--map-recommendation-preview", "--map-inline-post-preview",
-                               "--preview-notebook-merge", "--preview-post-publication",
-                               "--preview-notebook-edit-hit-grid", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        app.launch()
-        defer { app.terminate() }
-        let edit = app.buttons["maptalk.editable-post.edit-toggle"].firstMatch
-        let done = app.buttons["maptalk.editable-post.done-editing"].firstMatch
-        let publish = app.buttons.matching(identifier: "maptalk.editable-post.publication")
-            .matching(NSPredicate(format: "label == %@", "Publish")).firstMatch
-        let reader = app.buttons["maptalk.editable-post.read-title"].firstMatch
-        let title = app.textFields["maptalk.editable-post.title"].firstMatch
-        let photos = app.buttons.matching(NSPredicate(format: "label == 'View photo'"))
-        let grabber = app.buttons["Sheet Grabber"].firstMatch
-
-        XCTAssertTrue(edit.waitForExistence(timeout: 8))
-        XCTAssertEqual(reader.label, "Coffee stop")
-        XCTAssertTrue(publish.isHittable)
-        XCTAssertEqual(photos.count, 3)
-        // Start expanded so keyboard avoidance cannot change the baseline detent.
-        photos.firstMatch.tap()
-        let expanded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Expanded"), object: grabber)
-        XCTAssertEqual(XCTWaiter.wait(for: [expanded], timeout: 5), .completed)
-        let actionX = edit.frame.midX, publishX = publish.frame.midX
-        edit.tap()
-        XCTAssertTrue(done.waitForExistence(timeout: 4) && done.isHittable)
-        XCTAssertEqual(done.frame.midX, actionX, accuracy: 4)
-        XCTAssertTrue(publish.isHittable)
-        XCTAssertEqual(publish.frame.midX, publishX, accuracy: 4)
-        title.tap()
-        title.typeText("!")
-        let changed = try XCTUnwrap(title.value as? String)
-        XCTAssertTrue(changed.contains("!"))
-
-        done.tap()
-        XCTAssertTrue(reader.waitForExistence(timeout: 4))
-        XCTAssertEqual(reader.label, changed)
-        XCTAssertTrue(edit.isHittable && publish.isHittable)
-        XCTAssertFalse(done.exists)
-        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
-        XCTAssertEqual(grabber.value as? String, "Expanded")
-        XCTAssertEqual(photos.count, 3)
-
-        edit.tap()
-        XCTAssertTrue(title.waitForExistence(timeout: 4))
-        XCTAssertEqual(title.value as? String, changed)
-        XCTAssertTrue(done.isHittable && publish.isHittable)
-    }
+    func testTapTitleOverGridInCompactCard() { checkTitle(expanded: false, grid: true) }
 
     @MainActor
-    func testPhysicalEditTapWithPortraitGridInCompactCard() {
-        assertEditTapHitsThePrivatePost(expanded: false, grid: true)
-    }
+    func testTapTitleOverGridInExpandedCard() { checkTitle(expanded: true, grid: true) }
 
     @MainActor
-    func testPhysicalEditTapWithPortraitGridInExpandedCard() {
-        assertEditTapHitsThePrivatePost(expanded: true, grid: true)
-    }
+    func testTapTitleOverSinglePhotoInExpandedCard() { checkTitle(expanded: true, grid: false) }
 
     @MainActor
-    func testPhysicalEditTapWithSinglePhotoInExpandedCard() {
-        assertEditTapHitsThePrivatePost(expanded: true, grid: false)
-    }
-
-    @MainActor
-    private func assertEditTapHitsThePrivatePost(expanded: Bool, grid: Bool,
-                                                 file: StaticString = #filePath, line: UInt = #line) {
+    private func checkTitle(expanded: Bool, grid: Bool) {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--map-recommendation-preview", "--map-inline-post-preview",
@@ -80,51 +21,26 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
         app.launchArguments.append(grid ? "--preview-notebook-edit-hit-grid" : "--preview-notebook-edit-hit-single")
         app.launch()
         defer { app.terminate() }
-        let edit = app.buttons["maptalk.editable-post.edit-toggle"].firstMatch
-        let grabber = app.buttons["Sheet Grabber"].firstMatch
-        let readerPhotos = app.buttons.matching(NSPredicate(format: "label == 'View photo'"))
-        XCTAssertTrue(edit.waitForExistence(timeout: 8), file: file, line: line)
-        XCTAssertEqual(readerPhotos.count, grid ? 3 : 1, "Wrong media fixture", file: file, line: line)
-        let compact = grabber.value as? String
-        XCTAssertNotNil(compact, file: file, line: line)
-        XCTAssertNotEqual(compact, "Expanded", file: file, line: line)
-        if expanded {
-            readerPhotos.element(boundBy: 0).tap()
-            let reached = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Expanded"),
-                                                    object: grabber)
-            XCTAssertEqual(XCTWaiter.wait(for: [reached], timeout: 5), .completed, file: file, line: line)
-        }
-
-        // Send a screen-space touch, not XCUIElement.tap(): XCTest mustn't choose an
-        // unobscured activation point when a cropped tile leaks over the label.
-        let rect = edit.frame
-        let x = rect.midX
-        let y = grid && !expanded ? rect.maxY - 6 : rect.midY
-        XCTAssertTrue(app.frame.contains(CGPoint(x: x, y: y)), file: file, line: line)
-        app.coordinate(withNormalizedOffset: .zero)
-            .withOffset(.init(dx: x - app.frame.minX, dy: y - app.frame.minY)).tap()
-
         let title = app.textFields["maptalk.editable-post.title"].firstMatch
-        XCTAssertTrue(title.waitForExistence(timeout: 4), "Edit opened media or the wrong page", file: file, line: line)
-        XCTAssertTrue(title.isHittable, "A photo or picker covers the composer", file: file, line: line)
-        XCTAssertEqual(title.value as? String, "Coffee stop", file: file, line: line)
-        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == 'Replace photo'")).count, grid ? 3 : 1,
-                       file: file, line: line)
-        XCTAssertFalse(app.buttons["experience.media-lightbox.close"].exists, file: file, line: line)
-        XCTAssertFalse(app.keyboards.firstMatch.exists, "Edit mustn't activate the neighboring title field",
-                       file: file, line: line)
-        if grid && !expanded {
-            // The same oversized thumbnails are now Replace buttons. Tapping the
-            // visible title must focus it, not present the system photo picker.
-            let fieldPoint = CGPoint(x: title.frame.minX + 12, y: title.frame.midY)
-            app.coordinate(withNormalizedOffset: .zero)
-                .withOffset(.init(dx: fieldPoint.x - app.frame.minX, dy: fieldPoint.y - app.frame.minY)).tap()
-            title.typeText("!")
-            XCTAssertTrue((title.value as? String)?.contains("!") == true, file: file, line: line)
-        }
+        let publish = app.buttons["maptalk.editable-post.publication"].firstMatch
+        let grabber = app.buttons["Sheet Grabber"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        XCTAssertEqual(title.value as? String, "Coffee stop")
+        let photos = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'post-matrix.gallery.photo.'"))
+        XCTAssertEqual(photos.count, grid ? 3 : 1)
+        if expanded { grabber.swipeUp() }
+        XCTAssertTrue(publish.isHittable)
+        let point = CGPoint(x: title.frame.minX + 12, y: title.frame.midY)
+        app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(.init(dx: point.x - app.frame.minX, dy: point.y - app.frame.minY)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
+        app.typeText("!")
+        XCTAssertTrue((title.value as? String)?.contains("!") == true)
+        XCTAssertTrue(publish.isHittable)
+        XCTAssertEqual(photos.count, grid ? 3 : 1)
+        XCTAssertFalse(app.buttons["experience.media-lightbox.close"].exists)
     }
 
-    /// Opt in on a disposable simulator seeded with at least two sample photos.
     @MainActor
     func testImportPhotosOnTheMapThenPullDownAndEditAgain() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["MAPTALK_SEEDED_MEDIA_TESTS"] == "1")
@@ -143,13 +59,11 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
             marker.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.4)).tap()
         }
         openPost()
-        let edit = app.buttons["maptalk.editable-post.edit-toggle"].firstMatch
-        XCTAssertTrue(edit.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["maptalk.editable-post.add-photos"].firstMatch.waitForExistence(timeout: 5))
         let single = XCTAttachment(screenshot: app.screenshot())
         single.name = "Private post — single photo and caption"
         single.lifetime = .keepAlways
         add(single)
-        edit.tap()
         app.buttons["maptalk.editable-post.add-photos"].firstMatch.tap()
         let photos = app.images.matching(NSPredicate(format: "label CONTAINS[c] 'Photo' AND NOT label CONTAINS[c] 'Video'"))
         XCTAssertTrue(photos.element(boundBy: 1).waitForExistence(timeout: 10), "Seed two photos into the test simulator.")
@@ -158,11 +72,10 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
             app.coordinate(withNormalizedOffset: .zero).withOffset(.init(dx: frame.midX, dy: frame.midY)).tap()
         }
         let accept = app.buttons.matching(NSPredicate(
-            format: "identifier != %@ AND (label == 'Done' OR label == 'Add' OR label BEGINSWITH 'Add (')",
-            "maptalk.editable-post.done-editing")).firstMatch
+            format: "label == 'Done' OR label == 'Add' OR label BEGINSWITH 'Add ('")).firstMatch
         XCTAssertTrue(accept.waitForExistence(timeout: 4))
         accept.tap()
-        let tiles = app.buttons.matching(NSPredicate(format: "label == 'Replace photo'"))
+        let tiles = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'post-matrix.gallery.photo.'"))
         XCTAssertTrue(tiles.element(boundBy: 2).waitForExistence(timeout: 10))
         let imported = XCTAttachment(screenshot: app.screenshot())
         imported.name = "Private post — imported grid"
@@ -175,17 +88,7 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
         touch.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
         XCTAssertTrue(grabber.waitForNonExistence(timeout: 5), "A compact editor should close from the grid.")
         openPost()
-        // Picking up a title briefly and releasing inside the card isn't Organize Map.
-        let title = app.buttons["maptalk.editable-post.read-title"].firstMatch
-        XCTAssertTrue(title.waitForExistence(timeout: 5))
-        title.press(forDuration: 0.65)
         let field = app.textFields["maptalk.editable-post.title"].firstMatch
-        // If iOS delivered the title button's tap on release, we're already
-        // editing. Otherwise the reader must still offer Edit, not Organize Map.
-        if !field.exists {
-            XCTAssertTrue(edit.waitForExistence(timeout: 3) && edit.isHittable)
-            edit.tap()
-        }
         XCTAssertTrue(tiles.element(boundBy: 2).waitForExistence(timeout: 4))
         XCTAssertTrue(field.isHittable)
         field.tap()
@@ -203,15 +106,15 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
         app.launch()
         defer { app.terminate() }
 
-        let title = app.buttons["maptalk.editable-post.read-title"].firstMatch
-        let photo = app.buttons["View photo"].firstMatch
+        let title = app.textFields["maptalk.editable-post.title"].firstMatch
+        let photo = app.descendants(matching: .any)["post-matrix.gallery.photo.0"].firstMatch
         let grabber = app.buttons["Sheet Grabber"].firstMatch
         let publish = app.buttons.matching(identifier: "maptalk.editable-post.publication")
             .matching(NSPredicate(format: "label == %@", "Publish")).firstMatch
         XCTAssertTrue(publish.waitForExistence(timeout: 8))
         XCTAssertTrue(title.isHittable && grabber.exists && photo.isHittable)
         XCTAssertFalse(app.keyboards.firstMatch.exists)
-        let originalTitle = title.label
+        let originalTitle = title.value as? String
         let compact = try XCTUnwrap(grabber.value as? String)
         XCTAssertNotEqual(compact, "Expanded", "The fixture must start on a compact private Post.")
         let compactY = grabber.frame.midY
@@ -237,7 +140,7 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
             bounced.isInverted = true
             XCTAssertEqual(XCTWaiter.wait(for: [bounced], timeout: 0.55), .completed)
             XCTAssertTrue(publish.isHittable && title.isHittable)
-            XCTAssertEqual(title.label, originalTitle)
+            XCTAssertEqual(title.value as? String, originalTitle)
             XCTAssertFalse(app.keyboards.firstMatch.exists)
             if value == compact {
                 XCTAssertEqual(grabber.frame.midY, compactY, accuracy: 12)
@@ -255,7 +158,7 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
     }
 
     @MainActor
-    func testSwipingPastTheFirstPostStaysInReadingMode() {
+    func testSwipingPastTheFirstDraftKeepsSelection() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--map-recommendation-preview", "--map-inline-post-preview",
@@ -264,23 +167,21 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
         app.launch()
         defer { app.terminate() }
 
-        let reader = app.buttons["maptalk.editable-post.read-title"].firstMatch
         let draft = app.textFields["maptalk.editable-post.title"].firstMatch
-        XCTAssertTrue(reader.waitForExistence(timeout: 8))
-        let title = reader.label
-        let y = app.buttons["View photo"].firstMatch.frame.midY - app.frame.minY
+        XCTAssertTrue(draft.waitForExistence(timeout: 8))
+        let title = draft.value as? String
+        let y = app.descendants(matching: .any)["post-matrix.gallery.photo.0"].firstMatch.frame.midY - app.frame.minY
         let origin = app.coordinate(withNormalizedOffset: .zero)
         let left = origin.withOffset(.init(dx: app.frame.width * 0.16, dy: y))
         let right = origin.withOffset(.init(dx: app.frame.width * 0.84, dy: y))
         left.press(forDuration: 0.05, thenDragTo: right, withVelocity: .slow, thenHoldForDuration: 0.05)
-        XCTAssertTrue(reader.waitForExistence(timeout: 4))
-        XCTAssertEqual(reader.label, title)
-        XCTAssertFalse(draft.exists)
+        XCTAssertTrue(draft.waitForExistence(timeout: 4))
+        XCTAssertEqual(draft.value as? String, title)
         XCTAssertFalse(app.keyboards.firstMatch.exists)
     }
 
     @MainActor
-    func testPrivatePhotoExpandsThenOpensLightboxWithoutChangingPost() {
+    func testDraftLightboxReturnsToSamePost() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--map-recommendation-preview", "--map-inline-post-preview",
@@ -288,17 +189,15 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
                                "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
         defer { app.terminate() }
-        let title = app.buttons["maptalk.editable-post.read-title"].firstMatch
+        let title = app.textFields["maptalk.editable-post.title"].firstMatch
         XCTAssertTrue(title.waitForExistence(timeout: 8))
-        let originalTitle = title.label
-        let photo = app.buttons["View photo"].firstMatch
+        let originalTitle = title.value as? String
+        let photo = app.descendants(matching: .any)["post-matrix.gallery.photo.0"].firstMatch
         let close = app.buttons["experience.media-lightbox.close"].firstMatch
         XCTAssertTrue(photo.isHittable)
-        photo.tap()
         let grabber = app.buttons["Sheet Grabber"].firstMatch
-        let expanded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Expanded"), object: grabber)
-        XCTAssertEqual(XCTWaiter.wait(for: [expanded], timeout: 5), .completed)
-        XCTAssertFalse(close.exists)
+        grabber.swipeUp()
+        XCTAssertEqual(grabber.value as? String, "Expanded")
         photo.tap()
         XCTAssertTrue(close.waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["1 / 1"].exists)
@@ -307,7 +206,7 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
         start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.05)
         XCTAssertTrue(close.waitForNonExistence(timeout: 5))
         XCTAssertTrue(photo.waitForExistence(timeout: 5))
-        XCTAssertEqual(title.label, originalTitle)
+        XCTAssertEqual(title.value as? String, originalTitle)
         XCTAssertEqual(grabber.value as? String, "Expanded")
 
         // The dismissed lightbox must give the next downward stroke back to
@@ -347,44 +246,23 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
         card.name = "Publishing sample — private card"
         card.lifetime = .keepAlways
         add(card)
-        // The private tile must actually play, not just enlarge the same poster.
-        let video = app.buttons["View video"].firstMatch
+        let video = app.descendants(matching: .any)["post-matrix.gallery.photo.0"].firstMatch
         XCTAssertTrue(video.isHittable)
         video.tap()
-        let closeVideo = app.buttons["Close video"].firstMatch
+        let closeVideo = app.buttons["experience.media-lightbox.close"].firstMatch
         XCTAssertTrue(closeVideo.waitForExistence(timeout: 4))
         closeVideo.tap()
         XCTAssertTrue(video.waitForExistence(timeout: 3))
         publish.tap()
-        XCTAssertTrue(app.buttons["Publish Publicly"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["Publish to Friends"].exists)
-        let menu = XCTAttachment(screenshot: app.screenshot())
-        menu.name = "Publishing sample — audience menu"
-        menu.lifetime = .keepAlways
-        add(menu)
-        app.buttons["Publish Publicly"].tap()
-        let displayCaption = app.descendants(matching: .any).matching(NSPredicate(
-            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "experience.real.caption.", "Friday with friends")).firstMatch
-        XCTAssertTrue(displayCaption.waitForExistence(timeout: 5))
-        let videoPost = XCTAttachment(screenshot: app.screenshot())
-        videoPost.name = "Published sample — standard video Post"
-        videoPost.lifetime = .keepAlways
-        add(videoPost)
-        let audience = app.buttons.matching(identifier: "maptalk.editable-post.publication")
-            .matching(NSPredicate(format: "label == %@", "Public")).firstMatch
-        XCTAssertTrue(audience.isHittable)
-        audience.tap()
-        app.buttons["Publish to Friends"].tap()
-        let friends = app.buttons.matching(identifier: "maptalk.editable-post.publication")
-            .matching(NSPredicate(format: "label == %@", "Friends")).firstMatch
-        XCTAssertTrue(friends.waitForExistence(timeout: 4))
-        friends.tap()
-        app.buttons["Unpublish"].tap()
-        XCTAssertTrue(publish.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Friends"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Private"].exists)
+        app.buttons["Friends"].tap()
+        app.alerts.buttons["Cancel"].tap()
+        XCTAssertTrue(publish.waitForExistence(timeout: 3))
     }
 
     @MainActor
-    func testPublicationPreviewSelectsAudienceAndReturnsTheSamePostToEditing() throws {
+    func testCancellingShareKeepsDraftEditable() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--map-recommendation-preview", "--map-inline-post-preview",
@@ -393,118 +271,35 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
         app.launch()
         defer { app.terminate() }
 
-        let edit = app.buttons["maptalk.editable-post.edit-toggle"].firstMatch
-        let publication = app.buttons.matching(identifier: "maptalk.editable-post.publication")
-        func control(_ label: String) -> XCUIElement {
-            publication.matching(NSPredicate(format: "label == %@", label)).firstMatch
-        }
-        func choose(_ label: String, from status: String) {
-            let trigger = control(status)
-            XCTAssertTrue(trigger.waitForExistence(timeout: 8))
-            trigger.tap()
-            let action = app.buttons[label].firstMatch
-            XCTAssertTrue(action.waitForExistence(timeout: 4))
-            action.tap()
-        }
-        func component(_ prefix: String) -> XCUIElement {
-            app.descendants(matching: .any)
-                .matching(NSPredicate(format: "identifier BEGINSWITH %@", prefix)).firstMatch
-        }
-        func capture(_ name: String) {
-            let image = XCTAttachment(screenshot: app.screenshot())
-            image.name = name
-            image.lifetime = .keepAlways
-            add(image)
-        }
-
-        XCTAssertTrue(edit.waitForExistence(timeout: 8))
-        let title = app.descendants(matching: .any).matching(identifier: "maptalk.editable-post.read-title").firstMatch
-        let caption = app.buttons["maptalk.editable-post.read-caption"].firstMatch
-        XCTAssertTrue(title.waitForExistence(timeout: 4))
-        XCTAssertTrue(caption.waitForExistence(timeout: 4))
-        let originalTitle = title.label
-        let originalCaption = caption.label
-        let privateAuthor = component("maptalk.editable-post.author")
-        let privatePhoto = app.buttons["View photo"].firstMatch
-        XCTAssertTrue(privateAuthor.waitForExistence(timeout: 4))
-        XCTAssertTrue(privatePhoto.isHittable)
-        XCTAssertFalse(component("experience.real.toggle-like.").exists)
-        XCTAssertFalse(component("experience.real.comments.").exists)
-        let handle = privateAuthor.label.trimmingCharacters(in: CharacterSet(charactersIn: "@ "))
-        XCTAssertFalse(handle.isEmpty)
-        let authorX = privateAuthor.frame.minX, captionX = caption.frame.minX, photoX = privatePhoto.frame.minX
-        let grabber = app.buttons["Sheet Grabber"].firstMatch
-        let detent = try XCTUnwrap(grabber.value as? String)
-        XCTAssertNotEqual(detent, "Expanded")
-        capture("01 Private — same photo Post")
-        var firstPublishedCaptionID: String?
-        for _ in 0..<2 {
-            choose("Publish Publicly", from: "Publish")
-            XCTAssertTrue(control("Public").waitForExistence(timeout: 4))
-            // This is the actual reader's own accessibility ID, not a preview wrapper or a disabled edit field.
-            let displayedCaption = app.descendants(matching: .any).matching(NSPredicate(
-                format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "experience.real.caption.", originalCaption
-            )).firstMatch
-            XCTAssertTrue(displayedCaption.waitForExistence(timeout: 4), "The standard Post must show the saved caption.")
-            if let firstPublishedCaptionID {
-                XCTAssertEqual(displayedCaption.identifier, firstPublishedCaptionID, "Republishing must keep the same Post ID.")
-            } else {
-                firstPublishedCaptionID = displayedCaption.identifier
-                let author = component("experience.real.author.")
-                let photo = component("experience.real.photo.")
-                XCTAssertTrue(author.waitForExistence(timeout: 4) && photo.isHittable)
-                capture("02 Published — same photo Post")
-                XCTAssertEqual(grabber.value as? String, detent)
-                XCTAssertEqual(author.label.trimmingCharacters(in: CharacterSet(charactersIn: "@ ")), handle)
-                // Allow native sheet rounding and the extra owner's actions, but not
-                // a jump by a whole avatar gutter during publication.
-                XCTAssertEqual(displayedCaption.frame.minX, captionX, accuracy: 5)
-                XCTAssertEqual(photo.frame.minX, photoX, accuracy: 5)
-                XCTAssertEqual(author.frame.minX, authorX, accuracy: 5)
-            }
-            XCTAssertFalse(edit.exists, "A shared entry must be read-only.")
-            XCTAssertFalse(caption.exists, "The notebook must not remain underneath as the active card.")
-            choose("Unpublish", from: "Public")
-            XCTAssertTrue(control("Publish").waitForExistence(timeout: 4))
-            XCTAssertTrue(edit.waitForExistence(timeout: 4))
-            XCTAssertFalse(displayedCaption.exists)
-            XCTAssertEqual(title.label, originalTitle, "Unpublishing should leave the original card open.")
-            XCTAssertEqual(caption.label, originalCaption)
-        }
-
-        // Verify the UI doesn't merely *look* editable after withdrawal. Use a
-        // physical tap and send keys to the app (not element.typeText's autofocus).
-        edit.tap()
-        let body = app.textViews["maptalk.editable-post.caption"].firstMatch
-        XCTAssertTrue(body.waitForExistence(timeout: 4))
-        body.coordinate(withNormalizedOffset: .init(dx: 0.85, dy: 0.6)).tap()
+        let title = app.textFields["maptalk.editable-post.title"].firstMatch
+        let caption = app.descendants(matching: .any)["maptalk.editable-post.caption"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        let originalTitle = try XCTUnwrap(title.value as? String)
+        let originalCaption = try XCTUnwrap(caption.value as? String)
+        let publish = app.buttons["maptalk.editable-post.publication"].firstMatch
+        publish.tap()
+        app.buttons["Friends"].firstMatch.tap()
+        app.alerts.buttons["Cancel"].firstMatch.tap()
+        XCTAssertEqual(title.value as? String, originalTitle)
+        XCTAssertEqual(caption.value as? String, originalCaption)
+        caption.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
         app.typeText(" sunset")
-        let altered = try XCTUnwrap(body.value as? String)
-        XCTAssertTrue(altered.contains(" sunset"))
-        let done = app.buttons["maptalk.editable-post.done-editing"].firstMatch
-        done.tap()
-        XCTAssertTrue(caption.waitForExistence(timeout: 4))
-        XCTAssertEqual(caption.label, altered)
-        XCTAssertEqual(title.label, originalTitle)
-        XCTAssertTrue(control("Publish").exists, "Editing after withdrawal doesn't share the Post.")
-        edit.tap()
-        XCTAssertTrue(body.waitForExistence(timeout: 4))
-        XCTAssertEqual(body.value as? String, altered)
+        XCTAssertTrue((caption.value as? String)?.contains(" sunset") == true)
+        XCTAssertTrue(publish.isHittable)
     }
 
     @MainActor
     func testRestingOnPublishedPhotoBeforePullingDownStillClosesCard() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["--mock-data", "--map-recommendation-preview", "--map-inline-post-preview",
-            "--preview-notebook-merge", "--preview-post-publication", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchArguments = ["--mock-data", "--mymap-layout-comparison", "--compare-fullscreen",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
         defer { app.terminate() }
-        let menu = app.buttons["maptalk.editable-post.publication"].firstMatch
-        XCTAssertTrue(menu.waitForExistence(timeout: 8))
-        menu.tap()
-        app.buttons["Publish Publicly"].firstMatch.tap()
+        let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "profile-b.row.post:")).element(boundBy: 1)
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.tap()
         let photo = app.descendants(matching: .any).matching(NSPredicate(
             format: "identifier BEGINSWITH %@", "experience.real.photo.")).firstMatch
         let grabber = app.buttons["Sheet Grabber"].firstMatch
@@ -568,10 +363,10 @@ final class MapNotebookEntryPagingUITests: XCTestCase {
         let single = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
             "maptalk.mock-post.marker.", "Coffee stop")).firstMatch
         single.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.4)).tap()
-        let saved = app.buttons.matching(identifier: "maptalk.editable-post.read-title")
-            .matching(NSPredicate(format: "label == %@", "Coffee stop")).firstMatch
+        let saved = app.textFields["maptalk.editable-post.title"].firstMatch
         let dots = app.descendants(matching: .any).matching(identifier: "maptalk.editable-post.page-control").firstMatch
         XCTAssertTrue(saved.waitForExistence(timeout: 5))
+        XCTAssertEqual(saved.value as? String, "Coffee stop")
         XCTAssertFalse(dots.exists)
     }
 }

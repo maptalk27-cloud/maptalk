@@ -230,8 +230,8 @@ final class BackendAccountUITests: XCTestCase {
             if suffix == 2 {
                 let view = app.buttons["View video"].firstMatch
                 XCTAssertTrue(view.waitForExistence(timeout: 10) && view.isHittable)
-                let body = app.buttons["maptalk.editable-post.read-caption"].firstMatch
-                XCTAssertEqual(body.label, title)
+                let body = app.descendants(matching: .any)["maptalk.editable-post.caption"].firstMatch
+                XCTAssertEqual(body.value as? String, title)
                 view.tap()
                 let close = app.buttons["Close video"].firstMatch
                 XCTAssertTrue(close.waitForExistence(timeout: 10) && close.isHittable, "A real private video should play in this card")
@@ -242,7 +242,7 @@ final class BackendAccountUITests: XCTestCase {
                 XCTAssertEqual(caption.label, title)
                 XCTAssertTrue(app.frame.contains(CGPoint(x: caption.frame.midX, y: caption.frame.midY)),
                               "The tapped Post must be visible before any swipes, not just in the pager's cache.")
-                XCTAssertFalse(app.buttons["maptalk.editable-post.edit-toggle"].exists)
+                XCTAssertFalse(app.textFields["maptalk.editable-post.title"].exists)
             }
             keepChatScreenshot(title, in: app)
             app.buttons["profile-a.focused-map.back"].tap()

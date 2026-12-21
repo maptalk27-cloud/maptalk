@@ -137,7 +137,7 @@ final class ProfileBTests: XCTestCase {
             if id.hasSuffix("9122") {
                 XCTAssertTrue(app.buttons["experience.real.comments." + id].firstMatch.exists)
             }
-            XCTAssertFalse(app.buttons["maptalk.editable-post.edit-toggle"].exists)
+            XCTAssertFalse(app.textFields["maptalk.editable-post.title"].exists)
             XCTAssertFalse(app.buttons["profile.post.edit-caption"].exists)
             XCTAssertFalse(app.textViews["post.caption.editor"].exists)
             let back = app.buttons["profile-a.return-list"]
@@ -229,7 +229,7 @@ final class ProfileBTests: XCTestCase {
         let history = app.descendants(matching: .any)["saved-place.history-card"].firstMatch
         XCTAssertTrue(history.waitForExistence(timeout: 6))
         XCTAssertTrue(app.buttons["Unsave place"].firstMatch.exists)
-        XCTAssertFalse(app.buttons["maptalk.editable-post.edit-toggle"].exists)
+        XCTAssertFalse(app.textFields["maptalk.editable-post.title"].exists)
         let back = app.buttons["profile-a.focused-map.back"]
         XCTAssertTrue(back.isHittable)
         back.tap()
@@ -290,6 +290,30 @@ final class ProfileBTests: XCTestCase {
     }
 
     @MainActor
+    func testGeographicFilterExcludesLandmarkNames() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--mock-data", "--profile-b-trial", "-AppleLanguages", "(en)"]
+        app.launch()
+        let visits = app.buttons["profile-c.tab.visit"]
+        XCTAssertTrue(visits.waitForExistence(timeout: 8))
+        visits.tap()
+        let filter = app.buttons["profile-c.filter"]
+        filter.tap()
+        let search = app.textFields["profile.filter.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        let place = "Neon Pier Park"
+        XCTAssertFalse(app.buttons[place].exists)
+        search.tap()
+        search.typeText(place + "\n")
+        XCTAssertTrue(app.staticTexts["No matching regions or cities"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons[place].exists)
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Show '")).firstMatch.tap()
+        XCTAssertTrue(search.waitForNonExistence(timeout: 4))
+        XCTAssertEqual(filter.value as? String, "No filters")
+    }
+
+    @MainActor
     func testOwnerLayerSelectionIsIndependent() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -308,7 +332,15 @@ final class ProfileBTests: XCTestCase {
             let layer = app.buttons["profile-c.map.layer." + kind]
             XCTAssertTrue(layer.waitForExistence(timeout: 4))
             layer.tap()
-            app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Show '")).firstMatch.tap()
+            if kind == "post" {
+                let title = app.staticTexts["Type"]
+                let start = app.coordinate(withNormalizedOffset: .zero)
+                    .withOffset(CGVector(dx: app.frame.midX, dy: title.frame.midY))
+                start.press(forDuration: 0.08, thenDragTo: app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.94)))
+                XCTAssertTrue(layer.waitForNonExistence(timeout: 3))
+            } else {
+                app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Show '")).firstMatch.tap()
+            }
             let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", expected.joined(separator: ";")), object: list)
             XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 5), .completed)
         }

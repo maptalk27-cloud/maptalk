@@ -453,7 +453,7 @@ private struct POIChromeHostingView: View {
             FriendStoryContentView(group: data.group, page: page,
                 pageIndex: data.group.pages.firstIndex { $0.id == page.id } ?? 0,
                 pagerPages: data.group.pages, pagerUserProvider: { _ in nil },
-                selectedPageID: $state.pageID, viewedKeys: [], isExpanded: false, isPlaybackActive: false,
+                selectedPageID: $state.pageID, viewedKeys: [], detent: .constant(.medium), isPlaybackActive: false,
                 onPreviousPage: {}, onNextPage: {}, onSelectPage: { _ in }, onExpand: {}, onClose: {},
                 onJourney: { _, _ in }, onReadReady: { _ in }, journeyProvider: { _ in nil },
                 userProvider: { _ in nil }, placeProvider: { _ in nil })

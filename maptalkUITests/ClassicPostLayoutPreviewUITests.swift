@@ -9,6 +9,32 @@ final class ClassicPostLayoutPreviewUITests: XCTestCase {
     func testCompactDraftClosesFromTitle() { checkCompactPull(offset: 0) }
 
     @MainActor
+    func testTypedTitleCanCollapseThenDismiss() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--mock-data", "--classic-post-layout-preview", "--preview-empty-map"]
+        app.launch()
+        defer { app.terminate() }
+        let title = app.textFields["maptalk.editable-post.title"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        title.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
+        title.typeText(" Morning")
+        XCTAssertTrue((title.value as? String)?.contains("Morning") == true)
+        XCTAssertLessThan(title.frame.midY, app.frame.height * 0.4)
+        func pull() {
+            let grip = app.coordinate(withNormalizedOffset: .zero).withOffset(.init(dx: app.frame.midX, dy: title.frame.minY - 8))
+            grip.press(forDuration: 0.05, thenDragTo: grip.withOffset(.init(dx: 0, dy: min(app.frame.height * 0.55, app.frame.maxY - grip.screenPoint.y - 22))),
+                       withVelocity: .fast, thenHoldForDuration: 0)
+        }
+        pull()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 4))
+        XCTAssertGreaterThan(title.frame.midY, app.frame.height * 0.4)
+        pull()
+        XCTAssertTrue(title.waitForNonExistence(timeout: 4))
+    }
+
+    @MainActor
     func testGrabberClosesAfterCancelledCardLift() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -56,7 +82,7 @@ final class ClassicPostLayoutPreviewUITests: XCTestCase {
         XCTAssertTrue(add.waitForExistence(timeout: 10))
         let resting = add.frame.midY
         XCTAssertGreaterThan(resting, app.frame.maxY - 100)
-        app.buttons["maptalk.editable-post.read-caption"].firstMatch.tap()
+        app.descendants(matching: .any)["maptalk.editable-post.caption"].firstMatch.tap()
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 4))
         app.typeText(" One more line")
@@ -74,7 +100,6 @@ final class ClassicPostLayoutPreviewUITests: XCTestCase {
         }
         pullDown(from: title.frame.minY - 8)
         XCTAssertTrue(keyboard.waitForNonExistence(timeout: 4))
-        if title.frame.midY < app.frame.height * 0.4 { pullDown(from: app.frame.midY) }
         XCTAssertGreaterThan(title.frame.midY, app.frame.height * 0.4)
         XCTAssertEqual(add.frame.midY, resting, accuracy: 16)
         XCTAssertFalse(app.buttons["Discard Changes"].exists)
@@ -262,9 +287,9 @@ final class ClassicPostLayoutPreviewUITests: XCTestCase {
             if distance < 0 { XCTAssertLessThan(menu.frame.minY, top - 80) }
             else { XCTAssertEqual(photo.frame.minY, initial.minY, accuracy: 2) }
         }
-        app.buttons["maptalk.editable-post.read-caption"].firstMatch.tap()
+        app.descendants(matching: .any)["maptalk.editable-post.caption"].firstMatch.tap()
         app.typeText("hello")
-        XCTAssertTrue((app.textViews["maptalk.editable-post.caption"].firstMatch.value as? String)?.contains("hello") == true)
+        XCTAssertTrue((app.descendants(matching: .any)["maptalk.editable-post.caption"].firstMatch.value as? String)?.contains("hello") == true)
     }
 
     /// Compare the production multi-page sheet to F before touching either caption.
@@ -301,7 +326,7 @@ final class ClassicPostLayoutPreviewUITests: XCTestCase {
 
     /// Real editor/reader and their menus; only the store and the two photos are fixtures.
     @MainActor
-    func testPrivateAlbumPublishesAndWithdrawsInPlace() {
+    func testDraftKeepsBubbleAfterCancellingShareAndDelete() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--classic-post-layout-preview", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
@@ -315,20 +340,16 @@ final class ClassicPostLayoutPreviewUITests: XCTestCase {
         let pencil = button("edit-bubble")
         XCTAssertTrue(menu.waitForExistence(timeout: 12))
         XCTAssertTrue(read.isHittable && !pencil.exists, "The map is the single entry point.")
-        XCTAssertFalse(button("edit-toggle").exists)
+        XCTAssertFalse(app.buttons["Save changes"].exists)
         XCTAssertTrue(button("add-photos").isHittable)
         menu.tap()
-        XCTAssertTrue(app.buttons["Delete Post"].firstMatch.exists)
-        app.buttons["Publish Publicly"].firstMatch.tap()
-        XCTAssertTrue(app.buttons["Last light on the water"].firstMatch.waitForExistence(timeout: 5))
-        menu.tap()
-        XCTAssertFalse(app.buttons["Delete Post"].firstMatch.exists)
-        app.buttons["Unpublish"].firstMatch.tap()
+        app.buttons["Friends"].firstMatch.tap()
+        app.alerts.buttons["Cancel"].firstMatch.tap()
         XCTAssertTrue(read.waitForExistence(timeout: 5))
         XCTAssertTrue(read.label.contains("2 memories"))
         XCTAssertTrue(!pencil.exists && button("add-photos").isHittable)
-        menu.tap()
-        app.buttons["Delete Post"].firstMatch.tap()
+        app.buttons["Post options"].firstMatch.tap()
+        app.buttons["Delete"].firstMatch.tap()
         let cancel = app.buttons["Cancel"].firstMatch
         XCTAssertTrue(cancel.waitForExistence(timeout: 3))
         cancel.tap()

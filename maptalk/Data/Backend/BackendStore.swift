@@ -2052,7 +2052,7 @@ final class BackendStore: ObservableObject {
             // A Post being withdrawn doesn't change any place, road, pending
             // upload or other Post. In particular, don't remount the whole
             // background map while its owner's card is changing reader.
-            archive.withdrawServerPost(privatePost, bubble: journey(for: id))
+            archive.upsertPrivateServerPost(privatePost, bubble: journey(for: id))
             if ownPublicReels.contains(where: { $0.id == id }) {
                 ownPublicReels.removeAll { $0.id == id }
                 ownPublicSnapshots.send((ownPublicPOIs, ownPublicReels))
@@ -2287,7 +2287,19 @@ final class BackendStore: ObservableObject {
             knownMemories[saved.id] = saved
             if privateOverrides[saved.id] != nil { privateOverrides[saved.id] = saved }
         }
-        rebuildLocalProjections()
+        // A draft receipt cannot change the public Feed, POIs or shared
+        // profiles. Reuse the single-Post archive update, not a full reload.
+        if accepted.allSatisfy({ $0.visibility == "private" && $0.postCompleted != true &&
+            $0.publishedAt == nil && $0.cluster == nil }) {
+            remember(accepted)
+            archive.withSnapshotUpdate {
+                for post in project(accepted).reels {
+                    archive.upsertPrivateServerPost(post, bubble: nil)
+                }
+            }
+        } else {
+            rebuildLocalProjections()
+        }
         // Content and position changes are never withdrawal events.
         organizerArchiveChanges.send(())
         do { try await persistLocalState() }

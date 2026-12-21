@@ -22,9 +22,6 @@ private func isMapPostRemoveTouch(_ touchedView: UIView?) -> Bool {
 struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
     static let sustainedDuration: TimeInterval = 0.45
     var isEnabled = true
-    /// The owner also sets Map.interactionModes to [] while moving a Post.
-    /// Empty-map holds leave this false and retain ordinary map interaction.
-    var isDragging = false
     var minimumPressDuration: TimeInterval = Self.sustainedDuration
     /// Optional pre-recognition hit test in the same SwiftUI global space as
     /// the phase callbacks. A rejected point leaves native map gestures alone.
@@ -41,8 +38,7 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
     let onBegan: (CGPoint, UIWindow?, CGSize) -> Void
 
     func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
-        Coordinator(isEnabled: isEnabled, isDragging: isDragging,
-                    converter: converter, shouldBeginAtPoint: shouldBeginAtPoint,
+        Coordinator(isEnabled: isEnabled, converter: converter, shouldBeginAtPoint: shouldBeginAtPoint,
                     onCancelled: onCancelled)
     }
 
@@ -64,7 +60,6 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
     func updateUIGestureRecognizer(_ recognizer: UILongPressGestureRecognizer, context: Context) {
         (recognizer as? ReleaseTrackingHold)?.nextDuration = minimumPressDuration
         context.coordinator.isEnabled = isEnabled
-        context.coordinator.isDragging = isDragging
         context.coordinator.converter = context.converter
         context.coordinator.shouldBeginAtPoint = shouldBeginAtPoint
         context.coordinator.onCancelled = onCancelled
@@ -156,6 +151,18 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
     private final class ReleaseTrackingHold: UILongPressGestureRecognizer {
         var releaseInWindow: CGPoint?
         var nextDuration: TimeInterval?
+        private var trackingFinger = false
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            // Yield before UIKit can turn a second finger into a release or drop.
+            guard !trackingFinger, touches.count == 1 else {
+                state = state == .possible ? .failed : .cancelled
+                return
+            }
+            trackingFinger = true
+            super.touchesBegan(touches, with: event)
+        }
+
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
             if let touch = touches.first, let window = touch.window {
                 releaseInWindow = touch.location(in: window)
@@ -164,6 +171,7 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
         }
         override func reset() {
             super.reset()
+            trackingFinger = false
             releaseInWindow = nil
             // The first long press enters organizing while still tracking the
             // original finger. The next touch must not require that hold again.
@@ -175,7 +183,6 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var isEnabled: Bool
-        var isDragging: Bool
         var converter: CoordinateSpaceConverter
         var shouldBeginAtPoint: ((CGPoint) -> Bool)?
         var onCancelled: ((CGPoint) -> Void)?
@@ -185,11 +192,10 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
         var windowOffset: CGSize = .zero
         var stationaryRelease: StationaryRelease?
         var pickup = MapNotebookPickupTravel()
-        init(isEnabled: Bool, isDragging: Bool, converter: CoordinateSpaceConverter,
+        init(isEnabled: Bool, converter: CoordinateSpaceConverter,
              shouldBeginAtPoint: ((CGPoint) -> Bool)?,
              onCancelled: ((CGPoint) -> Void)?) {
             self.isEnabled = isEnabled
-            self.isDragging = isDragging
             self.converter = converter
             self.shouldBeginAtPoint = shouldBeginAtPoint
             self.onCancelled = onCancelled
@@ -208,7 +214,7 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            isEnabled && !isMapPostRemoveTouch(touch.view)
+            isEnabled && (gestureRecognizer.numberOfTouches > 0 || !isMapPostRemoveTouch(touch.view))
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -239,7 +245,7 @@ struct MapPostCreationLongPress: UIGestureRecognizerRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            !isDragging && Self.isMapTransform(otherGestureRecognizer)
+            otherGestureRecognizer is UIPinchGestureRecognizer || otherGestureRecognizer is UIRotationGestureRecognizer
         }
 
         private static func isMapTransform(_ recognizer: UIGestureRecognizer) -> Bool {

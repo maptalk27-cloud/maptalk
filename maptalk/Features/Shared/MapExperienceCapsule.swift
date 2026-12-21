@@ -11,7 +11,18 @@ import SwiftUI
 final class MapExperiencePresentation: ObservableObject {
     @Published private(set) var compactDetent: PresentationDetent
 
-    @Published var isPresented = false
+    // SwiftUI writes false when dismissal starts. The selected content still
+    // belongs to the outgoing sheet until its onDismiss callback.
+    private enum Phase { case closed, presented, closing }
+    @Published private var phase: Phase = .closed
+    var isMounted: Bool { phase != .closed }
+    var isPresented: Bool {
+        get { phase == .presented }
+        set {
+            if newValue { phase = .presented }
+            else if isPresented { phase = .closing }
+        }
+    }
     @Published var detent: PresentationDetent
     @Published private(set) var contentRevision = 0
     @Published private(set) var isResettingPresentation = false
@@ -102,6 +113,8 @@ final class MapExperiencePresentation: ObservableObject {
     /// should then keep their selected map item intact.
     @discardableResult
     func didDismiss() -> Bool {
+        guard phase == .closing else { return true }
+        phase = .closed
         if isResettingPresentation {
             isResettingPresentation = false
             detent = compactDetent
@@ -176,6 +189,27 @@ final class MapExperiencePresentation: ObservableObject {
             guard let self, self.resetToken == token else { return }
             self.isPresented = false
         }
+    }
+}
+
+extension View {
+    /// The native sheet owns the transition. Hosts only release their selection
+    /// after the animation finishes, even when a pull and a close overlap.
+    func mapCardSheet<Sheet: View>(_ presentation: MapExperiencePresentation,
+                                   enabled: Bool = true,
+                                   onUserDismiss: @escaping () -> Void = {},
+                                   onDismiss: @escaping () -> Void,
+                                   @ViewBuilder content: @escaping () -> Sheet) -> some View {
+        sheet(isPresented: Binding(
+            get: { enabled && presentation.isPresented },
+            set: { presented in
+                guard enabled, !presented, presentation.isPresented else { return }
+                onUserDismiss()
+                presentation.dismiss(preservingDetent: true)
+            }
+        ), onDismiss: {
+            if !presentation.didDismiss() { onDismiss() }
+        }, content: content)
     }
 }
 

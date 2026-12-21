@@ -40,14 +40,14 @@ enum PrivatePostTextIssue: LocalizedError {
 
 /// Independent from the publication outbox: an edit never changes the bytes
 /// of an older publish retry. Desired UI state and a frozen request coexist.
-struct PrivateMapPostSyncQueue: Codable {
-    struct Acknowledgement: Codable {
+nonisolated struct PrivateMapPostSyncQueue: Codable, Sendable {
+    struct Acknowledgement: Codable, Sendable {
         var record: MapEditablePostRecord
         var revision: Int
         var hasServerLocationIdentity = true
     }
 
-    struct Mutation: Codable {
+    struct Mutation: Codable, Sendable {
         let id: UUID
         let records: [MapEditablePostRecord]
         let expectedRevisions: [UUID: Int]
@@ -68,7 +68,10 @@ struct PrivateMapPostSyncQueue: Codable {
     /// User-chosen recovery never declares an uncertain request uncommitted.
     /// Keep its exact snapshot for recovery; it is not automatically replayed.
     var recoveredMutations: [Mutation] = []
+}
 
+@MainActor
+extension PrivateMapPostSyncQueue {
     func needsSync(_ record: MapEditablePostRecord) -> Bool {
         guard let acknowledged = acknowledged[record.id] else { return !record.isPlacementOnly }
         if acknowledged.record.isPlacementOnly || record.isPlacementOnly {
@@ -299,13 +302,22 @@ struct PrivateMapPostSyncQueue: Codable {
     }
 }
 
-struct PrivateMapPostEditorDiskState: Codable {
+nonisolated struct PrivateMapPostEditorDiskState: Codable, Sendable {
     let formatVersion: Int
     let namespace: String
-    let records: [MapEditablePostRecord]
+    var records: [MapEditablePostRecord]
     let preferredRecordIDs: [UUID: UUID]
-    let queue: PrivateMapPostSyncQueue
+    var queue: PrivateMapPostSyncQueue
     var unsettledLocationIDs: Set<UUID> = []
     /// Device-only owner folder labels; older state files have no such metadata.
     var notebookCollections: [UUID: NotebookCollectionMetadata]? = nil
+
+    func write(to file: URL) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700, .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            try JSONEncoder().encode(self).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch { return false }
+    }
 }

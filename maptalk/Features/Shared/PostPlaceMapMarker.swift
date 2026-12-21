@@ -11,7 +11,6 @@ struct PostPlaceMapMarker: View {
     let post: RealPost
     let count: Int
     let isSelected: Bool
-    var firstMediaOnly = false
 
     var body: some View {
         VStack(spacing: -2) {
@@ -23,7 +22,7 @@ struct PostPlaceMapMarker: View {
                         .rotationEffect(.degrees(7))
                         .offset(x: 3, y: -3)
                 }
-                PostMediaCover(attachments: post.attachments, side: Self.photoRect.width, firstOnly: firstMediaOnly)
+                PostMediaCover(attachments: post.attachments, side: Self.photoRect.width, firstOnly: true)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .padding(3)
                     .background(.white, in: RoundedRectangle(cornerRadius: 13))

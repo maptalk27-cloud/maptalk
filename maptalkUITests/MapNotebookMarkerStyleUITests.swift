@@ -79,18 +79,17 @@ final class MapNotebookMarkerStyleUITests: XCTestCase {
         group.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.4)).tap()
         let card = app.descendants(matching: .any)["maptalk.editable-post.card"].firstMatch
         XCTAssertTrue(card.waitForExistence(timeout: 4))
-        let edit = app.buttons.matching(identifier: "maptalk.editable-post.edit-toggle")
-        XCTAssertTrue(edit.firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.textFields["maptalk.editable-post.title"].firstMatch.waitForExistence(timeout: 4))
         func assertNoHeaderChrome(file: StaticString = #filePath, line: UInt = #line) {
             XCTAssertFalse(app.buttons["maptalk.editable-post.close"].exists, file: file, line: line)
             XCTAssertFalse(app.descendants(matching: .any)["maptalk.editable-post.audience"].exists, file: file, line: line)
             XCTAssertFalse(app.buttons["Done"].exists, file: file, line: line)
         }
         assertNoHeaderChrome()
-        try XCTUnwrap(edit.allElementsBoundByAccessibilityElement.first(where: \.isHittable)).tap()
         XCTAssertTrue(app.buttons["maptalk.editable-post.add-photos"].firstMatch.waitForExistence(timeout: 4))
-        XCTAssertTrue(app.buttons["maptalk.editable-post.delete-entry"].firstMatch.exists,
-                      "Editing an existing private entry should still offer deletion.")
+        app.buttons["Post options"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Delete"].firstMatch.waitForExistence(timeout: 3))
+        app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.15)).tap()
         assertNoHeaderChrome()
         let grabber = app.buttons["Sheet Grabber"].firstMatch
         XCTAssertTrue(grabber.waitForExistence(timeout: 4))

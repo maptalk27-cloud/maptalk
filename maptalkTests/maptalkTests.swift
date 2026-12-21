@@ -614,14 +614,10 @@ struct maptalkTests {
 
     @Test
     @MainActor
-    func timelineFallbackDoesNotRenameAnotherCity() {
-        let resolver = TimelineCityResolver()
+    func unresolvedCoordinateDoesNotBorrowAnotherCity() {
+        let resolver = CityResolver(defaults: nil)
         let portland = CLLocationCoordinate2D(latitude: 45.5152, longitude: -122.6784)
-
-        let label = resolver.label(for: portland)
-
-        #expect(label.hasPrefix("Lat "))
-        #expect(label.contains("Seattle") == false)
+        #expect(resolver.name(at: portland) == nil)
     }
 
     @Test

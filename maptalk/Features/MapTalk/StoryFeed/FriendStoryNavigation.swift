@@ -70,24 +70,17 @@ enum FriendStoryLayout {
     }
 }
 
-/// Visual styling only. The home presenter owns native size and transition.
+/// The home presenter still owns the POI surface.
 struct FriendStorySheetChrome: ViewModifier {
     @ObservedObject var presentation: MapExperiencePresentation
     @ObservedObject var navigation: FriendStoryNavigation
     @ObservedObject var motion: ProfileCardSheetMotion
-    var feedPresentation: MapTalkFeedPresentation = .personStory
-    @Environment(\.postCardPalette) private var palette
-
     func body(content: Content) -> some View {
-        let isPost = feedPresentation == .posts && navigation.routes.isEmpty
         content
             .environment(\.profileCardSheetMotion, motion)
-            .background(isPost ? AnyShapeStyle(palette.background) : AnyShapeStyle(.thinMaterial))
+            .background(.thinMaterial)
             .onChangeCompat(of: navigation.routes.last?.id) { _ in motion.isPaging = false }
-            .onChangeCompat(of: MapTalkCardContentIdentity(
-                flow: feedPresentation, revision: presentation.contentRevision)) { _ in
-                motion.isPaging = false
-            }
+            .onChangeCompat(of: presentation.contentRevision) { _ in motion.isPaging = false }
     }
 }
 
@@ -318,6 +311,7 @@ struct FriendStoryFlow: View {
     @State private var placeHistoryLoadFailed: Set<UUID> = []
     @State private var authoritativeVisitCounts: [BackendPOIVisitCountKey: Int] = [:]
     @State private var visitCountRevision = 0
+    @StateObject private var postPagerMotion = ProfileCardSheetMotion(compactFraction: ProfileCardPagingLayout.postFraction)
 
     private enum PlaceHistoryStatus { case loading, loadingMore, loaded, unavailable }
 
@@ -329,7 +323,18 @@ struct FriendStoryFlow: View {
         !isCurrentPlace || isExpanded
     }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if feedPresentation == .posts {
+            PostSheet(detent: $detent, blocked: navigation.isBrowsingBubble) { sheet in
+                pages(postSheet: sheet)
+                    .environment(\.profileCardSheetMotion, postPagerMotion)
+            }
+        } else {
+            pages(postSheet: nil).interactiveDismissDisabled(isExpanded)
+        }
+    }
+
+    private func pages(postSheet: PostSheetContent?) -> some View {
         ZStack {
             if let session = navigation.session,
                let group = session.currentGroup,
@@ -351,7 +356,7 @@ struct FriendStoryFlow: View {
                         set: { selectPagerPage($0, fromAuthorID: group.authorID, fromPageID: page.id) }
                     ),
                     viewedKeys: viewedKeys,
-                    isExpanded: isExpanded,
+                    detent: $detent,
                     isPlaybackActive: allowsPlayback && scenePhase == .active && navigation.routes.isEmpty,
                     onPreviousPage: { movePage(-1) },
                     onNextPage: { movePage(1) },
@@ -369,6 +374,7 @@ struct FriendStoryFlow: View {
                     userProvider: userProvider,
                     placeProvider: placeProvider,
                     feedPresentation: feedPresentation,
+                    postSheet: postSheet,
                     readDwellMilliseconds: readDwellMilliseconds,
                     showsVisitExpression: feedPresentation == .personStory,
                     showsPersonalVisitCount: feedPresentation == .personStory,
@@ -816,20 +822,18 @@ struct FriendStoryFlow: View {
     }
 }
 
-/// One native surface, two independent browsing/detent owners. Switching
-/// content keeps the surface mounted. During native opening/closing, only the
-/// latest entry request waits for that transition to finish.
+/// A flow keeps its own sheet while paging. Switching hosts waits for dismissal.
 @MainActor
 final class MapTalkCardPresentation: ObservableObject {
     let poi: MapExperiencePresentation
     let posts: MapExperiencePresentation
+    let drafts: MapExperiencePresentation
     let motion = ProfileCardSheetMotion()
     let sources = MapTalkCardSourceRegistry()
 
     @Published private(set) var activeFlow: MapTalkFeedPresentation = .personStory
-    @Published private(set) var isPresented = false
-    // The model closes before UIKit finishes zooming back to the source.
-    @Published private(set) var isMounted = false
+    var isPresented: Bool { current.isPresented }
+    var isMounted: Bool { current.isMounted }
     // The departing card still owns its source until UIKit finishes or cancels.
     // New entry taps wait until this physical transition completes.
     @Published private(set) var closingContent: MapTalkCardContentIdentity?
@@ -838,9 +842,12 @@ final class MapTalkCardPresentation: ObservableObject {
         isMounted ? (closingContent?.flow ?? activeFlow) : nil
     }
 
+    private func owner(for flow: MapTalkFeedPresentation) -> MapExperiencePresentation {
+        flow == .posts ? posts : poi
+    }
+
     var current: MapExperiencePresentation { owner(for: activeFlow) }
 
-    private var isReplacingContent = false
     private var isNativeTransitioning = false
     private var pendingPresentation: (flow: MapTalkFeedPresentation, action: () -> Void)?
     // UIKit sets isBeingDismissed before its appearance/delegate callbacks.
@@ -854,8 +861,13 @@ final class MapTalkCardPresentation: ObservableObject {
                                        keepsSheetMountedOnSelection: true)
         posts = MapExperiencePresentation(compactDetent: .fraction(postCompactFraction),
                                          keepsSheetMountedOnSelection: true)
-        observe(poi, flow: .personStory)
-        observe(posts, flow: .posts)
+        drafts = MapExperiencePresentation(compactDetent: .fraction(postCompactFraction),
+                                          keepsSheetMountedOnSelection: true)
+        for owner in [poi, posts, drafts] {
+            owner.objectWillChange.sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }.store(in: &subscriptions)
+        }
     }
 
     func perform(in flow: MapTalkFeedPresentation, action: @escaping () -> Void) {
@@ -867,22 +879,14 @@ final class MapTalkCardPresentation: ObservableObject {
             pendingPresentation = (flow, action)
             return
         }
-        if flow == activeFlow {
-            action()
+        let outgoing = drafts.isMounted ? drafts : current
+        if outgoing.isMounted && (!outgoing.isPresented || outgoing !== owner(for: flow)) {
+            pendingPresentation = (flow, action)
+            if outgoing.isPresented { outgoing.dismiss(preservingDetent: true) }
             return
         }
-        let previousFlow = activeFlow
-        let previous = current
-        isReplacingContent = true
-        activeFlow = flow
+        if activeFlow != flow { activeFlow = flow }
         action()
-        if current.isPresented {
-            previous.dismiss(preservingDetent: true)
-        } else if previous.isPresented {
-            // A guarded/invalid request must not close the card already open.
-            activeFlow = previousFlow
-        }
-        isReplacingContent = false
     }
 
     func nativePresentationChanged(_ presented: Bool) {
@@ -928,28 +932,10 @@ final class MapTalkCardPresentation: ObservableObject {
     @discardableResult
     func didDismiss(_ flow: MapTalkFeedPresentation) -> Bool {
         guard flow == activeFlow, !isPresented else { return true }
-        _ = current.didDismiss()
-        isMounted = false
-        return false
-    }
-
-    private func owner(for flow: MapTalkFeedPresentation) -> MapExperiencePresentation {
-        flow == .posts ? posts : poi
-    }
-
-    private func observe(_ owner: MapExperiencePresentation, flow: MapTalkFeedPresentation) {
-        owner.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }.store(in: &subscriptions)
-        owner.$isPresented.removeDuplicates().sink { [weak self] presented in
-            guard let self, self.activeFlow == flow else { return }
-            if presented {
-                self.isMounted = true
-                self.isPresented = true
-            } else if self.isPresented && !self.isReplacingContent {
-                self.isPresented = false
-            }
-        }.store(in: &subscriptions)
+        // The SwiftUI host has already finished its lifecycle; UIKit reports
+        // the same event directly.
+        if current.isMounted { _ = current.didDismiss() }
+        return resumePendingPresentation() && isPresented
     }
 
 }

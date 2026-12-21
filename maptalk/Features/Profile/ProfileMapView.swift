@@ -203,8 +203,12 @@ struct ProfileMapView: View {
     private func leaveOverview() {
         if !isGuestPreview, let actualCamera { onLeaveOverview(.camera(actualCamera)) }
         flight.cancelActiveTransition()
-        if card != nil { presentation.dismiss(preservingDetent: true) }
-        onBackToList(listPostID)
+        if card != nil {
+            returnToList = true
+            closeFocusedCard()
+        } else {
+            onBackToList(listPostID)
+        }
     }
 
     private var mapFilters: Binding<Bool> {
@@ -215,15 +219,8 @@ struct ProfileMapView: View {
         })
     }
 
-    private var cardPresented: Binding<Bool> {
-        Binding(get: { presentation.isPresented }, set: { presented in
-            // Only the sheet's own dismissal returns a list swipe to the grid.
-            // Map actions dismiss through presentation.dismiss() and stay in place.
-            if !presented, presentation.isPresented, listPostIDs != nil, !editingPosts {
-                returnToList = true
-            }
-            presentation.isPresented = presented
-        })
+    private func rememberListReturn() {
+        if listPostIDs != nil && !editingPosts { returnToList = true }
     }
 
     var body: some View {
@@ -268,7 +265,7 @@ struct ProfileMapView: View {
                 if onPostMap, let ownerTools {
                     ownerTools(postEditor.editing, mapFilters)
                         .disabled(ownerPinDrag.isActive)
-                        .padding(.trailing, 15).padding(.top, 8)
+                        .padding(.horizontal, 15).padding(.top, 8)
                 }
             }
             .overlay(alignment: .bottom) {
@@ -314,10 +311,7 @@ struct ProfileMapView: View {
             .onChange(of: focusedOwnerHistoryIsMissing) { _, missing in
                 if missing { closeFocusedCard() }
             }
-            .sheet(isPresented:cardPresented,onDismiss: {
-                guard card != nil, !presentation.didDismiss() else { return }
-                finishSelection()
-            }) {
+            .mapCardSheet(presentation, onUserDismiss: rememberListReturn, onDismiss: finishSelection) {
                 cardContents(vp)
                     .fullScreenCover(item: $openedBubble) { journey in
                         if !isGuestPreview {
@@ -370,7 +364,7 @@ struct ProfileMapView: View {
         let trace = MapPostPlacementArea(polygons: ownerTools != nil ? placementArea.polygons : [],
                                          scheme: colorScheme, editing: editingPosts || ownerPinDrag.isActive)
         return MapReader { proxy in
-            Map(position:$position, interactionModes: ownerPinDrag.isActive ? [] : .all) {
+            Map(position:$position, interactionModes: editor.mapInteractionModes) {
                 trace
                 if !index.roads.isEmpty {
                     RecordedRoadLayer(roads: index.roads, selectedID: focusedRoadID,
@@ -395,10 +389,7 @@ struct ProfileMapView: View {
             .mapStyle(.standard(elevation:.flat))
             .mapControls {}
             .gesture(editor.hold(proxy: proxy, frame: frame, clusters: posts.layout))
-            .overlay {
-                trace.highlight(ownerPinDrag, using: proxy, frame: frame)
-                editor.overlay(proxy: proxy, frame: frame)
-            }
+            .overlay { editor.overlay(proxy: proxy, frame: frame) }
             .background { editor.outsideTap }
             .accessibilityIdentifier("profile-a.unified-map")
             .modifier(MapPostTraceUpdates(cache: placementArea, environment: environment,
@@ -493,7 +484,7 @@ struct ProfileMapView: View {
                         }
                     }
             } else if let poi=pin.representative.poi {
-                UserMapMarker(category:poi.poi.category).scaleEffect(active ? 1.2 : 1)
+                UserMapMarker(category: poi.poi.category, highlighted: active).scaleEffect(active ? 1.2 : 1)
                     .overlay(alignment:.topTrailing) {
                         if pin.isSaved {
                             Image(systemName:"bookmark.fill").font(.system(size:9,weight:.bold))
@@ -650,15 +641,15 @@ struct ProfileMapView: View {
     }
     private func notebookCard(_ entry: ProfileEntry, store: MapPostStore, viewport: MapCameraViewport) -> some View {
         let bubble = currentEntry.flatMap { OwnerMapPostBubbleRead(entry: $0, guestView: isGuestPreview, in: environment) }
-        return MapEditablePostCard(store: store, isExpanded: presentation.isExpanded,
-            drag: ownerTools != nil ? ownerPinDrag : nil, includesOriginalPosts: true,
-            originalProvider: profileOriginal, listPostIDs: listPostIDs,
-            ownerNotebook: ownerTools == nil ? nil : environment.mapPostNotebook,
-            journeyProvider: ownerBubble(for:), userProvider: environment.user(for:),
-            onOpenBubble: { if !isGuestPreview { openedBubble = $0 } }, onExpand: presentation.expand,
-            onClose: { cardPresented.wrappedValue = false })
-            .inMapSheet(detent: presentation.nativeDetentSelection())
-            .id(entry.id)
+        return PostSheet(detent: presentation.nativeDetentSelection()) { sheet in
+            MapEditablePostCard(store: store, sheet: sheet, drag: ownerTools != nil ? ownerPinDrag : nil,
+                originalProvider: profileOriginal, listPostIDs: listPostIDs,
+                ownerNotebook: ownerTools == nil ? nil : environment.mapPostNotebook,
+                journeyProvider: ownerBubble(for:), userProvider: environment.user(for:),
+                onOpenBubble: { if !isGuestPreview { openedBubble = $0 } },
+                onClose: { rememberListReturn(); closeFocusedCard() })
+                .id(entry.id)
+        }
             .environment(\.appEnv, previewingSelf ? .detachedReaderPreview : environment)
             .environment(\.allowsOriginalPostCaptionEdit, false)
             .environment(\.experienceLiveMediaHydrationEnabled, !previewingSelf)
@@ -705,7 +696,7 @@ struct ProfileMapView: View {
         }
     }
     private func closeFocusedCard() {
-        guard returnToList else {
+        guard returnToList, card?.notebookStore == nil else {
             presentation.dismiss(preservingDetent: true)
             return
         }

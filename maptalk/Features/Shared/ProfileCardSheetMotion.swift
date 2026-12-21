@@ -397,7 +397,7 @@ private final class ProfileCardSheetController: UIViewController, CardSheetHeigh
     }
 }
 
-/// Observe a compact editor's native dismissal without competing with the sheet's pan.
+/// Observe a refused native dismissal without installing a second pan gesture.
 struct CardDismissAttempt: UIViewControllerRepresentable {
     let onAttempt: () -> Void
 

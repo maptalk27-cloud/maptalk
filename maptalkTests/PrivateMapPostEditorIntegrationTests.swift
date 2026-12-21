@@ -77,10 +77,10 @@ struct PrivateMapPostEditorIntegrationTests {
 
         // Editing after withdrawal is not another publication or a new draft.
         var privateAgain = try #require(editor.selectedRecord)
-        #expect(!privateAgain.isPlacementOnly && editor.showsComposerLayout(for: privateAgain, editingRecordID: privateAgain.id))
+        #expect(!privateAgain.isPlacementOnly)
         privateAgain.caption = "New private text on the original Post"
         editor.update(privateAgain)
-        #expect(editor.finishComposing(first.id))
+        editor.commitPendingEdits()
         try await waitUntil { context.backend.ownedMemories[first.id]?.editRevision == 4 && !editor.isSyncing }
         editor.close()
         let reopenedEditor = context.makeEditor()
@@ -268,13 +268,13 @@ struct PrivateMapPostEditorIntegrationTests {
         mapEntry.ownerOriginalBubbleIDs = []
         #expect(mapIDs() == nil)
         #expect(edited.photos.map(\.id) == [cover.id] && edited.caption == parent.caption)
-        #expect(c.editor.showsComposerLayout(for: edited, editingRecordID: parentID))
+        #expect(c.editor.canShareOriginalBubble(edited))
         let available = c.backend.ownerLegacyBubbleItems(parentID: parentID)
         #expect(Set(available.map(\.id)) == [frozen.id, removed.id], "The actual owner picker must include a snapshot whose live row is gone")
 
         edited.legacyBubbleMemberIDs = [added.id, frozen.id]
         c.editor.update(edited)
-        #expect(c.editor.finishComposing(parentID))
+        c.editor.commitPendingEdits()
         try await waitUntil { c.backend.ownedMemories[parentID]?.editRevision == 6 && !c.editor.isSyncing }
         #expect(c.fixture.publications.isEmpty)
         let beforeSharing = try #require(c.backend.ownedMemories[parentID])
@@ -296,7 +296,7 @@ struct PrivateMapPostEditorIntegrationTests {
         var privateAgain = secondEdit
         privateAgain.caption = "An updated memory"
         c.editor.update(privateAgain)
-        #expect(c.editor.finishComposing(parentID))
+        c.editor.commitPendingEdits()
         try await waitUntil { c.backend.ownedMemories[parentID]?.editRevision == 9 && !c.editor.isSyncing }
         c.editor.close()
         let reopened = c.makeEditor()
@@ -333,7 +333,7 @@ struct PrivateMapPostEditorIntegrationTests {
         var draft = try #require(c.editor.selectedRecord)
         draft.legacyBubbleMemberIDs = []
         c.editor.update(draft)
-        #expect(c.editor.finishComposing(parentID))
+        c.editor.commitPendingEdits()
         try await waitUntil { c.backend.ownedMemories[parentID]?.editRevision == 3 && !c.editor.isSyncing }
         #expect(c.backend.ownedMemories[parentID]?.cluster?.members.isEmpty == true)
         c.editor.close()
@@ -345,7 +345,7 @@ struct PrivateMapPostEditorIntegrationTests {
         #expect(empty.id == parentID && empty.legacyBubbleMemberIDs == [] && !empty.isPlacementOnly)
         empty.legacyBubbleMemberIDs = [member.id]
         reopened.update(empty)
-        #expect(reopened.finishComposing(parentID))
+        reopened.commitPendingEdits()
         try await waitUntil { c.backend.ownedMemories[parentID]?.editRevision == 4 && !reopened.isSyncing }
         let restored = try #require(c.backend.ownedMemories[parentID])
         #expect(restored.cluster?.id == parentID && restored.cluster?.members.map(\.id) == [member.id])
@@ -372,7 +372,7 @@ struct PrivateMapPostEditorIntegrationTests {
     }
 
     @Test
-    func swipingPastAnUntitledSavedPostKeepsItInReadingMode() async throws {
+    func swipingPastAnUntitledSavedPostKeepsSelection() async throws {
         let context = PrivateEditorContext()
         defer { context.finish() }
         var original = context.fixture.record()
@@ -385,12 +385,11 @@ struct PrivateMapPostEditorIntegrationTests {
         #expect(!editor.selectNeighbor(in: editor.recordsAtSelectedPlace, offset: -1))
         #expect(editor.recordsAtSelectedPlace.map(\.id) == [saved.id])
         #expect(editor.selectedID == saved.id && context.fixture.edits.isEmpty)
-        #expect(!editor.showsComposerLayout(for: saved, editingRecordID: nil))
-        #expect(editor.showsComposerLayout(for: saved, editingRecordID: saved.id))
+        #expect(editor.mapObservation.snapshot.recordIDs.contains(saved.id) && saved.isDraft)
     }
 
     @Test
-    func donePreviewsTheSameFreshPrivatePostWithoutPublishing() async throws {
+    func savingTitleKeepsTheSameDraftWithoutPublishing() async throws {
         let context = PrivateEditorContext()
         defer { context.finish() }
         context.fixture.titlesAvailable = true
@@ -398,18 +397,18 @@ struct PrivateMapPostEditorIntegrationTests {
         let editor = context.editor
         editor.openNew(at: .init(latitude: 47.61, longitude: -122.33))
         var draft = try #require(editor.selectedRecord)
-        #expect(!editor.finishComposing(draft.id))
-        #expect(editor.selectedID == draft.id && editor.showsComposerLayout(for: draft, editingRecordID: nil))
+        #expect(draft.title == nil && draft.caption.isEmpty)
+        #expect(editor.selectedID == draft.id && draft.isDraft)
         #expect(context.fixture.edits.isEmpty && context.fixture.publications.isEmpty)
 
         draft.title = "Only a title"
         editor.update(draft)
-        #expect(editor.finishComposing(draft.id))
+        editor.commitPendingEdits()
         let preview = try #require(editor.selectedRecord)
         #expect(preview.id == draft.id && preview.locationID == draft.locationID)
         #expect(preview.title == draft.title && preview.audience == .privateOnly)
-        #expect(!editor.showsComposerLayout(for: preview, editingRecordID: nil))
-        #expect(editor.showsComposerLayout(for: preview, editingRecordID: preview.id))
+        let local = try context.diskState()
+        #expect(local.records.first { $0.id == preview.id } == preview && preview.isDraft)
 
         try await waitUntil { context.backend.ownedMemories[draft.id]?.title == draft.title && !editor.isSyncing }
         #expect(editor.selectedID == draft.id)
@@ -417,7 +416,7 @@ struct PrivateMapPostEditorIntegrationTests {
         editor.select(draft.id)
         let reopened = try #require(editor.selectedRecord)
         #expect(reopened.id == draft.id && reopened.title == draft.title)
-        #expect(!editor.showsComposerLayout(for: reopened, editingRecordID: nil))
+        #expect(reopened.isDraft)
         #expect(context.backend.ownedMemories[draft.id]?.visibility == "private")
         #expect(context.fixture.publications.isEmpty && context.backend.postFeedReels.value.isEmpty)
     }
@@ -436,7 +435,7 @@ struct PrivateMapPostEditorIntegrationTests {
         let addedID = sibling.id
         editor.select(addedID)
         var added = try #require(editor.selectedRecord)
-        #expect(added.placeName.isEmpty && !editor.opensInComposition(added))
+        #expect(added.placeName.isEmpty)
         added.title = "Sunday walk"
         editor.update(added)
         editor.close()
@@ -449,7 +448,7 @@ struct PrivateMapPostEditorIntegrationTests {
         copy.select(addedID)
         let restored = try #require(copy.selectedRecord)
         #expect(restored.locationID == first.locationId && restored.title == "Sunday walk" && restored.placeName.isEmpty)
-        #expect(!copy.opensInComposition(restored) && copy.showsDeleteInEditor(for: restored))
+        #expect(copy.canDeleteEntry(restored.id))
         #expect(copy.recordsAtSelectedPlace.count == 2)
     }
 
@@ -491,7 +490,7 @@ struct PrivateMapPostEditorIntegrationTests {
         #expect(persisted.title == nil && persisted.caption == first.caption && persisted.placeName == first.locationName)
         context.editor.select(first.id)
         let reopened = try #require(context.editor.selectedRecord)
-        #expect(!context.editor.opensInComposition(reopened) && context.editor.showsDeleteInEditor(for: reopened))
+        #expect(context.editor.canDeleteEntry(reopened.id))
     }
 
     @Test
@@ -574,6 +573,29 @@ struct PrivateMapPostEditorIntegrationTests {
     }
 
     @Test
+    func switchingAndClosingImmediatelyKeepsTheLastEdit() async throws {
+        let c = PrivateEditorContext()
+        defer { c.finish() }
+        let first = c.fixture.record(), second = c.fixture.record()
+        try await c.seed([first, second])
+        c.editor.select(first.id)
+        var row = try #require(c.editor.selectedRecord)
+        row.caption = "First draft"
+        c.editor.update(row)
+        c.editor.select(second.id)
+        #expect(c.editor.selectedID == second.id)
+        c.editor.select(first.id)
+        #expect(c.editor.selectedRecord?.caption == row.caption)
+        row.caption = "Last edit"
+        c.editor.update(row)
+        c.editor.close()
+        #expect(c.editor.selectedID == nil)
+        try await waitUntil { c.backend.ownedMemories[first.id]?.caption == "Last edit" && !c.editor.isSyncing }
+        let saved = try c.diskState()
+        #expect(saved.records.first { $0.id == first.id }?.caption == "Last edit")
+    }
+
+    @Test
     func unfinishedNameIsLocalOnlyAndErasingItBeforeCloseRemovesThePin() async throws {
         let context = PrivateEditorContext()
         defer { context.finish() }
@@ -592,7 +614,7 @@ struct PrivateMapPostEditorIntegrationTests {
         context.editor.update(draft)
         context.editor.close()
         #expect(context.editor.records.isEmpty)
-        #expect(try context.diskState().records.isEmpty)
+        try await waitUntil { (try? context.diskState().records.isEmpty) == true }
         #expect(context.fixture.edits.isEmpty)
     }
 

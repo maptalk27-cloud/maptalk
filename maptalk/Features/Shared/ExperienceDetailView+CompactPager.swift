@@ -1264,11 +1264,11 @@ struct CompactRealCard: View {
             .onAppear { if !hasMedia { onMediaReady?() } }
         } else if let original = privateMapOriginal {
             MapOriginalBubbleControl(parentID: real.id, parentTitle: PostCaption.displayTitle(real.albumTitle, createdAt: real.createdAt), cluster: original.cluster, ids: original.ids,
-                editing: false, enabled: false, backend: original.backend, save: { _ in })
+                editing: false, backend: original.backend, save: { _ in })
                 .onAppear { if !hasMedia { onMediaReady?() } }
         } else if let document = privateMapDocument {
             MapPostAuthorBubbleControl(parentID: real.id, parentTitle: PostCaption.displayTitle(real.albumTitle, createdAt: real.createdAt), document: .constant(document), editing: false,
-                canChange: false, dark: isSingleVideo || !usesNeutralAppearance || postCardPalette == .black)
+                dark: isSingleVideo || !usesNeutralAppearance || postCardPalette == .black)
                 .onAppear { if !hasMedia { onMediaReady?() } }
         }
     }

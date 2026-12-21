@@ -36,57 +36,67 @@ struct MapPostPlacementArea: MapContent {
         }
     }
 
-    // Camera gestures are disabled during pickup. Project only for the lift;
-    // only the gradient below observes the moving tip.
-    @ViewBuilder
-    func highlight(_ drag: MapEditablePostPinDrag, using proxy: MapProxy, frame: CGRect) -> some View {
-        if drag.isActive, !polygons.isEmpty {
-            TraceHighlight(drag: drag, ink: colors.edge, outline: visibleOutline(proxy, frame: frame))
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
+    // The archive already owns the merged outline. Only animate a transient
+    // wash over it; never rebuild the union during the animation.
+    func checkIn(at coordinate: CLLocationCoordinate2D, using proxy: MapProxy,
+                 completion: @escaping () -> Void) -> some View {
+        CheckInPulse(coordinate: coordinate, proxy: proxy,
+                     ink: colors.edge, fill: colors.fill, completion: completion)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
-    private func visibleOutline(_ proxy: MapProxy, frame: CGRect) -> Path {
-        var visible = MKMapRect.null
-        for x in [frame.minX, frame.maxX] {
-            for y in [frame.minY, frame.maxY] {
-                guard let corner = proxy.convert(CGPoint(x: x, y: y), from: .global) else { return Path() }
-                visible = visible.union(MKMapRect(origin: MKMapPoint(corner), size: .init(width: 1, height: 1)))
-            }
-        }
-        var path = Path()
-        for part in polygons where part.polygon.boundingMapRect.intersects(visible) {
-            for ring in [part.polygon] + (part.polygon.interiorPolygons ?? []) where ring.pointCount > 1 {
-                let points = ring.points()
-                var start = true
-                for i in 0...ring.pointCount {
-                    let point = points[i % ring.pointCount]
-                    guard let p = proxy.convert(point.coordinate, to: .global) else { start = true; continue }
-                    if start { path.move(to: p) } else { path.addLine(to: p) }
-                    start = false
-                }
-            }
-        }
-        return path
-    }
-
-    private struct TraceHighlight: View {
-        let drag: MapEditablePostPinDrag
+    private struct CheckInPulse: View {
+        let coordinate: CLLocationCoordinate2D
+        let proxy: MapProxy
         let ink: Color
-        let outline: Path
+        let fill: Color
+        let completion: () -> Void
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var projection: (point: CGPoint, radius: CGFloat?, start: Date)?
 
         var body: some View {
+            let spreads = !reduceMotion
+            let duration = spreads ? 0.8 : 0.42
             GeometryReader { geometry in
-                let frame = geometry.frame(in: .global)
-                let tip = drag.tip
-                Canvas { context, _ in
-                    context.translateBy(x: -frame.minX, y: -frame.minY)
-                    context.clip(to: Path(CGRect(x: tip.x - 80, y: tip.y - 80, width: 160, height: 160)))
-                    context.stroke(outline, with: .radialGradient(
-                        Gradient(colors: [ink, ink.opacity(0)]), center: tip, startRadius: 10, endRadius: 80
-                    ), lineWidth: 1.25)
+                let frame = geometry.frame(in: .local)
+                if let projection, frame.contains(projection.point) {
+                    let reach = min(projection.radius ?? frame.width * 0.52, max(frame.width, frame.height) * 0.72)
+                    TimelineView(.animation) { clock in
+                        let t = min(1, max(0, clock.date.timeIntervalSince(projection.start) / duration))
+                        let side = 12 + max(0, reach * 2 - 12) * CGFloat(t * (2 - t))
+                        ZStack {
+                            if spreads {
+                                Circle()
+                                    .fill(fill.opacity(0.15))
+                                    .stroke(ink.opacity(0.80), lineWidth: 2)
+                                    .frame(width: side, height: side)
+                            }
+                            Circle()
+                                .fill(ink)
+                                .stroke(.white, lineWidth: 1.5)
+                                .frame(width: 12, height: 12)
+                                .shadow(color: fill, radius: 7)
+                        }
+                        .position(projection.point)
+                        .opacity(1 - t * t)
+                    }
                 }
+            }
+            .task {
+                // Read the map once after layout, never while SwiftUI is updating its layers.
+                guard let point = proxy.convert(coordinate, to: .local) else { return completion() }
+                var radius: CGFloat?
+                if spreads {
+                    let bounds = MKCircle(center: coordinate, radius: PostLocationPolicy.radius).boundingMapRect
+                    let edge = MKMapPoint(x: bounds.maxX, y: bounds.midY).coordinate
+                    if let end = proxy.convert(edge, to: .local) {
+                        radius = hypot(end.x - point.x, end.y - point.y)
+                    }
+                }
+                projection = (point, radius, Date())
+                do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+                completion()
             }
         }
     }
@@ -131,7 +141,7 @@ final class MapPostPinCoverageCache: ObservableObject {
     private var historyRevision: UUID?
     private var historyGeometry: PostLocationCoverageGeometry?
 
-    private struct Origin: Equatable {
+    private struct Origin: Hashable {
         let latitude: Double
         let longitude: Double
         var coordinate: CLLocationCoordinate2D { .init(latitude: latitude, longitude: longitude) }
@@ -164,8 +174,12 @@ final class MapPostPinCoverageCache: ObservableObject {
         let nextKey = Key(revision: library.coverage.revision, origin: originKey, radius: radius)
         guard key != nextKey else { return }
         if historyRevision != library.coverage.revision || historyGeometry == nil || key?.radius != radius {
-            historyGeometry = PostLocationCoverageGeometry(
-                centers: library.coverage.areas.map(\.coordinate).filter { Self.isValid($0) }, radius: radius)
+            // A center inside the outline can still add area. Union every distinct disk.
+            var seen = Set<Origin>()
+            let centers = library.coverage.areas.map(\.coordinate).filter {
+                Self.isValid($0) && seen.insert(Origin(latitude: $0.latitude, longitude: $0.longitude)).inserted
+            }
+            historyGeometry = PostLocationCoverageGeometry(centers: centers, radius: radius)
             historyRevision = library.coverage.revision
         }
         key = nextKey

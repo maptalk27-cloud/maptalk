@@ -240,7 +240,8 @@ final class ApplePOIRepository: POIRepository {
             name: rawName,
             coordinate: coordinate,
             category: category(for: mapItem.pointOfInterestCategory),
-            directoryKind: mapItem.pointOfInterestCategory == .airport ? .airport : nil
+            directoryKind: mapItem.pointOfInterestCategory == .airport ? .airport : nil,
+            directoryCity: PlaceRegion(item: mapItem)
         )
         return RatedPOI(
             poi: poi,

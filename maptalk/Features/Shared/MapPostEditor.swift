@@ -78,6 +78,11 @@ struct MapPostEditor {
         }
     }
 
+    var mapInteractionModes: MapInteractionModes {
+        if drag.isCardLift { return [] }
+        return drag.isActive ? [.zoom, .rotate] : .all
+    }
+
     func hold(proxy: MapProxy, frame: CGRect, clusters: PostMapClusters) -> MapPostCreationLongPress {
         guard canEdit else { return MapPostCreationLongPress(isEnabled: false, onBegan: { _, _, _ in }) }
         let editing = drag.isEditingMap
@@ -85,7 +90,6 @@ struct MapPostEditor {
             MapPostOrganizer.hit(at: point, in: MapPostOrganizer.targets(snapshot(), using: proxy, hiding: clusters.hidden))
         }
         return MapPostCreationLongPress(isEnabled: (enabled() || drag.isActive) && !drag.isCardLift,
-            isDragging: drag.isActive || editing,
             minimumPressDuration: editing ? 0 : MapPostCreationLongPress.sustainedDuration,
             shouldBeginAtPoint: { point in
                 guard !clusters.covers(point, using: proxy) else { return false }
