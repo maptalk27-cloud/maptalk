@@ -24,7 +24,7 @@ struct HomeBubblePage: Identifiable {
                 mediaId: media.id,
                 timestamp: selection.checkIn.activityDate
             )
-        case .journey:
+        case .journey, .road:
             return nil
         }
     }
@@ -76,7 +76,7 @@ struct HomeBubblePage: Identifiable {
                 }
                 return pages
 
-            case .journey:
+            case .journey, .road:
                 return []
             }
         }

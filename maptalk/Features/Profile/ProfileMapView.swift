@@ -42,7 +42,7 @@ extension AppEnvironment {
 }
 
 @MainActor
-private struct ProfileVisitSequence {
+struct ProfileVisitSequence {
     struct Stop { let entry: ProfileEntry; let pinID: String }
     let pager: ExperienceDetailView.SequencePager
     let stops: [UUID:Stop]
@@ -56,6 +56,14 @@ private struct ProfileVisitSequence {
         var authors = Set<UUID>()
         var first: UUID?
         for row in queue where row.kind == .visit {
+            if let roadID = row.recordedRoad?.id {
+                guard !isGuestPreview, let current = index.roadEntries[roadID], current.id == row.id,
+                      let road = current.recordedRoad, stops[roadID] == nil else { continue }
+                if current.id == entry.id { first = roadID }
+                stops[roadID] = Stop(entry: current, pinID: current.id)
+                items.append(.init(id: roadID, mode: .road(road)))
+                continue
+            }
             guard let pin = index.pin(for: row.id), let visit = row.checkIn, var poi = row.poi,
                   stops[visit.id] == nil else { continue }
             poi.checkIns = [visit]; poi.media = visit.media; poi.comments = []
@@ -103,7 +111,6 @@ struct ProfileMapView: View {
         case ownerPlaceHistory(pinID: String, ownerID: UUID)
         case notebook(ProfileEntry, MapPostStore)
         case bookmark(ProfileEntry, RatedPOI)
-        case road(UUID)
 
         var notebookStore: MapPostStore? {
             if case .notebook(_, let store) = self { return store }
@@ -327,10 +334,7 @@ struct ProfileMapView: View {
         }
     }
 
-    private var focusedRoadID: UUID? {
-        if case let .road(id)? = card { return id }
-        return nil
-    }
+    private var focusedRoadID: UUID? { currentEntry?.recordedRoad?.id }
     private var focusedRoadIsMissing: Bool {
         focusedRoadID.map { index.roadEntries[$0] == nil } ?? false
     }
@@ -423,7 +427,7 @@ struct ProfileMapView: View {
     }
     private func openRoadLine(_ id: UUID, viewport: MapCameraViewport) {
         guard !editingPosts, let row = index.roadEntries[id], focusedRoadID != id else { return }
-        show(row, queue: [], list:false, viewport: viewport)
+        show(row, queue: [row], list:false, viewport: viewport)
     }
     private func postEntry(_ id: UUID) -> ProfileEntry? {
         let key = "post:" + id.uuidString
@@ -439,7 +443,6 @@ struct ProfileMapView: View {
         case .ownerPlaceHistory: return focusedOwnerHistoryPin?.representative
         case .notebook(let entry, _): return selected.flatMap(postEntry) ?? entry
         case .bookmark(let entry, _): return entry
-        case .road(let id): return index.roadEntries[id]
         case nil: return nil
         }
     }
@@ -530,17 +533,10 @@ struct ProfileMapView: View {
     private func show(_ e:ProfileEntry,queue:[ProfileEntry],list:Bool,viewport:MapCameraViewport) {
         guard let c=e.coordinate else { return }
         let next:Card
-        if let road = e.recordedRoad {
-            guard !isGuestPreview, index.roadEntries[road.id]?.id == e.id else {
-                if list { onBackToList(nil) }
-                return
-            }
-            next = .road(road.id)
-        } else if index.pin(for:e.id) == nil { return }
-        else if e.kind == .saved {
+        if e.kind == .saved {
             guard !isGuestPreview, let place = e.savedPlaceForHistory(in: environment) else { return }
             next = .bookmark(e, place)
-        } else if !list, !isGuestPreview, e.kind == .visit {
+        } else if !list, !isGuestPreview, e.kind == .visit, e.recordedRoad == nil {
             // A list row selects one moment; a map pin selects the place.
             let owner = environment.currentUser.id
             guard owner == environment.myMapArchive.currentUserID, !e.isGuestProjection,
@@ -584,26 +580,8 @@ struct ProfileMapView: View {
         currentRegion = target
         position = .region(target)
     }
-    @ViewBuilder private func roadCard(_ id: UUID) -> some View {
-        if let entry = index.roadEntries[id], let road = entry.recordedRoad,
-           let label = FriendStoryFeed.roadStoryPlace(road) {
-            let expand: (() -> Void)? = presentation.isExpanded ? nil : { presentation.expand() }
-            FriendStoryRoadMediaFace(place: label, road: road, isActive: presentation.isPresented,
-                                     onMediaTap: expand)
-                .overlay(alignment: .bottomLeading) {
-                    POIStoryPlaybackFooter(place: label, publishedAt: entry.date,
-                        showsPrivateLock: entry.isPrivate, showsDirections: false)
-                        .padding(.horizontal, 20).padding(.bottom, 8).allowsHitTesting(false)
-                }
-                .environment(\.appEnv, environment)
-                .id(id)
-                .mapExperienceSheetChrome(presentation: presentation)
-                .presentationDragIndicator(.visible)
-        }
-    }
     @ViewBuilder private func cardContents(_ vp:MapCameraViewport)->some View {
         switch card {
-        case .road(let id): roadCard(id)
         case .ownerPlaceHistory(_, let owner):
             if let place = focusedOwnerHistoryPin?.ownerVisitHistory(ownerID: owner) {
                 OwnerPlaceHistoryCard(place: place, isExpanded: presentation.isExpanded,

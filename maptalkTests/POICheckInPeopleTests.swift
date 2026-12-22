@@ -7,6 +7,35 @@ import Testing
 struct POICheckInPeopleTests {
     private let now = Date(timeIntervalSince1970: 1_790_000_000)
 
+    @Test func unreadRingsFollowViewerPagesPerPersonIncludingUnloadedVideo() throws {
+        let reads = StoryReadStore()
+        let me = UUID(), friend = UUID()
+        var mine = checkIn(user: me, secondsAgo: 30)
+        mine.media.append(.init(kind: .video(url: URL(fileURLWithPath: "/tmp/clip.mov"), poster: nil)))
+        let theirs = checkIn(user: friend, secondsAgo: 20)
+        var locked = checkIn(user: me, secondsAgo: 10)
+        locked.ownerOnly = true
+        let place = rated([mine, theirs, locked, checkIn(user: me, secondsAgo: StoryReadKeys.freshWindow)])
+        let pages = POIPlaceHistoryPresentation.contributors(for: place, userProvider: { _ in nil })
+        let mineKeys = try #require(pages.first { $0.userId == me }?.items.filter { $0.timestamp == mine.activityDate }.map(\.readKey))
+        let friendKey = try #require(pages.first { $0.userId == friend }?.items.first?.readKey)
+        let metadata = [mine.id: mine.media.map(\.id)]
+        var visits = place.checkIns
+        visits[0].media.removeLast()
+        func rings() -> Set<UUID> {
+            reads.unreadVisitors(at: place.id, visits: visits, mediaIDs: metadata, now: now)
+        }
+        #expect(rings() == [me, friend])
+        reads.markViewed(try #require(mineKeys.first), now: now)
+        #expect(rings() == [me, friend])
+        reads.markViewed(friendKey, now: now)
+        #expect(rings() == [me])
+        reads.markViewed(try #require(mineKeys.last), now: now)
+        #expect(rings().isEmpty)
+        visits.append(checkIn(user: friend, secondsAgo: 1))
+        #expect(rings() == [friend])
+    }
+
     @Test func onlyThePrivateVisitShowsALockToItsOwner() {
         let owner = UUID()
         let mine = RatedPOI.CheckIn(userId: owner, ownerOnly: true)
@@ -152,6 +181,10 @@ struct POICheckInPeopleTests {
             for: place, userProvider: { _ in nil }).first)
 
         #expect(contributor.items.map(\.id) == latest.media.map(\.id) + earlier.media.map(\.id))
+        #expect(POIPlaceHistoryPresentation.startIndex(in: contributor, mediaID: nil) == 0)
+        #expect(POIPlaceHistoryPresentation.startIndex(in: contributor, mediaID: earlier.media[0].id) == 2)
+        #expect(POIPlaceHistoryPresentation.startIndex(in: contributor, mediaID: latest.media[1].id) == 1)
+        #expect(POIPlaceHistoryPresentation.startIndex(in: contributor, mediaID: UUID()) == nil)
         #expect(contributor.items.map(\.timestamp) == [latest.activityDate, latest.activityDate,
                                                        earlier.activityDate, earlier.activityDate])
         #expect(contributor.mostRecent == latest.activityDate)

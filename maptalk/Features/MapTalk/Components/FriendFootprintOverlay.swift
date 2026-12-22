@@ -23,8 +23,7 @@ struct MapTalkFriendFootprint: Identifiable {
     /// The server supplies only visible public visits. The legacy name is kept
     /// for the existing renderer; these IDs are visitors, not fabricated friends.
     static func history(for place: RatedPOI, asOf now: Date) -> MapTalkFriendFootprint? {
-        guard !place.checkIns.isEmpty,
-              place.checkIns.allSatisfy({ $0.activityDate.addingTimeInterval(StoryReadKeys.freshWindow) <= now }) else {
+        guard place.checkIns.allSatisfy({ $0.activityDate.addingTimeInterval(StoryReadKeys.freshWindow) <= now }) else {
             return nil
         }
         return MapTalkFriendFootprint(

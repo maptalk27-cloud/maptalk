@@ -53,6 +53,29 @@ final class PersonalProfilePlaceRemovalTests: XCTestCase {
     }
 
     @MainActor
+    func testMixedVisitsUseOneSequenceAndKeepRoadsOutOfPlaceHistory() async throws {
+        let env = Fixture().environment
+        let owner = env.myMapArchive.currentUserID
+        let visits = ProfileArchiveSource(environment: env).entries.filter { $0.checkIn?.userId == owner }
+        let first = try XCTUnwrap(visits.first)
+        let second = try XCTUnwrap(visits.dropFirst().first)
+        let road = RecordedRoad(id: UUID(), ownerID: owner, title: "Drive", createdAt: .now,
+            coordinates: [.init(latitude: 47, longitude: -122), .init(latitude: 47.3, longitude: -122.4)], videoURL: nil)
+        let row = try XCTUnwrap(ProfileArchiveSource.roadRow(road, owner: owner))
+        let entries = [first, row, second]
+        let index = ProfileMapIndex(entries: entries, roadOwnerID: owner)
+        let ids = entries.compactMap { $0.checkIn?.id ?? $0.recordedRoad?.id }
+        for (offset, entry) in entries.enumerated() {
+            let seq = try XCTUnwrap(ProfileVisitSequence(starting: entry, queue: entries, index: index,
+                environment: env, isGuestPreview: false))
+            XCTAssertEqual(seq.first, ids[offset])
+            XCTAssertEqual(seq.pager.items.map(\.id), ids)
+            XCTAssertNil(index.pin(for: row.id))
+        }
+        XCTAssertNil(ProfileVisitSequence(starting: row, queue: entries, index: index, environment: env, isGuestPreview: true))
+    }
+
+    @MainActor
     func testDeletingOneVisitKeepsSameDaySiblingsAndBookmarkWithoutAdoptingFriendsVisits() async throws {
         let fixture = Fixture()
         let archive = fixture.environment.myMapArchive

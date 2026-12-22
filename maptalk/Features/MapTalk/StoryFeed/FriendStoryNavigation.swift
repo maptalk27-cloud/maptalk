@@ -121,7 +121,6 @@ final class FriendStoryNavigation: ObservableObject {
 
     struct Route: Identifiable {
         enum Content {
-            case place(RatedPOI)
             case reel(RealPost)
             case bubble(MapJourneyScope)
         }
@@ -277,6 +276,13 @@ final class FriendStoryNavigation: ObservableObject {
     }
 }
 
+extension FriendStoryPage {
+    var storyPlace: RatedPOI? {
+        guard case let .poi(place, _, _) = content else { return nil }
+        return place
+    }
+}
+
 /// Keeps parent cards mounted while visiting a place or Bubble, so returning
 /// does not reconstruct the author's current page or restart its video.
 struct FriendStoryFlow: View {
@@ -305,23 +311,14 @@ struct FriendStoryFlow: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appEnv) private var environment
     @Environment(\.colorScheme) private var inheritedRouteColorScheme
-    @State private var placeHistoryStatus: [UUID: PlaceHistoryStatus] = [:]
-    @State private var placeHistoryRetry: [UUID: Int] = [:]
-    @State private var placeHistoryPages: [UUID: BackendStore.PlaceHistoryPage] = [:]
-    @State private var placeHistoryLoadFailed: Set<UUID> = []
     @State private var authoritativeVisitCounts: [BackendPOIVisitCountKey: Int] = [:]
     @State private var visitCountRevision = 0
     @StateObject private var postPagerMotion = ProfileCardSheetMotion(compactFraction: ProfileCardPagingLayout.postFraction)
 
-    private enum PlaceHistoryStatus { case loading, loadingMore, loaded, unavailable }
 
     private var isExpanded: Bool { detent == .large }
 
-    static func shouldFocusPlace(isCurrentPlace: Bool, isExpanded: Bool) -> Bool {
-        // Preserve the current compact-place camera. An expanded place route
-        // explicitly requests its own framing, even for the same location.
-        !isCurrentPlace || isExpanded
-    }
+    @State private var selectedVisitor: UserMapViewModel.Context?
 
     @ViewBuilder var body: some View {
         if feedPresentation == .posts {
@@ -330,11 +327,25 @@ struct FriendStoryFlow: View {
                     .environment(\.profileCardSheetMotion, postPagerMotion)
             }
         } else {
-            pages(postSheet: nil).interactiveDismissDisabled(isExpanded)
+            let page = navigation.session?.currentPage
+            POIMediaStack(pageID: page?.id, compactDetent: compactDetent, detent: $detent) { detailID in
+                pages(postSheet: nil, detailID: detailID)
+            } detail: { id in
+                if let source = page?.storyPlace, source.id == id {
+                    POIPlaceOverview(place: placeProvider(id) ?? source, userProvider: userProvider,
+                        isExpanded: isExpanded, expand: { detent = .large },
+                        onUserSelected: { selectedVisitor = .profileContext(for: $0) })
+                        .fullScreenCover(item: $selectedVisitor) { context in
+                            PersonalProfileView(viewModel: .init(environment: environment, context: context), presented: true)
+                                .appEnvironment(environment)
+                        }
+                }
+            }
+            .interactiveDismissDisabled(isExpanded)
         }
     }
 
-    private func pages(postSheet: PostSheetContent?) -> some View {
+    private func pages(postSheet: PostSheetContent?, detailID: Binding<UUID?> = .constant(nil)) -> some View {
         ZStack {
             if let session = navigation.session,
                let group = session.currentGroup,
@@ -376,6 +387,7 @@ struct FriendStoryFlow: View {
                     feedPresentation: feedPresentation,
                     postSheet: postSheet,
                     readDwellMilliseconds: readDwellMilliseconds,
+                    isShowingPlace: detailID.wrappedValue != nil,
                     showsVisitExpression: feedPresentation == .personStory,
                     showsPersonalVisitCount: feedPresentation == .personStory,
                     personalVisitCountLabel: cumulativeVisitLabel(for: page),
@@ -389,10 +401,10 @@ struct FriendStoryFlow: View {
                 // merely because the current media card was expanded.
                 .environment(\.experienceLiveMediaHydrationEnabled, feedPresentation != .personStory)
                 .environment(\.experiencePOIRecentSharersVisible, feedPresentation != .personStory)
-                .environment(\.experiencePOIPlaceHeader, instantPlaceHeader(for: page))
+                .environment(\.experiencePOIPlaceHeader, instantPlaceHeader(for: page, detailID: detailID))
                 .environment(\.experiencePOIPlaybackActions, instantPlaybackFooter(for: page))
                 .task(id: "\(page.id):\(visitCountRevision)") {
-                    guard feedPresentation == .personStory, page.kind != .roadVideo, allowsPlayback,
+                    guard feedPresentation == .personStory, allowsPlayback,
                           case let .poi(place, _, _) = page.content,
                           let store = environment.backend else { return }
                     await store.ensurePOIVisitDayCounts(placeID: place.id, ownerIDs: [page.authorID])
@@ -439,10 +451,6 @@ struct FriendStoryFlow: View {
         }
         .onReceive(environment.backend?.$poiVisitCountRevision.eraseToAnyPublisher()
             ?? Just(0).eraseToAnyPublisher()) { visitCountRevision = $0 }
-        .onChangeCompat(of: isExpanded) { expanded in
-            guard !expanded else { return }
-            returnFromPlaceAfterCollapse()
-        }
     }
 
     private func movePage(_ offset: Int) {
@@ -496,13 +504,8 @@ struct FriendStoryFlow: View {
         focusPage(page)
     }
 
-    private func routeColorScheme(_ route: FriendStoryNavigation.Route) -> ColorScheme {
-        if case .place = route.content { return .dark }
-        return inheritedRouteColorScheme
-    }
-
     private func cumulativeVisitLabel(for page: FriendStoryPage) -> String? {
-        guard feedPresentation == .personStory, page.kind != .roadVideo,
+        guard feedPresentation == .personStory,
               case let .poi(place, _, _) = page.content else { return nil }
         let count: Int?
         if environment.backend != nil {
@@ -516,7 +519,7 @@ struct FriendStoryFlow: View {
         return count == 1 ? "1 visit" : "\(count) visits"
     }
 
-    private func instantPlaceHeader(for page: FriendStoryPage) -> ((UUID) -> AnyView?)? {
+    private func instantPlaceHeader(for page: FriendStoryPage, detailID: Binding<UUID?>) -> ((UUID) -> AnyView?)? {
         guard feedPresentation == .personStory, case .poi = page.content else { return nil }
         let pages = navigation.session?.pagesInStoryOrder ?? []
         return { id in
@@ -527,49 +530,33 @@ struct FriendStoryFlow: View {
                 return false
             }
             let candidate = matchesPlace(page) ? page : pages.first(where: matchesPlace)
-            if let candidate, candidate.kind == .roadVideo, case let .poi(road, _, _) = candidate.content {
-                return AnyView(POIStoryPlaceHeading(place: road, isRecordedRoad: true))
-            }
             let fallback: RatedPOI? = if let candidate, case let .poi(place, _, _) = candidate.content { place } else { nil }
             guard let place = placeProvider(id) ?? fallback else { return nil }
-            // Instant browsing stays in its own queue. Historical visitor
-            // avatars keep their separate viewer; this heading is display-only.
-            return AnyView(POIStoryPlaceHeading(place: place,
-                trailingAction: AnyView(POIStorySaveButton(place: place))))
+            if detailID.wrappedValue == id { return AnyView(EmptyView()) }
+            return AnyView(POIStoryPlaceHeading(place: place, onOpen: {
+                guard allowsPlayback, navigation.routes.isEmpty,
+                      let current = navigation.session?.currentPage,
+                      current.id == page.id, current.storyPlace?.id == id else { return }
+                detailID.wrappedValue = id
+            }, trailingAction: AnyView(HStack(spacing: 0) {
+                if candidate?.kind == .poiMedia { POICardActionButton.forward() }
+                POIStorySaveButton(place: place)
+            })))
         }
     }
 
     private func instantPlaybackFooter(for page: FriendStoryPage) -> AnyView? {
-        guard feedPresentation == .personStory, case let .poi(place, visit, _) = page.content else { return nil }
-        if page.kind == .roadVideo, environment.recordedRoads.road(id: page.memoryID) == nil { return nil }
-        // A local or private road can be replayed by its owner without ever
-        // issuing a social request for an unpublished attachment.
-        let ownerPreview = page.kind == .roadVideo && visit.userId == environment.currentUser.id && visit.ownerOnly == true
-        return AnyView(POIStoryPlaybackFooter(place: place, publishedAt: page.publishedAt,
-            showsPrivateLock: ownerPreview,
-            showsDirections: page.kind != .roadVideo,
-            trailingActions: ownerPreview ? nil : AnyView(POIStoryMediaActions(visit: visit, mediaID: page.mediaID).id(page.id))))
-    }
-
-    private func openPlace(_ id: UUID, from sourcePage: FriendStoryPage) {
-        guard navigation.routes.isEmpty, allowsPlayback, sourcePage.kind != .roadVideo,
-              navigation.session?.currentPage?.id == sourcePage.id,
-              case let .poi(sourcePlace, _, _) = sourcePage.content,
-              sourcePlace.id == id else { return }
-        let place = placeProvider(id) ?? sourcePlace
-        let isCurrentPlace: Bool
-        if case let .poi(current, _, _)? = navigation.session?.currentPage?.content {
-            isCurrentPlace = navigation.routes.isEmpty && current.id == id
-        } else { isCurrentPlace = false }
-        guard navigation.push(.init(
-            content: .place(place),
-            returnCamera: captureCamera(),
-            returnDetent: detent
-        ), from: sourcePage) else { return }
-        if Self.shouldFocusPlace(isCurrentPlace: isCurrentPlace, isExpanded: isExpanded) {
-            focusContent(.poi(place))
+        guard feedPresentation == .personStory else { return nil }
+        let ownerPreview: Bool
+        switch page.content {
+        case .reel: return nil
+        case .poi: ownerPreview = false
+        case let .road(road): ownerPreview = road.isPrivate
         }
-        withAnimation(.easeInOut(duration: 0.24)) { detent = .large }
+        return AnyView(POIStoryPlaybackFooter(publishedAt: page.publishedAt,
+            showsPrivateLock: ownerPreview, showsDirections: false,
+            trailingActions: ownerPreview ? nil : AnyView(POIStoryMediaActions(memoryID: page.memoryID,
+                authorID: page.authorID, mediaID: page.mediaID).id(page.id))))
     }
 
     private func openBubble(_ bubble: JourneyPost, from sourcePage: FriendStoryPage? = nil) {
@@ -621,49 +608,6 @@ struct FriendStoryFlow: View {
             }
 
             switch route.content {
-            case let .place(place):
-                if environment.backend == nil || (placeHistoryPages[route.id] != nil
-                    && placeHistoryStatus[route.id] != .unavailable) {
-                    ExperienceDetailView(
-                        ratedPOI: place,
-                        isExpanded: isExpanded,
-                        usesUpdatedPOIStyle: true,
-                        onCollapsedTap: { detent = .large },
-                        userProvider: userProvider,
-                        onPOIContributorViewed: { $0.forEach(onRead) },
-                        isPOIContributorUnseen: { keys in keys.contains { !viewedKeys.contains($0) } }
-                    )
-                    if environment.backend != nil {
-                        if placeHistoryStatus[route.id] == .loading || placeHistoryStatus[route.id] == .loadingMore {
-                            ProgressView().controlSize(.small)
-                                .frame(maxWidth: .infinity).padding(.vertical, 10)
-                                .accessibilityLabel("Loading visits")
-                        } else if placeHistoryPages[route.id]?.nextCursor != nil {
-                            Button(placeHistoryLoadFailed.contains(route.id) ? "Retry earlier visits" : "Load earlier visits") {
-                                placeHistoryStatus[route.id] = nil
-                                placeHistoryRetry[route.id, default: 0] += 1
-                            }
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("maptalk.friend-story.earlier-visits")
-                        }
-                    }
-                } else if placeHistoryStatus[route.id] == .unavailable {
-                    VStack(spacing: 14) {
-                        Image(systemName: "mappin.slash").font(.title2)
-                        Text("This place isn't available right now.").font(.subheadline)
-                        Button("Try again") {
-                            placeHistoryStatus[route.id] = nil
-                            placeHistoryRetry[route.id, default: 0] += 1
-                        }
-                            .buttonStyle(.bordered)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
             case let .reel(reel):
                 ExperienceDetailView(
                     mode: .real(reel, userProvider(reel.userId)),
@@ -701,7 +645,7 @@ struct FriendStoryFlow: View {
                     )
             }
         }
-        .environment(\.colorScheme, routeColorScheme(route))
+        .environment(\.colorScheme, inheritedRouteColorScheme)
         .environment(\.friendStoryPlaybackEnabled, allowsPlayback && scenePhase == .active && navigation.routes.last?.id == route.id)
         .task(id: allowsPlayback && scenePhase == .active && navigation.routes.last?.id == route.id ? route.id : nil) {
             guard allowsPlayback, scenePhase == .active, navigation.routes.last?.id == route.id,
@@ -725,68 +669,10 @@ struct FriendStoryFlow: View {
                                                                            userProvider: userProvider))
             } catch { }
         }
-        .task(id: placeHistoryRetry[route.id, default: 0]) {
-            guard case let .place(place) = route.content,
-                  let backend = environment.backend,
-                  placeHistoryStatus[route.id] == nil else { return }
-            let previous = placeHistoryPages[route.id]
-            placeHistoryStatus[route.id] = previous == nil ? .loading : .loadingMore
-            placeHistoryLoadFailed.remove(route.id)
-            let requestRevision = backend.publicContentRevision
-            var hasVerifiedMetadata = previous?.revision == requestRevision
-            do {
-                let loaded = try await backend.loadPlaceHistory(placeID: place.id, after: previous) { updated in
-                    guard let updatedPlace = updated.place,
-                          let index = navigation.routes.firstIndex(where: { $0.id == route.id }) else { return }
-                    hasVerifiedMetadata = true
-                    placeHistoryPages[route.id] = updated
-                    navigation.routes[index].content = .place(updatedPlace)
-                }
-                guard !Task.isCancelled else { return }
-                guard let loadedPlace = loaded.place,
-                      let index = navigation.routes.firstIndex(where: { $0.id == route.id }) else {
-                    placeHistoryPages.removeValue(forKey: route.id)
-                    placeHistoryStatus[route.id] = .unavailable
-                    return
-                }
-                placeHistoryPages[route.id] = loaded
-                navigation.routes[index].content = .place(loadedPlace)
-                placeHistoryStatus[route.id] = .loaded
-            } catch {
-                guard !Task.isCancelled,
-                      navigation.routes.contains(where: { $0.id == route.id }) else { return }
-                if BackendStore.canRetainVerifiedPlaceHistory(after: error,
-                    hasVerifiedMetadata: hasVerifiedMetadata, requestRevision: requestRevision,
-                    currentRevision: backend.publicContentRevision, isActive: backend.isActive) {
-                    // A failed next page keeps verified earlier pages visible.
-                    // A failed asset likewise does not hide its authorized page.
-                    placeHistoryStatus[route.id] = .loaded
-                    if placeHistoryPages[route.id]?.nextCursor == previous?.nextCursor, previous != nil {
-                        placeHistoryLoadFailed.insert(route.id)
-                    }
-                    return
-                }
-                // A revision cancellation can occur while this route remains
-                // mounted. Show Retry instead of leaving it spinning forever.
-                // Missing/auth-denied places never fall back to stale history.
-                placeHistoryPages.removeValue(forKey: route.id)
-                placeHistoryStatus[route.id] = .unavailable
-            }
-        }
-        .onReceive(environment.backend?.placeHistoryChanges.eraseToAnyPublisher()
-            ?? Empty<Set<UUID>, Never>().eraseToAnyPublisher()) { _ in
-            guard case .place = route.content else { return }
-            // Every accumulated page belongs to one access revision. Never
-            // append a new revision to old history, even on a hidden child.
-            placeHistoryPages.removeValue(forKey: route.id)
-            placeHistoryStatus[route.id] = .unavailable
-            placeHistoryRetry[route.id, default: 0] += 1
-        }
     }
 
     private func routeTitle(_ route: FriendStoryNavigation.Route) -> String {
         switch route.content {
-        case let .place(place): return place.poi.name
         case let .reel(reel): return userProvider(reel.userId)?.handle ?? "Reel"
         case let .bubble(scope): return scope.journey.title
         }
@@ -795,19 +681,6 @@ struct FriendStoryFlow: View {
     private func isBubbleRoute(_ route: FriendStoryNavigation.Route) -> Bool {
         if case .bubble = route.content { return true }
         return false
-    }
-
-    private func returnFromPlaceAfterCollapse() {
-        guard feedPresentation == .personStory, detent == compactDetent,
-              navigation.routes.count == 1, let route = navigation.routes.last,
-              case let .place(place) = route.content, let pageID = route.returnPageID,
-              let page = navigation.session?.pagesInStoryOrder.first(where: { $0.id == pageID }),
-              case let .poi(sourcePlace, _, _) = page.content,
-              sourcePlace.id == place.id,
-              navigation.popRoute() != nil else { return }
-        // UIKit has already collapsed. Reveal the retained story at that size,
-        // without restoring its former large detent or reflying the same place.
-        restoreCamera(route.returnCamera)
     }
 
     private func goBack() {

@@ -151,7 +151,7 @@ struct HomeBubbleContentView: View {
         guard let currentPage, case let .poi(place) = currentPage.mode,
               let visit = currentPage.poiSelection?.checkIn else { return nil }
         return AnyView(POIStoryPlaybackFooter(place: place, publishedAt: visit.activityDate,
-            trailingActions: AnyView(POIStoryMediaActions(visit: visit,
+            trailingActions: AnyView(POIStoryMediaActions(memoryID: visit.id, authorID: visit.userId,
                 mediaID: currentPage.media?.id).id(currentPage.id))))
     }
 

@@ -15,13 +15,14 @@ extension EnvironmentValues {
 /// and privately reply to its author. No action mutates the browsing cursor.
 struct POIStorySaveButton: View {
     let place: RatedPOI
+    var ink: Color = .white
     @Environment(\.appEnv) private var environment
     @Environment(\.demoSavedHistoryPlaceID) private var demoSavedHistoryPlaceID
     @State private var demoSaved: Bool?
 
     var body: some View {
         if let store = environment.backend {
-            ConnectedPOISaveButton(store: store, placeID: place.id)
+            ConnectedPOISaveButton(store: store, placeID: place.id, ink: ink)
         } else {
             let inSavedHistory = demoSavedHistoryPlaceID == place.id
             let saved = demoSaved ?? (inSavedHistory && !environment.myMapArchive.demoUnsavedPlaceIDs.contains(place.id))
@@ -39,7 +40,7 @@ struct POIStorySaveButton: View {
     private func saveIcon(_ saved: Bool) -> some View {
         Image(systemName: saved ? "bookmark.fill" : "bookmark")
             .font(.system(size: 21, weight: .regular))
-            .foregroundStyle(.white)
+            .foregroundStyle(ink)
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
     }
@@ -48,6 +49,7 @@ struct POIStorySaveButton: View {
 private struct ConnectedPOISaveButton: View {
     @ObservedObject var store: BackendStore
     let placeID: UUID
+    let ink: Color
     @State private var isSaving = false
     @State private var issue: String?
 
@@ -67,7 +69,7 @@ private struct ConnectedPOISaveButton: View {
         } label: {
             Image(systemName: saved ? "bookmark.fill" : "bookmark")
                 .font(.system(size: 21, weight: .regular))
-                .foregroundStyle(.white)
+                .foregroundStyle(ink)
                 .opacity(isSaving ? 0.5 : 1)
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
@@ -88,7 +90,8 @@ private struct ConnectedPOISaveButton: View {
 }
 
 struct POIStoryMediaActions: View {
-    let visit: RatedPOI.CheckIn
+    let memoryID: UUID
+    let authorID: UUID
     let mediaID: UUID?
     @Environment(\.appEnv) private var environment
     @Environment(\.friendStoryChildPresentationChanged) private var childPresentationChanged
@@ -102,8 +105,8 @@ struct POIStoryMediaActions: View {
     @State private var demoLiked = false
 
     private var recipient: User? {
-        if let backend = environment.backend { return backend.messageRecipient(for: visit.userId) }
-        return visit.userId == environment.currentUser.id ? nil : environment.user(for: visit.userId)
+        if let backend = environment.backend { return backend.messageRecipient(for: authorID) }
+        return authorID == environment.currentUser.id ? nil : environment.user(for: authorID)
     }
 
     var body: some View {
@@ -113,7 +116,7 @@ struct POIStoryMediaActions: View {
                     // Freeze the exact frame and recipient before opening the
                     // sheet; an advancing story must not retarget the reply.
                     reply = ReplyTarget(user: author, context: mediaID.map {
-                        BackendMessageContext(memoryId: visit.id, mediaId: $0)
+                        BackendMessageContext(memoryId: memoryID, mediaId: $0)
                     })
                 } label: {
                     Image(systemName: "bubble.right")
@@ -126,7 +129,7 @@ struct POIStoryMediaActions: View {
             }
             if let mediaID {
                 if let store = environment.backend {
-                    ConnectedPOIMediaLike(store: store, key: .init(memoryID: visit.id, mediaID: mediaID))
+                    ConnectedPOIMediaLike(store: store, key: .init(memoryID: memoryID, mediaID: mediaID))
                 } else {
                     Button { demoLiked.toggle() } label: {
                         Image(systemName: demoLiked ? "heart.fill" : "heart")

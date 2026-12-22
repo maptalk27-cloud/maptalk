@@ -34,6 +34,7 @@ struct ExperienceDetailView: View {
         case real(RealPost, User?)
         case poi(RatedPOI)
         case journey(JourneyPost)
+        case road(RecordedRoad)
     }
 
     /// A story selects one authentic visit slice without changing the shared
@@ -382,18 +383,30 @@ struct ExperienceDetailView: View {
         switch sourceMode {
         case .real(let post, _): return .init(id: post.id, owner: post.userId)
         case .journey(let journey): return SharedPostAuthority(journey)
-        case .poi: return nil
+        case .poi, .road: return nil
         }
+    }
+
+    private var isMapPlaceOverview: Bool {
+        if case let .poi(place) = currentMode { return poiOverviewID == place.id }
+        return false
     }
 
     private var readerBody: some View {
         Group {
-            if personalPOIOverviewID != nil {
+            if personalPOIOverviewID != nil || isMapPlaceOverview {
                 // The explicit place title temporarily opens history on this
                 // same host; returning restores its saved flat-page cursor.
                 experienceContent
             } else if let context = personalPOISequenceContext {
                 personalPOISequenceContent(context)
+            } else if case let .road(road) = sourceMode {
+                RoadMediaFace(road: road, isActive: isMediaPlaybackActive,
+                              onMediaTap: isExpanded ? nil : onCollapsedTap)
+                    .overlay(alignment: .bottom) {
+                        POIStoryPlaybackFooter(publishedAt: road.createdAt, showsPrivateLock: road.isPrivate,
+                            showsDirections: false).padding(.horizontal, 20).padding(.bottom, 8)
+                    }
             } else if usesClassicPostPreview, let context = sequenceContext {
                 classicSequenceContent(context)
             } else {
@@ -444,10 +457,8 @@ struct ExperienceDetailView: View {
         case let .poi(place):
             if let poiStorySelection { return [poiStorySelection.checkIn.id] }
             if let selection = browsingPOISelection(for: place) { return [selection.checkIn.id] }
-            // An explicitly opened place overview owns only the visits already
-            // passed to it. This must never widen into all backend history.
-            return place.checkIns.map(\.id)
-        case .journey:
+            return usesUpdatedPOIStyle ? [] : place.checkIns.map(\.id)
+        case .journey, .road:
             return []
         }
     }
@@ -459,6 +470,7 @@ struct ExperienceDetailView: View {
            place.id == poiOverviewID || place.id == personalPOIOverviewID { return nil }
         if let context = sequenceContext {
             return context.pager.items.contains { item in
+                if case .road = item.mode { return true }
                 if case let .poi(place) = item.mode {
                     return place.id != poiOverviewID && place.checkIns.contains { $0.userId == ownerID }
                 }
@@ -572,7 +584,11 @@ struct ExperienceDetailView: View {
         let currentData = contentData(for: currentMode)
 
         return Group {
-            if isExpanded {
+            if usesUpdatedPOIStyle, poiStorySelection == nil, case let .poi(place) = currentMode,
+               (sequenceContext == nil || personalPOIOverviewID != nil || poiOverviewID == place.id),
+               browsingPOISelection(for: place) == nil {
+                updatedPOIOverview(for: currentMode) { EmptyView() }
+            } else if isExpanded {
                 expandedContent(using: currentData)
             } else {
                 collapsedPreview(using: currentData)
@@ -660,9 +676,7 @@ struct ExperienceDetailView: View {
                 initialIndex: min(state.contributorIndex, max(refreshedData.recentSharers.count - 1, 0)),
                 accentColor: refreshedData.accentColor,
                 onUserSelected: openProfile,
-                onPageViewed: { readKey in
-                    onPOIContributorViewed([readKey])
-                }
+                onPageViewed: { onPOIContributorViewed([$0.readKey]) }
             ) {
                 storyViewerState = nil
             }
@@ -803,7 +817,7 @@ struct ExperienceDetailView: View {
                 .init(id: $0.id, ownerID: $0.userId,
                       title: "\($0.userId == backend.user.id ? "Your check-in" : "@\(backend.user(for: $0.userId)?.handle ?? "member")") · \($0.activityDate.formatted(.dateTime.month(.abbreviated).day().hour().minute().second()))")
             }
-        case .journey: return []
+        case .journey, .road: return []
         }
     }
 }

@@ -3,7 +3,7 @@ import XCTest
 
 final class RoadMemoryCaptureUITests: XCTestCase {
     @MainActor
-    func testHoldCameraShutterAndSaveRecordedStretchToMap() {
+    func testSaveRecordedStretchWithoutLeavingLinesOnHome() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--mock-data", "--road-memory-demo", "--road-memory-uitest",
@@ -15,8 +15,7 @@ final class RoadMemoryCaptureUITests: XCTestCase {
         XCTAssertTrue(cameraEntry.waitForExistence(timeout: 20))
         let lines = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH %@", "road-memory.probe."))
-        let seed = "road-memory.probe.86AC2E66-562B-4E11-8B49-000000000001"
-        let previousLines = Set(lines.allElementsBoundByIndex.map(\.identifier)).union([seed])
+        XCTAssertEqual(lines.count, 0)
 
         cameraEntry.tap()
         let shutter = app.buttons["maptalk.place.add-media"]
@@ -33,8 +32,7 @@ final class RoadMemoryCaptureUITests: XCTestCase {
 
         XCTAssertTrue(roadOption.waitForNonExistence(timeout: 8))
         XCTAssertTrue(cameraEntry.waitForExistence(timeout: 8), "Return to the normal home map")
-        let newLine = lines.matching(NSPredicate(format: "NOT (identifier IN %@)", Array(previousLines))).firstMatch
-        XCTAssertTrue(newLine.waitForExistence(timeout: 15), "The saved recording gets its own map line; the seeded friend's line does not count")
+        XCTAssertEqual(lines.count, 0, "Home only displays the currently playing Journey")
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "road-memory.line.")).firstMatch.exists)
     }
 }

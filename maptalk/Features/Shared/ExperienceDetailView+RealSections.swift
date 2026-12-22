@@ -100,9 +100,7 @@ struct LikesAvatarGrid: View {
                 initialIndex: state.contributorIndex,
                 accentColor: accentColor,
                 onUserSelected: onUserSelected,
-                onPageViewed: { readKey in
-                    onContributorViewed([readKey])
-                }
+                onPageViewed: { onContributorViewed([$0.readKey]) }
             ) {
                 viewerState = nil
             }
@@ -179,7 +177,7 @@ struct POIStoryViewer: View {
     let initialIndex: Int
     let accentColor: Color
     let onUserSelected: (User) -> Void
-    let onPageViewed: (String) -> Void
+    let onPageViewed: (POIStoryContributor.Item) -> Void
     let onClose: () -> Void
     var usesQuietChrome = false
     var isInteractionPresented = false
@@ -187,11 +185,12 @@ struct POIStoryViewer: View {
                          ExperienceDetailView.POIStoryContributor.Item?) -> AnyView?)?
 
     @Environment(\.appEnv) private var environment
+    @Environment(\.privateCheckInViewerID) private var ownerID
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.friendStoryPlaybackEnabled) private var parentPlaybackEnabled
     @State private var isViewerVisible = false
     @State private var contributorIndex: Int
-    @State private var itemIndex: Int = 0
+    @State private var itemIndex: Int
     @State private var contributorTransitionDirection: ContributorTransitionDirection = .none
     @State private var dragOffset: CGFloat = 0
     @State private var dragCompletion: DragCompletion?
@@ -209,9 +208,10 @@ struct POIStoryViewer: View {
     init(
         contributors: [ExperienceDetailView.POIStoryContributor],
         initialIndex: Int,
+        initialItemIndex: Int = 0,
         accentColor: Color,
         onUserSelected: @escaping (User) -> Void,
-        onPageViewed: @escaping (String) -> Void = { _ in },
+        onPageViewed: @escaping (POIStoryContributor.Item) -> Void = { _ in },
         usesQuietChrome: Bool = false,
         isInteractionPresented: Bool = false,
         bottomActions: ((ExperienceDetailView.POIStoryContributor,
@@ -228,6 +228,7 @@ struct POIStoryViewer: View {
         self.isInteractionPresented = isInteractionPresented
         self.bottomActions = bottomActions
         _contributorIndex = State(initialValue: min(max(initialIndex, 0), max(contributors.count - 1, 0)))
+        _itemIndex = State(initialValue: initialItemIndex)
     }
 
     var body: some View {
@@ -324,7 +325,7 @@ struct POIStoryViewer: View {
     private func markCurrentPageViewed() {
         guard let contributor = currentContributor,
               let item = contributorItem(contributor, at: itemIndex) else { return }
-        onPageViewed(item.readKey)
+        onPageViewed(item)
     }
 
     private func resetPlaybackClock() {
@@ -542,6 +543,10 @@ struct POIStoryViewer: View {
         }
     }
 
+    private func isLocked(_ item: ExperienceDetailView.POIStoryContributor.Item) -> Bool {
+        item.showsPrivateLock || (ownerID != nil && !StoryReadKeys.isFresh(item.timestamp))
+    }
+
     private func storyProgress(
         for contributor: ExperienceDetailView.POIStoryContributor,
         activeIndex: Int,
@@ -551,7 +556,8 @@ struct POIStoryViewer: View {
         return HStack(spacing: 4) {
             ForEach(contributor.items.indices, id: \.self) { index in
                 StoryProgressSegment(
-                    progress: progressValue(for: index, activeIndex: clampedIndex, activeProgress: activeProgress)
+                    progress: progressValue(for: index, activeIndex: clampedIndex, activeProgress: activeProgress),
+                    highlighted: contributor.userId == ownerID && !isLocked(contributor.items[index])
                 )
             }
         }
@@ -577,10 +583,10 @@ struct POIStoryViewer: View {
                         Text(contributor.user?.handle ?? "Friend")
                             .font(usesQuietChrome ? .system(size: 16, weight: .semibold) : .headline.bold())
                             .foregroundStyle(.white)
-                        if let timestamp = activeItem?.timestamp {
+                        if let activeItem {
                             HStack(spacing: 4) {
-                                if activeItem?.showsPrivateLock == true { POIPrivateVisitLock() }
-                                Text(timestamp.formatted(.relative(presentation: .named)))
+                                if isLocked(activeItem) { POIPrivateVisitLock() }
+                                Text(activeItem.timestamp.formatted(.relative(presentation: .named)))
                             }
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.7))
@@ -924,14 +930,15 @@ struct DragCompletion {
 
 private struct StoryProgressSegment: View {
     let progress: CGFloat
+    let highlighted: Bool
 
     var body: some View {
         GeometryReader { proxy in
             Capsule()
-                .fill(Color.white.opacity(0.32))
+                .fill(highlighted ? Theme.unreadRingColor.opacity(0.6) : .white.opacity(0.32))
                 .overlay(alignment: .leading) {
                     Capsule()
-                        .fill(Color.white)
+                        .fill(highlighted ? Theme.unreadRingColor : .white)
                         .frame(width: proxy.size.width * min(max(progress, 0), 1))
                 }
         }

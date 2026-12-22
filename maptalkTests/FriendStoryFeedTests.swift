@@ -38,17 +38,15 @@ struct FriendStoryFeedTests {
         let friend = record(id: 305, author: bob, kind: "road", ago: 60, media: [backendMedia(705, video: true)])
         let otherPrivate = recordCopy(friend, visibility: "private")
         let all = [pending, saved, old, published, otherPrivate]
-        let roadPlaces = zip([301, 302, 303, 304, 305], all).map { id, row in
-            place(id: id, visits: [.init(id: row.id, userId: row.ownerId, createdAt: row.activityDate)])
-        }
+        let roads = (all.dropLast() + [friend]).compactMap(RecordedRoadStore.mapRecord)
         func feed(_ viewer: UUID, _ publicRows: [BackendMemory]) -> [FriendStoryGroup] {
-            FriendStoryFeed.groups(reals: [], ratedPOIs: [], roadPlaces: roadPlaces, backendRecords: publicRows,
+            FriendStoryFeed.groups(reals: [], ratedPOIs: [], roads: roads, backendRecords: publicRows,
                 ownRoads: .init(viewerID: viewer, records: all), userProvider: { _ in nil }, now: now)
         }
         let mine = try #require(feed(alice, [published, friend]).first { $0.authorID == alice })
         #expect(mine.pages.map(\.memoryID) == [pending.id, saved.id, published.id])
         #expect(mine.pages.compactMap { p in
-            if case let .poi(_, visit, _) = p.content { return visit.ownerOnly }
+            if case let .road(road) = p.content { return road.isPrivate }
             return nil
         } == [true, true, false])
         // Even when supplied the same local source, another viewer cannot gain
@@ -65,9 +63,8 @@ struct FriendStoryFeedTests {
             media: [backendMedia(807, video: true)])
         let pending = recordCopy(record(id: 306, author: alice, kind: "road", ago: 120,
             media: [backendMedia(706, video: true)]), visibility: "private", moderation: "local_pending")
-        let places = [place(id: 306, visits: [.init(id: confirmed.id, userId: alice, createdAt: confirmed.activityDate)])]
         func rail(_ original: BackendMemory, publicRows: [BackendMemory]) -> [FriendStoryGroup] {
-            FriendStoryFeed.groups(reals: [], ratedPOIs: [], roadPlaces: places, backendRecords: publicRows,
+            FriendStoryFeed.groups(reals: [], ratedPOIs: [], roads: [original].compactMap(RecordedRoadStore.mapRecord), backendRecords: publicRows,
                 ownRoads: .init(viewerID: alice, records: [original]), userProvider: { _ in nil }, now: now)
         }
         var session = try #require(FriendStorySession(groups: rail(pending, publicRows: []), authorID: alice))
@@ -81,42 +78,19 @@ struct FriendStoryFeedTests {
     }
 
     @Test
-    func directMapTapReplaysOnlyTheSelectedHistoricalPrivateRoadWithoutAddingItToTheRail() throws {
-        let video = backendMedia(809, video: true)
-        var original = recordCopy(record(id: 308, author: alice, kind: "road",
-            ago: 3 * StoryReadKeys.freshWindow, media: [video]), visibility: "private")
-        original.roadTrace = [.init(latitude: 47.61, longitude: -122.31),
-                              .init(latitude: 47.62, longitude: -122.30)]
-        let road = try #require(RecordedRoadStore.mapRecord(original))
-        let rail = FriendStoryFeed.groups(reals: [], ratedPOIs: [], roadPlaces: FriendStoryFeed.roadStoryPlaces([road]),
-            backendRecords: [], ownRoads: .init(viewerID: alice, records: [original]), userProvider: { _ in nil }, now: now)
-        #expect(rail.isEmpty)
-
-        func open(_ row: BackendMemory, as viewer: UUID) -> FriendStoryGroup? {
-            FriendStoryFeed.mapRoadGroup(for: road, record: row, viewerID: viewer, user: nil, now: now)
+    func aRecordingIsNotAPlaceAndDoesNotOutliveTheRailWindow() throws {
+        let recent = record(id: 308, author: alice, kind: "road", ago: 2, media: [backendMedia(809, video: true)])
+        let road = try #require(RecordedRoadStore.mapRecord(recent))
+        func feed(_ time: Date) -> [FriendStoryGroup] {
+            FriendStoryFeed.groups(reals: [], ratedPOIs: [], roads: [road], backendRecords: [recent],
+                userProvider: { _ in nil }, now: time)
         }
-        let group = try #require(open(original, as: alice))
-        #expect(group.authorID == alice)
-        #expect(group.pages.count == 1)
+        let group = try #require(feed(now).first)
         let page = try #require(group.pages.first)
         #expect(page.kind == .roadVideo)
-        #expect(page.memoryID == original.id)
-        #expect(page.mediaID == video.id)
-        #expect(page.publishedAt == original.activityDate)
-        guard case let .poi(_, visit, _) = page.content else {
-            Issue.record("A map-selected road should reuse the POI check-in card")
-            return
-        }
-        #expect(visit.ownerOnly == true)
-        // Keep the foreign privacy check independent of expiry.
-        var freshPrivate = recordCopy(record(id: 310, author: alice, kind: "road", ago: 30,
-                                            media: [video]), visibility: "private")
-        freshPrivate.roadTrace = original.roadTrace
-        let freshRoad = try #require(RecordedRoadStore.mapRecord(freshPrivate))
-        #expect(FriendStoryFeed.mapRoadGroup(for: freshRoad, record: freshPrivate, viewerID: bob,
-                                            user: nil, now: now) == nil)
-        let another = record(id: 309, author: alice, kind: "road", ago: 30, media: [video])
-        #expect(open(another, as: alice) == nil)
+        #expect(page.storyPlace == nil && page.poiVisitDayKey == nil)
+        #expect(group.poiReadKeys == [page.readKey])
+        #expect(feed(now.addingTimeInterval(StoryReadKeys.freshWindow)).isEmpty)
     }
 
     @Test
@@ -840,7 +814,9 @@ struct FriendStoryFeedTests {
             place: kind == "poi" ? .init(id: uuid(500), sourceId: nil, name: "Shared place", category: "coffee",
                 coordinate: .init(latitude: 47.6, longitude: -122.3)) : nil,
             media: media, createdAt: time.addingTimeInterval(-100), publishedAt: time,
-            expiresAt: time.addingTimeInterval(StoryReadKeys.freshWindow), moderationStatus: "approved")
+            expiresAt: time.addingTimeInterval(StoryReadKeys.freshWindow), moderationStatus: "approved",
+            roadTrace: kind == "road" ? [.init(latitude: 47.61, longitude: -122.31),
+                                        .init(latitude: 47.62, longitude: -122.30)] : nil)
     }
 
     private func recordCopy(_ value: BackendMemory, visibility: String? = nil,
@@ -848,7 +824,7 @@ struct FriendStoryFeedTests {
         .init(id: value.id, ownerId: value.ownerId, owner: value.owner, kind: value.kind,
             visibility: visibility ?? value.visibility, location: value.location, caption: value.caption,
             place: value.place, media: value.media, createdAt: value.createdAt, publishedAt: value.publishedAt,
-            expiresAt: value.expiresAt, moderationStatus: moderation ?? value.moderationStatus)
+            expiresAt: value.expiresAt, moderationStatus: moderation ?? value.moderationStatus, roadTrace: value.roadTrace)
     }
 
     private func groups(reals: [RealPost] = [], places: [RatedPOI] = [], records: [BackendMemory]? = nil,

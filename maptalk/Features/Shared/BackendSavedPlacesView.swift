@@ -69,20 +69,17 @@ struct SavedPlaceHistoryCard: View {
     let userProvider: (UUID) -> User?
 
     var body: some View {
-        PublicPOIPlaceHistoryHost(place: place, isExpanded: isExpanded) { loaded in
-            ExperienceDetailView(mode: .poi(loaded), isExpanded: isExpanded,
-                usesUpdatedPOIStyle: true, onCollapsedTap: onCollapsedTap, userProvider: userProvider)
-        }
-        .environment(\.demoSavedHistoryPlaceID, place.id)
-        .environment(\.allowsPersonalPOIPinning, true)
-        .id(place.id)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("saved-place.history-card")
+        ExperienceDetailView(mode: .poi(place), isExpanded: isExpanded,
+            usesUpdatedPOIStyle: true, onCollapsedTap: onCollapsedTap, userProvider: userProvider)
+            .environment(\.demoSavedHistoryPlaceID, place.id)
+            .environment(\.allowsPersonalPOIPinning, true)
+            .id(place.id)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("saved-place.history-card")
     }
 }
 
-/// The personal map uses the same place overview, but its supplied visits are
-/// the whole scope. Do not load the public place history or its discussion.
+/// A personal pin can only resolve from the current account’s archive.
 struct OwnerPlaceHistoryCard: View {
     let place: RatedPOI
     let isExpanded: Bool

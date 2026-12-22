@@ -8,12 +8,13 @@ struct FriendStoryMediaDescriptor: Identifiable, Hashable {
     let kind: Kind
 }
 
-/// One original Reel card or one exact POI visit slice. Identity never depends on
+/// One Post, Journey or exact POI visit slice. Identity never depends on
 /// a download completing, a caption edit, or the viewer's current map viewport.
 struct FriendStoryPage: Identifiable {
     enum Kind { case reelCard, poiMedia, poiLocationOnly, roadVideo }
     enum Content {
         case reel(RealPost)
+        case road(RecordedRoad)
         case poi(RatedPOI, RatedPOI.CheckIn, RatedPOI.Media?)
     }
 
@@ -39,6 +40,7 @@ struct FriendStoryPage: Identifiable {
     /// current image/video is actually presented, never when this turns true.
     var isMediaReady: Bool {
         switch content {
+        case let .road(road): return road.videoURL != nil
         case let .reel(real):
             let availableIDs = Set(real.attachments.map(\.id))
             return expectedMedia.allSatisfy { availableIDs.contains($0.id) }
@@ -50,6 +52,7 @@ struct FriendStoryPage: Identifiable {
     var coordinate: CLLocationCoordinate2D? {
         let value: CLLocationCoordinate2D
         switch content {
+        case let .road(road): return road.midpoint
         case let .reel(real): value = real.center
         case let .poi(rated, _, _): value = rated.poi.coordinate
         }
@@ -61,6 +64,7 @@ struct FriendStoryPage: Identifiable {
     var locationKey: String? {
         guard coordinate != nil else { return nil }
         switch content {
+        case .road: return "road:\(memoryID)"
         case let .reel(post):
             return PostPlaceGrouping.placeKey(for: post).map { "post-place:\($0)" }
                 ?? "reel:\(memoryID.uuidString)"
@@ -69,9 +73,8 @@ struct FriendStoryPage: Identifiable {
     }
 
     var discussionTarget: BackendCommentTarget {
-        if kind == .roadVideo { return .memory(memoryID) }
         switch content {
-        case .reel: return .memory(memoryID)
+        case .reel, .road: return .memory(memoryID)
         case let .poi(rated, _, _): return .place(rated.id)
         }
     }
@@ -103,8 +106,8 @@ struct FriendStoryGroup: Identifiable {
     /// The people rail represents check-ins, not the separate Posts feed.
     var poiReadKeys: [String] {
         pages.compactMap { page in
-            if case .poi = page.content { return page.readKey }
-            return nil
+            if case .reel = page.content { return nil }
+            return page.readKey
         }
     }
     var hasUnviewed: Bool { pages.contains { !viewedKeys.contains($0.readKey) } }
@@ -154,61 +157,21 @@ enum FriendStoryFeed {
         let viewerID: UUID
         let records: [BackendMemory]
     }
-    /// In-memory adapter for the people pager only. These are never directory
-    /// POIs, map pins, visits in someone's archive, or network publications.
-    static func roadStoryPlaces(_ roads: [RecordedRoad]) -> [RatedPOI] {
-        roads.compactMap { roadStoryPlace($0) }
-    }
-
-    static func roadStoryPlace(_ road: RecordedRoad) -> RatedPOI? {
-        guard !road.coordinates.isEmpty else { return nil }
-        let center = road.coordinates[road.coordinates.count / 2]
-        let media = road.videoURL.map { [RatedPOI.Media(id: road.id, kind: .video(url: $0, poster: nil))] } ?? []
-        let visit = RatedPOI.CheckIn(id: road.id, userId: road.ownerID, createdAt: road.createdAt, media: media)
-        return RatedPOI(poi: POI(id: road.id, name: road.title, coordinate: center, category: .other),
-                        highlight: nil, secondary: nil, media: media, checkIns: [visit],
-                        comments: [], endorsements: .init(hype: 0, solid: 0, meh: 0, questionable: 0),
-                        tags: [], isFavoritedByCurrentUser: false, favoritesCount: 0)
-    }
-
-    /// A line tap selects one authorized recording, not the author's latest
-    /// feed page. Only the owner's map keeps recordings beyond the rail window.
-    static func mapRoadGroup(for road: RecordedRoad, record: BackendMemory?, viewerID: UUID,
-                             user: User?, now: Date = .now) -> FriendStoryGroup? {
-        guard var place = roadStoryPlace(road), var visit = place.checkIns.first else { return nil }
-        let own = road.ownerID == viewerID
-        var expires = own ? Date.distantFuture : StoryReadKeys.expiresAt(forActivityAt: road.createdAt)
-        let descriptors: [FriendStoryMediaDescriptor]
-        if let record {
-            guard record.id == road.id, record.kind == "road", record.ownerId == road.ownerID,
-                  record.owner.id == record.ownerId, record.media.count == 1, let video = record.media.first,
-                  video.mimeType.hasPrefix("video/") else { return nil }
-            let shared = record.visibility == "public" && (record.moderationStatus == nil || record.moderationStatus == "approved")
-            if !own {
-                guard shared else { return nil }
-                expires = min(record.expiresAt, StoryReadKeys.expiresAt(forActivityAt: record.activityDate))
-            }
-            visit.ownerOnly = !shared
-            visit.createdAt = record.createdAt
-            visit.publishedAt = record.publishedAt
-            descriptors = [.init(id: video.id, kind: .video)]
-        } else {
-            guard road.videoURL != nil else { return nil }
-            descriptors = visit.media.map(descriptor)
-        }
-        guard expires > now else { return nil }
-        place.checkIns = [visit]
-        return .init(authorID: road.ownerID,
-            user: user.flatMap { $0.id == road.ownerID ? $0 : nil }
-                ?? record.map { User(id: $0.ownerId, handle: $0.owner.handle, avatarURL: nil) },
-            pages: poiPages(place, checkIn: visit, descriptors: descriptors, expiresAt: expires,
-                            mediaKind: .roadVideo, usesRoadIdentity: own))
+    private static func roadPage(_ road: RecordedRoad, videoID: UUID, own: Bool,
+                                 capturedAt: Date, expiresAt: Date) -> FriendStoryPage {
+        // Preserve existing read cursors when a pending video's attachment ID changes.
+        let sliceID = own ? road.id : videoID
+        return .init(id: "poi:\(road.id.uuidString):\(sliceID.uuidString)", authorID: road.ownerID,
+            memoryID: road.id, mediaID: videoID, publishedAt: road.createdAt, capturedAt: capturedAt,
+            expiresAt: expiresAt, readKey: StoryReadKeys.poiStoryPage(poiId: road.id, checkInId: road.id,
+                mediaId: sliceID, timestamp: road.createdAt), kind: .roadVideo,
+            expectedMedia: [.init(id: videoID, kind: .video)], content: .road(road))
     }
 
     static func groups(
         reals: [RealPost],
         ratedPOIs: [RatedPOI],
-        roadPlaces: [RatedPOI] = [],
+        roads: [RecordedRoad] = [],
         backendRecords: [BackendMemory]? = nil,
         ownRoads: OwnRoads? = nil,
         viewedKeys: Set<String> = [],
@@ -218,10 +181,13 @@ enum FriendStoryFeed {
         let pages: [FriendStoryPage]
         if backendRecords != nil || ownRoads != nil {
             pages = backendPages(records: backendRecords ?? [], reals: reals,
-                ratedPOIs: ratedPOIs + roadPlaces, now: now, ownRoads: ownRoads)
+                ratedPOIs: ratedPOIs, now: now, ownRoads: ownRoads, roads: roads)
         } else {
-            pages = projectedPages(reals: reals, ratedPOIs: ratedPOIs + roadPlaces,
-                roadIDs: Set(roadPlaces.map(\.id)), now: now)
+            pages = projectedPages(reals: reals, ratedPOIs: ratedPOIs, now: now) + roads.compactMap { road in
+                guard road.videoURL != nil, StoryReadKeys.isFresh(road.createdAt, asOf: now) else { return nil }
+                return roadPage(road, videoID: road.id, own: false, capturedAt: road.createdAt,
+                    expiresAt: StoryReadKeys.expiresAt(forActivityAt: road.createdAt))
+            }
         }
         return makeGroups(pages: pages, backendRecords: backendRecords,
             viewedKeys: viewedKeys, userProvider: userProvider, postHistory: false)
@@ -282,7 +248,7 @@ enum FriendStoryFeed {
     }
 
     private static func projectedPages(
-        reals: [RealPost], ratedPOIs: [RatedPOI], roadIDs: Set<UUID>, now: Date
+        reals: [RealPost], ratedPOIs: [RatedPOI], now: Date
     ) -> [FriendStoryPage] {
         var pages: [FriendStoryPage] = []
         var seenRecords = Set<UUID>()
@@ -294,10 +260,8 @@ enum FriendStoryFeed {
         for rated in ratedPOIs {
             for checkIn in rated.checkIns where StoryReadKeys.isFresh(checkIn.activityDate, asOf: now) {
                 guard seenRecords.insert(checkIn.id).inserted else { continue }
-                let isRoad = roadIDs.contains(checkIn.id)
                 pages += poiPages(rated, checkIn: checkIn, descriptors: checkIn.media.map(descriptor),
-                    expiresAt: StoryReadKeys.expiresAt(forActivityAt: checkIn.activityDate),
-                    mediaKind: isRoad ? .roadVideo : .poiMedia)
+                    expiresAt: StoryReadKeys.expiresAt(forActivityAt: checkIn.activityDate))
             }
         }
         return pages
@@ -305,8 +269,9 @@ enum FriendStoryFeed {
 
     private static func backendPages(
         records: [BackendMemory], reals: [RealPost], ratedPOIs: [RatedPOI], now: Date,
-        postHistory: Bool = false, ownRoads: OwnRoads? = nil
+        postHistory: Bool = false, ownRoads: OwnRoads? = nil, roads: [RecordedRoad] = []
     ) -> [FriendStoryPage] {
+        let roadLookup = Dictionary(roads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let realLookup = Dictionary(reals.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let placeLookup = Dictionary(ratedPOIs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let visitLookup = Dictionary(ratedPOIs.flatMap { place in
@@ -316,7 +281,7 @@ enum FriendStoryFeed {
         var pages: [FriendStoryPage] = []
         let mine = ownRoads?.records.filter {
             $0.kind == "road" && $0.ownerId == ownRoads?.viewerID && $0.owner.id == $0.ownerId
-                && placeLookup[$0.id] != nil && StoryReadKeys.isFresh($0.activityDate, asOf: now)
+                && roadLookup[$0.id] != nil && StoryReadKeys.isFresh($0.activityDate, asOf: now)
         } ?? []
         let mineIDs = Set(mine.map(\.id))
         // Prefer the owner's current archive/outbox over a stale public copy.
@@ -338,14 +303,12 @@ enum FriendStoryFeed {
             }
             switch record.kind {
             case "road":
-                guard !postHistory, let rated = placeLookup[record.id], var visit = rated.checkIns.first,
-                      visit.id == record.id, visit.userId == record.ownerId, descriptors.count == 1,
-                      descriptors[0].kind == .video else { continue }
-                visit.ownerOnly = !shared
-                visit.createdAt = record.createdAt
-                visit.publishedAt = record.publishedAt
-                pages += poiPages(rated, checkIn: visit, descriptors: descriptors, expiresAt: expiresAt,
-                    mediaKind: .roadVideo, usesRoadIdentity: myRoad)
+                guard let road = roadLookup[record.id], road.ownerID == record.ownerId,
+                      descriptors.count == 1, descriptors[0].kind == .video else { continue }
+                let expiry = myRoad ? expiresAt : min(record.expiresAt, expiresAt)
+                guard expiry > now else { continue }
+                pages.append(roadPage(road, videoID: descriptors[0].id, own: myRoad,
+                    capturedAt: record.createdAt, expiresAt: expiry))
             case "reel":
                 let projected = realLookup[record.id].flatMap { $0.userId == record.ownerId ? $0 : nil }
                 let cached = Dictionary((projected?.attachments ?? []).map { ($0.id, $0) },
@@ -437,8 +400,7 @@ enum FriendStoryFeed {
 
     private static func poiPages(
         _ rated: RatedPOI, checkIn: RatedPOI.CheckIn,
-        descriptors: [FriendStoryMediaDescriptor], expiresAt: Date, mediaKind: FriendStoryPage.Kind = .poiMedia,
-        usesRoadIdentity: Bool = false
+        descriptors: [FriendStoryMediaDescriptor], expiresAt: Date
     ) -> [FriendStoryPage] {
         if descriptors.isEmpty {
             return [.init(id: "poi:\(checkIn.id.uuidString):visit", authorID: checkIn.userId,
@@ -446,21 +408,17 @@ enum FriendStoryFeed {
                 capturedAt: checkIn.createdAt, expiresAt: expiresAt,
                 readKey: StoryReadKeys.poiVisit(poiId: rated.id, checkInId: checkIn.id,
                     timestamp: checkIn.activityDate),
-                kind: mediaKind == .roadVideo ? .roadVideo : .poiLocationOnly,
+                kind: .poiLocationOnly,
                 expectedMedia: [], content: .poi(rated, checkIn, nil))]
         }
         let cached = Dictionary(checkIn.media.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return descriptors.map { media in
-            // A road's sole video cannot change, but the attachment's temporary
-            // outbox ID is replaced on acknowledgement. Keep the own viewing
-            // cursor/read state stable; interactions still use the exact media ID.
-            let sliceID = usesRoadIdentity ? checkIn.id : media.id
-            return .init(id: "poi:\(checkIn.id.uuidString):\(sliceID.uuidString)", authorID: checkIn.userId,
+            return .init(id: "poi:\(checkIn.id.uuidString):\(media.id.uuidString)", authorID: checkIn.userId,
                 memoryID: checkIn.id, mediaID: media.id, publishedAt: checkIn.activityDate,
                 capturedAt: checkIn.createdAt, expiresAt: expiresAt,
                 readKey: StoryReadKeys.poiStoryPage(poiId: rated.id, checkInId: checkIn.id,
-                    mediaId: sliceID, timestamp: checkIn.activityDate),
-                kind: mediaKind, expectedMedia: [media], content: .poi(rated, checkIn, cached[media.id]))
+                    mediaId: media.id, timestamp: checkIn.activityDate),
+                kind: .poiMedia, expectedMedia: [media], content: .poi(rated, checkIn, cached[media.id]))
         }
     }
 

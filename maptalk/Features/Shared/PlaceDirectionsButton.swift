@@ -3,6 +3,7 @@ import SwiftUI
 /// Routes directly to this POI using the navigation app selected in Profile settings.
 struct PlaceDirectionsButton: View {
     let destination: MapDirectionsDestination
+    var ink: Color = .white
     @Environment(\.openURL) private var openURL
     @Environment(\.friendStoryChildPresentationChanged) private var childPresentationChanged
     @AppStorage(MapDirectionsProvider.preferenceKey) private var provider: MapDirectionsProvider = .appleMaps
@@ -20,7 +21,7 @@ struct PlaceDirectionsButton: View {
         } label: {
             Image(systemName: "arrow.turn.up.right")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(ink.opacity(0.85))
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }

@@ -420,6 +420,8 @@ final class BackendStore: ObservableObject {
         guard canMessage(peerID) else { throw BackendClientError.message("This request isn't available.") }
         try await api.acceptFriend(peerID)
         try requireActive()
+        publicContentRevision &+= 1
+        updatedPublicCheckIns.send([])
         contactsGeneration &+= 1
         inlineBubbleAccessChanges.send(())
     }
@@ -433,8 +435,10 @@ final class BackendStore: ObservableObject {
         inlineBubbleAccessChanges.send(())
         // Local removal is authoritative now. Do not keep their Friends-only
         // cards/markers around while waiting for the next feed refresh.
+        discussionPlaceIDs.removeAll()
+        commentThreads = commentThreads.filter { !($0.value.contains { $0.userId == peerID }) }
         let lost = Set(knownMemories.values.filter {
-            $0.kind == "reel" && $0.ownerId == peerID && $0.visibility == "friends"
+            $0.ownerId == peerID && ($0.kind == "poi" || $0.visibility == "friends")
         }.map(\.id))
         // Even an empty cache can have an outstanding read from before removal.
         await discardSharedPosts(lost)
@@ -694,13 +698,42 @@ final class BackendStore: ObservableObject {
 
     /// Comments belong to an existing public post/place, never to a new visit.
     /// Expiry only removes active-map emphasis; it does not close discussion.
+    private var discussionPlaceIDs: Set<UUID> = []
+
+    func placeOverview(_ id: UUID) async throws -> BackendPlaceOverview {
+        let revision = publicContentRevision
+        let overview = try await api.placeOverview(id)
+        try requireActive()
+        guard revision == publicContentRevision else { throw CancellationError() }
+        try Task.checkCancellation()
+        if overview.canDiscuss { discussionPlaceIDs.insert(id) } else { discussionPlaceIDs.remove(id) }
+        remember(overview.active)
+        return overview
+    }
+
+    func placeVisitors(_ overview: BackendPlaceOverview) -> [User] {
+        overview.friends.map { visitor in
+            let row = visitor.user
+            return User(id: row.id, handle: row.handle, avatarURL: row.avatar.flatMap { localMedia[$0.id] })
+        }
+    }
+
+    func deletePlaceComment(_ id: UUID, at placeID: UUID) async throws {
+        try requireActive()
+        try await api.deletePlaceComment(id, at: placeID)
+        try requireActive()
+        let target = BackendCommentTarget.place(placeID)
+        commentThreads[target] = nil
+        commentThreadRevisions[target, default: 0] += 1
+        try await loadComments(for: target)
+    }
+
     func canComment(on target: BackendCommentTarget) -> Bool {
         guard isActive, api.token != nil else { return false }
-        return currentRecords(Array(knownMemories.values), publicOnly: true).contains { record in
-            switch target {
-            case let .memory(id): return record.id == id
-            case let .place(id): return record.kind == "poi" && record.place?.id == id
-            }
+        switch target {
+        case let .memory(id): return !cachedRecords(for: [id], publicOnly: true).isEmpty
+        case let .place(id): return discussionPlaceIDs.contains(id) ||
+            knownMemories.values.contains { $0.kind == "poi" && $0.place?.id == id && Self.isPubliclyVisible($0) }
         }
     }
 
@@ -740,7 +773,7 @@ final class BackendStore: ObservableObject {
     }
 
     @discardableResult
-    func addComment(to target: BackendCommentTarget, text: String, requestID: UUID) async throws -> BackendComment {
+    func addComment(to target: BackendCommentTarget, text: String, requestID: UUID, replyTo: UUID? = nil) async throws -> BackendComment {
         try requireActive()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf16.count <= 1_000 else {
@@ -750,7 +783,7 @@ final class BackendStore: ObservableObject {
             throw BackendClientError.message("This post is no longer available for comments.")
         }
         let revision = publicContentRevision
-        let saved = try await api.addComment(to: target, text: trimmed, requestID: requestID)
+        let saved = try await api.addComment(to: target, text: trimmed, requestID: requestID, replyTo: replyTo)
         try requireActive()
         guard revision == publicContentRevision, canComment(on: target) else { throw CancellationError() }
         guard saved.id == requestID, saved.userId == user.id, saved.author.id == user.id, saved.text == trimmed else {
@@ -910,7 +943,7 @@ final class BackendStore: ObservableObject {
         ownPublicSnapshots.send(snapshot)
     }
 
-    private func prepareProfileAvatar(_ profile: BackendUser) async throws {
+    func prepareProfileAvatar(_ profile: BackendUser) async throws {
         if let avatar = profile.avatar { try await prepareMedium(avatar, contentRevision: publicContentRevision) }
     }
 
@@ -1461,7 +1494,8 @@ final class BackendStore: ObservableObject {
             return (south...north).contains(coordinate.latitude) && inLongitude
         }
         let records: [BackendMemory]
-        do { records = try await api.allMemories(path: "/v1/map/memories?west=\(west)&east=\(east)&south=\(south)&north=\(north)") }
+        let footprints: [BackendPlace]
+        do { (records, footprints) = try await api.memoryCollection(path: "/v1/map/memories?west=\(west)&east=\(east)&south=\(south)&north=\(north)") }
         catch {
             try requireActive()
             let mayUseCache: Bool
@@ -1501,14 +1535,24 @@ final class BackendStore: ObservableObject {
         await loadCachedMedia(visible, identity: localState.user)
         try requireActive()
         guard contentRevision == publicContentRevision else { throw CancellationError() }
-        onUpdate?(project(currentMapRecords(visible)))
+        let known = Set(visible.compactMap { $0.place?.id })
+        let pins: [RatedPOI] = footprints.filter { !known.contains($0.id) }.map {
+            .bookmarkedLandmark(.init(id: $0.id, name: $0.name,
+                coordinate: .init(latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude),
+                category: POICategory(rawValue: $0.category) ?? .other))
+        }
+        func snapshot(_ store: BackendStore) -> Snapshot {
+            let content = store.project(store.currentMapRecords(visible))
+            return (content.pois + pins, content.reels)
+        }
+        onUpdate?(snapshot(self))
         try await prepareMedia(visible, includeVideos: includeVideos, onProgress: { [weak self] in
             guard let self, isActive, !Task.isCancelled, contentRevision == publicContentRevision else { return }
-            onUpdate?(project(currentMapRecords(visible)))
+            onUpdate?(snapshot(self))
         })
         try requireActive()
         guard contentRevision == publicContentRevision else { throw CancellationError() }
-        return project(currentMapRecords(records))
+        return snapshot(self)
     }
 
     /// A POI row groups visits. The menu offers each of this person's visits

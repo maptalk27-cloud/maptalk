@@ -1,4 +1,4 @@
-import Combine
+import Observation
 import CryptoKit
 import Foundation
 
@@ -82,13 +82,14 @@ enum MapStoryFeed {
 }
 
 @MainActor
-final class StoryReadStore: ObservableObject {
-    @Published private(set) var viewedKeys: Set<String> = []
+@Observable
+final class StoryReadStore {
+    private(set) var viewedKeys: Set<String> = []
 
     private let defaults: UserDefaults
     private let storageKey: String
-    private var scopedStorageKey: String?
-    private var viewedAt: [String: Date] = [:]
+    @ObservationIgnored private var scopedStorageKey: String?
+    @ObservationIgnored private var viewedAt: [String: Date] = [:]
     /// The small grace period retains reads across offline refreshes. It does
     /// not extend the publication's eligibility in the 24-hour feed.
     static let retentionInterval: TimeInterval = 7 * 24 * 60 * 60
@@ -136,6 +137,21 @@ final class StoryReadStore: ObservableObject {
 
     func isViewed(_ key: String) -> Bool {
         viewedKeys.contains(key)
+    }
+
+    func unreadVisitors(at placeID: UUID, visits: [RatedPOI.CheckIn],
+                        mediaIDs: [UUID: [UUID]], now: Date = .now) -> Set<UUID> {
+        var unread = Set<UUID>()
+        for visit in visits where visit.ownerOnly != true && StoryReadKeys.isFresh(visit.activityDate, asOf: now)
+            && !unread.contains(visit.userId) {
+            // The viewer can load more pages than the thumbnails already on disk.
+            let pages = mediaIDs[visit.id] ?? visit.media.map(\.id)
+            if pages.contains(where: { !isViewed(StoryReadKeys.poiStoryPage(poiId: placeID,
+                checkInId: visit.id, mediaId: $0, timestamp: visit.activityDate)) }) {
+                unread.insert(visit.userId)
+            }
+        }
+        return unread
     }
 
     func markViewed(_ key: String, now: Date = .now) {

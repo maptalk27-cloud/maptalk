@@ -713,6 +713,9 @@ struct LoopingVideoPlayerView: UIViewRepresentable {
         private var isMuted = true
         private let audioOwner = UUID()
         var onReady: (() -> Void)?
+#if DEBUG && targetEnvironment(simulator)
+        private var progressObserver: Any?
+#endif
         private var readyObservation: NSKeyValueObservation?
         private var didReportReady = false
 
@@ -750,6 +753,19 @@ struct LoopingVideoPlayerView: UIViewRepresentable {
 
             self.player = queuePlayer
             self.looper = looper
+#if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("--road-memory-uitest") {
+                progressObserver = queuePlayer.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 3),
+                    queue: .main) { [weak self, weak queuePlayer] time in
+                        MainActor.assumeIsolated {
+                            guard let self, let queuePlayer, self.player === queuePlayer,
+                                  let duration = queuePlayer.currentItem?.duration.seconds,
+                                  duration.isFinite, duration > 0, time.seconds.isFinite else { return }
+                            self.accessibilityValue = "\(Int(min(1, max(0, time.seconds / duration)) * 100))%"
+                        }
+                    }
+            }
+#endif
             readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
                 guard layer.isReadyForDisplay else { return }
                 DispatchQueue.main.async { [weak self] in
@@ -782,6 +798,10 @@ struct LoopingVideoPlayerView: UIViewRepresentable {
         }
 
         func cleanup() {
+#if DEBUG && targetEnvironment(simulator)
+            if let progressObserver { player?.removeTimeObserver(progressObserver) }
+            progressObserver = nil
+#endif
             readyObservation?.invalidate()
             readyObservation = nil
             didReportReady = false

@@ -11,17 +11,15 @@ struct RecordedRoad: Identifiable {
     let createdAt: Date
     let coordinates: [CLLocationCoordinate2D]
     let videoURL: URL?
+    var isPrivate = true
+
+    var midpoint: CLLocationCoordinate2D { coordinates[coordinates.count / 2] }
 }
 
-/// Maps the signed-in account's authorized records to a selectable map layer.
+/// Authorized recordings for the active account and its recent stories.
 @MainActor @Observable
 final class RecordedRoadStore {
     private(set) var records: [RecordedRoad] = []
-    private(set) var mapPlaybackID: UUID?
-    private(set) var mapPlaybackRevision = 0
-    private(set) var storyRoadID: UUID?
-    private(set) var focusRequest = 0
-    private var focusedID: UUID?
     @ObservationIgnored private var subscription: AnyCancellable?
     #if DEBUG && targetEnvironment(simulator)
     private let ownerID: UUID
@@ -53,8 +51,6 @@ final class RecordedRoadStore {
                 guard let self else { return }
                 let records = memories.compactMap(Self.mapRecord)
                 self.records = records
-                if self.mapPlaybackID != nil { self.mapPlaybackRevision &+= 1 }
-                if let id = self.storyRoadID, !records.contains(where: { $0.id == id }) { self.storyRoadID = nil }
             }
             return
         }
@@ -62,7 +58,10 @@ final class RecordedRoadStore {
         guard Self.isPreviewEnabled else { return }
         if let movie = Self.sampleVideoURL, let friend = PreviewData.sampleFriends.first {
             records.append(.init(id: Self.seedID, ownerID: friend.id, title: "Waterfront drive",
-                createdAt: Date.now.addingTimeInterval(-5 * 60), coordinates: Self.track(friend: true), videoURL: movie))
+                createdAt: Date.now.addingTimeInterval(-5 * 60), coordinates: Self.track(friend: true), videoURL: movie, isPrivate: false))
+            if ProcessInfo.processInfo.arguments.contains("--road-visit-replay") {
+                records.append(ownRoad(id: UUID(), movie: movie, date: .now))
+            }
         }
         // The private mock clips survive reopening the demo, but never leave this simulator.
         let files = (try? FileManager.default.contentsOfDirectory(at: recordingsDirectory,
@@ -72,12 +71,6 @@ final class RecordedRoadStore {
             records.append(ownRoad(id: id, movie: file, date: (try? file.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .now))
         }
         records.sort { $0.createdAt > $1.createdAt }
-        focusedID = records.first?.id
-        if ProcessInfo.processInfo.arguments.contains("--preview-selected-road"), road(id: Self.seedID) != nil {
-            focusedID = Self.seedID
-            mapPlaybackID = Self.seedID
-        }
-        if focusedID != nil { focusRequest = 1 }
         #endif
     }
 
@@ -88,16 +81,7 @@ final class RecordedRoadStore {
         guard coordinates.allSatisfy(CLLocationCoordinate2DIsValid) else { return nil }
         return .init(id: record.id, ownerID: record.ownerId,
                      title: record.caption.isEmpty ? "Recorded stretch" : record.caption,
-                     createdAt: record.activityDate, coordinates: coordinates, videoURL: nil)
-    }
-
-    func road(id: UUID) -> RecordedRoad? { records.first { $0.id == id } }
-    var activeRoadID: UUID? { storyRoadID }
-    var focusedRoad: RecordedRoad? { focusedID.flatMap { road(id: $0) } }
-    func focusSaved(_ id: UUID) {
-        guard road(id: id) != nil else { return }
-        clearMapSelection()
-        focusedID = id; focusRequest += 1
+                     createdAt: record.activityDate, coordinates: coordinates, videoURL: nil, isPrivate: record.visibility != "public")
     }
 
     #if DEBUG && targetEnvironment(simulator)
@@ -125,28 +109,12 @@ final class RecordedRoadStore {
         try FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: url, to: movie)
         records.insert(ownRoad(id: id, movie: movie, date: .now), at: 0)
-        mapPlaybackID = nil; storyRoadID = nil
-        focusedID = id; focusRequest += 1
         return id
     }
     #endif
 
-    func play(_ id: UUID) {
-        guard road(id: id) != nil else { return }
-        mapPlaybackID = id
-        focusedID = id; focusRequest += 1
-    }
-    func clearMapSelection() {
-        mapPlaybackID = nil
-    }
-    func setStoryRoad(_ id: UUID?) {
-        guard storyRoadID != id else { return }
-        storyRoadID = id
-    }
 }
 
-/// Only the selected video owns playback. The map highlights the entire road
-/// independently and never redraws in response to the video clock.
 struct RecordedRoadVideo: View {
     let road: RecordedRoad
     let isActive: Bool
@@ -162,13 +130,17 @@ struct RecordedRoadVideo: View {
     var body: some View {
         Color.black.overlay {
             if playsHere {
-                if let url = road.videoURL ?? (resolved?.id == road.id ? resolved?.url : nil) {
-                    RoadMovieSurface(road: road, url: url, onReady: onReady).id(road.id)
+                if let resolved, resolved.id == road.id {
+                    ExperienceDetailView.LoopingVideoPlayerView(url: resolved.url, isMuted: false, shouldPlay: true,
+                        videoGravity: .resizeAspectFill, onReady: onReady)
+                        .accessibilityLabel("Recorded road video")
+                        .accessibilityIdentifier("road-memory.playing." + road.id.uuidString)
+                        .id(road.id)
                         .overlay {
                             if let onMediaTap {
                                 Button(action: onMediaTap) { Color.clear.contentShape(Rectangle()) }
                                     .buttonStyle(.plain)
-                                    .accessibilityLabel("Expand check-in card")
+                                    .accessibilityLabel("Expand journey")
                             }
                         }
                 } else if failed {
@@ -181,7 +153,9 @@ struct RecordedRoadVideo: View {
         .onChange(of: playsHere) { _, visible in if !visible { resolved = nil } }
         .onDisappear { resolved = nil }
         .task(id: "\(road.id):\(playsHere):\(attempt)") {
-            guard playsHere, road.videoURL == nil, let backend = environment.backend else { return }
+            guard playsHere else { return }
+            if let url = road.videoURL { resolved = (road.id, url); return }
+            guard let backend = environment.backend else { return }
             failed = false
             do {
                 let url = try await backend.roadVideoURL(for: road.id)
@@ -191,53 +165,13 @@ struct RecordedRoadVideo: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("road-memory.video." + road.id.uuidString)
-        .modifier(RecordedRoadOwnerMenu(id: road.id, store: environment.recordedRoads))
-    }
-}
-
-private struct RoadMovieSurface: UIViewRepresentable {
-    let road: RecordedRoad
-    let url: URL
-    let onReady: (() -> Void)?
-    typealias VideoView = ExperienceDetailView.LoopingVideoPlayerView.PlayerContainerView
-    final class Coordinator { var token: Any?; var player: AVPlayer? }
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeUIView(context: Context) -> VideoView {
-        let view = VideoView()
-        view.isAccessibilityElement = true
-        view.accessibilityIdentifier = "road-memory.playing." + road.id.uuidString
-        view.accessibilityLabel = "Recorded road video"
-        view.onReady = onReady
-        view.configure(with: url, muted: false, videoGravity: .resizeAspectFill)
-        // UI tests check that actual frames advance. Normal playback installs
-        // no time observer; nothing consumes playback progress on the map.
-        if ProcessInfo.processInfo.arguments.contains("--road-memory-uitest"),
-           let player = (view.layer as? AVPlayerLayer)?.player {
-            context.coordinator.player = player
-            context.coordinator.token = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 3),
-                queue: .main) { [weak player, weak view] time in
-                    MainActor.assumeIsolated {
-                        guard let duration = player?.currentItem?.duration.seconds, duration.isFinite,
-                              duration > 0, time.seconds.isFinite else { return }
-                        let fraction = min(1, max(0, time.seconds / duration))
-                        view?.accessibilityValue = "\(Int((fraction * 100).rounded()))%"
-                    }
-                }
-        }
-        view.setPlaying(true)
-        return view
-    }
-    func updateUIView(_ view: VideoView, context: Context) { view.onReady = onReady }
-    static func dismantleUIView(_ view: VideoView, coordinator: Coordinator) {
-        if let token = coordinator.token { coordinator.player?.removeTimeObserver(token) }
-        coordinator.token = nil; coordinator.player = nil
-        view.cleanup()
+        .modifier(RecordedRoadOwnerMenu(id: road.id, active: playsHere))
     }
 }
 
 private struct RecordedRoadOwnerMenu: ViewModifier {
     let id: UUID
-    let store: RecordedRoadStore
+    let active: Bool
     @Environment(\.appEnv) private var environment
     private enum Action { case withdraw, delete }
     @State private var pendingAction: Action?
@@ -246,8 +180,8 @@ private struct RecordedRoadOwnerMenu: ViewModifier {
     @State private var errorText: String?
 
     func body(content: Content) -> some View {
-        if store.mapPlaybackID == id, let record = confirmedOwnRoad(id) {
-            content.contextMenu {
+        content.contextMenu {
+            if active, let record = confirmedOwnRoad(id) {
                 if record.visibility == "public" {
                     Button("Make private", systemImage: "lock") { request(.withdraw, for: id) }
                         .disabled(busy)
@@ -255,24 +189,24 @@ private struct RecordedRoadOwnerMenu: ViewModifier {
                 Button("Delete recording", systemImage: "trash", role: .destructive) { request(.delete, for: id) }
                     .disabled(busy)
             }
-            .confirmationDialog(pendingAction == .delete ? "Delete this recording?" : "Make this recording private?",
-                isPresented: Binding(get: { pendingAction != nil && targetID == id }, set: { if !$0 { pendingAction = nil } }),
-                titleVisibility: .visible, presenting: pendingAction) { action in
-                if action == .delete {
-                    Button("Delete recording", role: .destructive) { perform(.delete, id: id) }
-                } else {
-                    Button("Make private") { perform(.withdraw, id: id) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { action in
-                Text(action == .delete ? "This removes the video and its road from your map."
-                                       : "Only you will be able to see the video and its road.")
+        }
+        .confirmationDialog(pendingAction == .delete ? "Delete this recording?" : "Make this recording private?",
+            isPresented: Binding(get: { pendingAction != nil && targetID == id }, set: { if !$0 { pendingAction = nil } }),
+            titleVisibility: .visible, presenting: pendingAction) { action in
+            if action == .delete {
+                Button("Delete recording", role: .destructive) { perform(.delete, id: id) }
+            } else {
+                Button("Make private") { perform(.withdraw, id: id) }
             }
-            .alert("Couldn't update this recording", isPresented: Binding(get: { errorText != nil },
-                set: { if !$0 { errorText = nil } })) {
-                Button("OK") { errorText = nil }
-            } message: { Text(errorText ?? "") }
-        } else { content }
+            Button("Cancel", role: .cancel) {}
+        } message: { action in
+            Text(action == .delete ? "This removes the video and its road from your map."
+                                   : "Only you will be able to see the video and its road.")
+        }
+        .alert("Couldn't update this recording", isPresented: Binding(get: { errorText != nil },
+            set: { if !$0 { errorText = nil } })) {
+            Button("OK") { errorText = nil }
+        } message: { Text(errorText ?? "") }
     }
 
     /// No menu for other people's clips, simulator samples, or uncertain outbox
@@ -285,13 +219,13 @@ private struct RecordedRoadOwnerMenu: ViewModifier {
     }
 
     private func request(_ action: Action, for id: UUID) {
-        guard !busy, store.mapPlaybackID == id, confirmedOwnRoad(id) != nil else { return }
+        guard !busy, active, confirmedOwnRoad(id) != nil else { return }
         targetID = id
         pendingAction = action
     }
 
     private func perform(_ action: Action, id: UUID) {
-        guard !busy, targetID == id, store.mapPlaybackID == id, let record = confirmedOwnRoad(id),
+        guard !busy, targetID == id, active, let record = confirmedOwnRoad(id),
               let backend = environment.backend else { return }
         busy = true
         Task { @MainActor in
@@ -304,7 +238,7 @@ private struct RecordedRoadOwnerMenu: ViewModifier {
                     try await backend.makePrivate(memoryID: record.id)
                 }
             } catch {
-                if backend.isActive, store.mapPlaybackID == id { errorText = error.localizedDescription }
+                if backend.isActive, active { errorText = error.localizedDescription }
             }
         }
     }

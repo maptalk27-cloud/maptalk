@@ -45,7 +45,6 @@ struct POIPreviewInteractionBar: View {
     @Binding var localReplies: [UUID: String]
     var usesPrivateReply = false
     var compact = false
-    var showsShare = true
     var iconSize: CGFloat = 24
     @ObservedObject var presentation: POIPreviewInteractionPresentation
 
@@ -95,18 +94,6 @@ struct POIPreviewInteractionBar: View {
             .accessibilityHint("仅本地预览")
             .accessibilityIdentifier("poi.preview.like")
 
-            if showsShare {
-                Button { openSheet(.share) } label: {
-                    Image(systemName: "paperplane")
-                        .font(.system(size: iconSize, weight: .regular))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 1)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("分享\(poiPreviewMediaLabel(media))")
-                .accessibilityIdentifier("poi.preview.share")
-            }
         }
         .buttonStyle(.plain)
     }

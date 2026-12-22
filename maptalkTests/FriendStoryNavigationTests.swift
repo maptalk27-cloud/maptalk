@@ -1017,11 +1017,11 @@ struct FriendStoryNavigationTests {
     }
 
     @Test
-    func expandedPlaceEntrySynchronizesDeferredMapButCompactSamePlaceDoesNotFlyAgain() {
-        #expect(FriendStoryFlow.shouldFocusPlace(isCurrentPlace: true, isExpanded: true))
-        #expect(!FriendStoryFlow.shouldFocusPlace(isCurrentPlace: true, isExpanded: false))
-        #expect(FriendStoryFlow.shouldFocusPlace(isCurrentPlace: false, isExpanded: true))
-        #expect(FriendStoryFlow.shouldFocusPlace(isCurrentPlace: false, isExpanded: false))
+    func storyPlaceOnlyResolvesTheSelectedVisitAndNotNeighboringPosts() throws {
+        let pages = try samePlacePagerFixture().pages
+        let place = try #require(pages[2].storyPlace)
+        #expect(pages.prefix(2).allSatisfy { $0.storyPlace == nil })
+        #expect(pages.dropFirst(2).allSatisfy { $0.storyPlace?.id == place.id })
     }
 
     @Test

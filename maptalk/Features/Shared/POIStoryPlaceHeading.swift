@@ -1,5 +1,31 @@
 import SwiftUI
 
+struct POICardActionButton: View {
+    let symbol: String
+    let label: String
+    let size: CGFloat
+    var action: (() -> Void)?
+    @State private var unavailable = false
+
+    var body: some View {
+        Button {
+            if let action { action() } else { unavailable = true }
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .regular))
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel(label)
+        .alert("Not available right now", isPresented: $unavailable) { Button("OK") {} }
+    }
+
+    static func forward(action: (() -> Void)? = nil) -> some View {
+        Self(symbol: "paperplane", label: "Forward media", size: 20, action: action)
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.55), radius: 1.5, y: 1)
+    }
+}
+
 extension EnvironmentValues {
     /// Only an actual personal archive opts into showing the author's chosen audience.
     @Entry var privateCheckInViewerID: UUID? = nil
@@ -17,14 +43,11 @@ struct POIPrivateVisitLock: View {
 /// belong to the caller; this view never invents save or social state.
 struct POIStoryPlaceHeading: View {
     let place: RatedPOI
-    var isRecordedRoad = false
     var onOpen: (() -> Void)? = nil
     var trailingAction: AnyView? = nil
-    @Environment(\.locale) private var locale
-
-    private var roadTitle: String {
-        locale.language.languageCode?.identifier == "zh" ? "在路上" : "On the road"
-    }
+    var palette: PostCardPalette? = nil
+    @Environment(\.allowsPersonalPOIPinning) private var allowsPinning
+    @Environment(\.appEnv) private var environment
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -46,22 +69,20 @@ struct POIStoryPlaceHeading: View {
     private var placeIdentity: some View {
         HStack(spacing: 11) {
             Group {
-                if isRecordedRoad {
-                    Image(systemName: "point.topleft.down.to.point.bottomright.curvepath.fill")
-                        .font(.system(size: 23, weight: .medium))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+                if onOpen == nil, palette != nil, allowsPinning {
+                    PersonalPOIPinButton(placeID: environment.backend?.canonicalPlaceID(for: place.id) ?? place.id, category: place.poi.category, pins: environment.personalPOIPins,
+                                         archive: environment.myMapArchive)
                 } else {
                     ExperienceDetailView.POIAvatar(category: place.poi.category,
                         accentColor: place.poi.category.accentColor, size: 30)
+                        .accessibilityHidden(true)
                 }
             }
             .frame(width: 46, height: 46)
-            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(isRecordedRoad ? roadTitle : place.poi.name)
+                    Text(place.poi.name)
                         .font(.system(size: 16, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -73,23 +94,19 @@ struct POIStoryPlaceHeading: View {
                     }
                 }
                 HStack(spacing: 5) {
-                    if isRecordedRoad {
-                        if place.poi.name != "Recorded stretch", !place.poi.name.isEmpty {
-                            Text(place.poi.name)
-                        }
-                    } else {
-                        Text(place.poi.category.displayName)
+                    Text(place.poi.category.displayName)
+                    if palette == nil && onOpen == nil {
                         ForEach(ExperienceDetailView.poiEndorsementBadges(for: place)) { badge in
                             ExperienceDetailView.POIBadgeSummaryPill(badge: badge)
                         }
                     }
                 }
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.72))
+                .foregroundStyle(palette == .white ? Color.primary.opacity(0.65) : (palette?.secondary ?? .white.opacity(0.72)))
                 .lineLimit(1)
             }
-            .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
+            .foregroundStyle(palette?.primary ?? .white)
+            .shadow(color: palette == nil ? .black.opacity(0.4) : .clear, radius: 3, y: 1)
 
             Spacer(minLength: 0)
         }
@@ -101,7 +118,7 @@ struct POIStoryPlaceHeading: View {
 /// The selected visit owns its timestamp and directions. Optional real
 /// interaction controls can be supplied without changing the pager's anchor.
 struct POIStoryPlaybackFooter: View {
-    let place: RatedPOI
+    var place: RatedPOI? = nil
     let publishedAt: Date
     var showsPrivateLock = false
     var showsDirections = true
@@ -114,7 +131,7 @@ struct POIStoryPlaybackFooter: View {
         }
         .frame(maxWidth: .infinity)
         .overlay(alignment: .leading) {
-            if showsDirections, let destination = MapDirectionsDestination(name: place.poi.name,
+            if showsDirections, let place, let destination = MapDirectionsDestination(name: place.poi.name,
                    coordinate: place.poi.coordinate) {
                 PlaceDirectionsButton(destination: destination)
                     .shadow(color: .black.opacity(0.55), radius: 1.5, y: 1)
@@ -130,7 +147,7 @@ struct POIStoryPlaybackFooter: View {
                 .foregroundStyle(.white.opacity(0.7))
                 .lineLimit(1)
                 .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
-                .offset(y: -14)
+                .offset(y: showsDirections ? -14 : 0)
                 .allowsHitTesting(false)
         }
     }

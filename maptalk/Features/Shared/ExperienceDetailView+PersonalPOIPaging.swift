@@ -152,6 +152,7 @@ enum PersonalPOISliceSequence {
                 case let .real(post, _): date = post.activityDate
                 case let .poi(place): date = place.checkIns.map(\.activityDate).max() ?? .distantPast
                 case let .journey(journey): date = journey.createdAt
+                case let .road(road): date = road.createdAt
                 }
                 if previousWasUnchanged, let previous = unchanged.last?.pages.last,
                    samePostGroup(previous, page) {

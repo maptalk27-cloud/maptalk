@@ -4,11 +4,37 @@ import XCTest
 final class RoadMemoryReplayTests: XCTestCase {
     private let id = "86AC2E66-562B-4E11-8B49-000000000001"
 
+    func testVisitsReplayWhenSwipingBackToRoad() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--mock-data", "--road-memory-demo", "--road-memory-uitest",
+                               "--profile-b-trial", "--road-visit-replay", "-AppleLanguages", "(en)"]
+        app.launch()
+        let visits = app.buttons["profile-c.tab.visit"]
+        XCTAssertTrue(visits.waitForExistence(timeout: 10))
+        visits.tap()
+        let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "profile-b.row.road:")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 6))
+        let movie = element("road-memory.playing." + row.identifier.components(separatedBy: ":").last!, app)
+        row.tap()
+        XCTAssertTrue(movie.waitForExistence(timeout: 6))
+        assertPlaying(movie, description: "Visits opens the selected video")
+        let left = app.coordinate(withNormalizedOffset: .init(dx: 0.18, dy: 0.84))
+        let right = app.coordinate(withNormalizedOffset: .init(dx: 0.82, dy: 0.84))
+        right.press(forDuration: 0.06, thenDragTo: left)
+        expectAbsent(movie)
+        left.press(forDuration: 0.06, thenDragTo: right)
+        XCTAssertTrue(movie.waitForExistence(timeout: 5))
+        assertPlaying(movie, description: "A swipe back restores the selected video")
+    }
+
     func testPersonStorySwipesIntoAndOutOfRecordedRoad() {
         continueAfterFailure = false
         let app = launchDemo()
+        let probe = element("road-memory.probe." + id, app)
         let rail = element("maptalk.friend-story.rail", app)
         XCTAssertTrue(rail.waitForExistence(timeout: 10))
+        XCTAssertFalse(probe.exists)
         let aurora = app.buttons["friend-story.author.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEE2"]
         for _ in 0..<15 {
             if aurora.isHittable { break }
@@ -53,69 +79,12 @@ final class RoadMemoryReplayTests: XCTestCase {
         XCTAssertTrue(movie.waitForExistence(timeout: 4))
         XCTAssertFalse(element("road-memory.line." + id, app).exists)
         assertPlaying(movie, description: "The actual AVPlayer advances on this person's selected road")
-        XCTAssertFalse(element("road-memory.highlight." + id, app).exists,
-                       "Selecting a road highlights the whole stretch, not a moving position dot")
+        XCTAssertTrue(probe.waitForExistence(timeout: 5))
         XCTAssertFalse(element("road-memory.card", app).exists, "This is the existing story, not a second player")
         swipe(next: false, app: app, progress: progress)
         XCTAssertEqual(progress.identifier, ordinaryPage)
         expectAbsent(movie)
-    }
-
-    func testTappingBareRoadLinePlaysTheSeededClipAndRemainsReplayableAfterClose() throws {
-        continueAfterFailure = false
-        let app = launchDemo()
-        let oldStartMarker = element("road-memory.line." + id, app)
-        XCTAssertFalse(oldStartMarker.exists)
-        try tapLine(in: app)
-        let card = element("friend-story.card", app)
-        XCTAssertTrue(card.waitForExistence(timeout: 5))
-        XCTAssertEqual(card.value as? String, "Compact")
-        XCTAssertTrue(card.staticTexts["On the road"].waitForExistence(timeout: 3))
-        XCTAssertTrue(card.buttons["Like photo or video"].isHittable)
-        XCTAssertTrue(card.buttons["Message aurora.wave"].isHittable)
-        XCTAssertFalse(card.buttons["place.directions"].exists)
-        XCTAssertFalse(element("road-memory.card", app).exists, "Do not stack a second video card on the map")
-        let movie = element("road-memory.playing." + id, app)
-        XCTAssertTrue(movie.waitForExistence(timeout: 4))
-        XCTAssertFalse(oldStartMarker.exists)
-        assertPlaying(movie, description: "A tap directly on the road plays the clip, not a static cover")
-        XCTAssertFalse(element("road-memory.highlight." + id, app).exists)
-        let grabber = app.buttons["Sheet Grabber"]
-        XCTAssertTrue(grabber.waitForExistence(timeout: 4))
-        grabber.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).press(
-            forDuration: 0.08, thenDragTo: app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.98)),
-            withVelocity: .fast, thenHoldForDuration: 0)
-        expectAbsent(card)
-        expectAbsent(movie)
-        XCTAssertFalse(oldStartMarker.exists)
-        try tapLine(in: app)
-        XCTAssertTrue(card.waitForExistence(timeout: 5), "Closing playback leaves the same line tappable")
-        XCTAssertTrue(movie.waitForExistence(timeout: 4), "Reopen the exact road, not another feed item")
-    }
-
-    /// The test-only probe reports geometry. Tap the screen itself so only
-    /// the real map gesture can open playback (never activate an annotation).
-    private func tapLine(in app: XCUIApplication) throws {
-        let probe = element("road-memory.probe." + id, app)
-        XCTAssertTrue(probe.waitForExistence(timeout: 10))
-        var lastCenter: CGPoint?
-        var point: CGPoint?
-        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            guard probe.exists else { lastCenter = nil; return false }
-            let frame = probe.frame
-            let center = CGPoint(x: frame.midX, y: frame.midY)
-            guard !frame.isEmpty, app.frame.contains(center) else { lastCenter = nil; return false }
-            defer { lastCenter = center }
-            guard let previous = lastCenter, abs(center.x - previous.x) < 1,
-                  abs(center.y - previous.y) < 1 else { return false }
-            point = center
-            return true
-        }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
-        let hit = try XCTUnwrap(point)
-        let origin = app.frame.origin
-        app.coordinate(withNormalizedOffset: .zero)
-            .withOffset(CGVector(dx: hit.x - origin.x, dy: hit.y - origin.y)).tap()
+        expectAbsent(probe)
     }
 
     private func launchDemo() -> XCUIApplication {

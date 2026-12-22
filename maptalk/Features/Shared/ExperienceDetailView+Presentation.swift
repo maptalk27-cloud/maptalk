@@ -42,7 +42,7 @@ extension ExperienceDetailView {
             return .real(Self.mergingMedia(into: post, from: hydratedPosts[post.id]), user)
         case let .poi(place):
             return .poi(Self.mergingMedia(into: place, from: hydratedPlaces[place.id]))
-        case .journey:
+        case .journey, .road:
             return mode
         }
     }
@@ -192,7 +192,7 @@ extension ExperienceDetailView {
         case let .poi(place):
             return personalPOIBrowsingContext(for: mode) != nil
                 || (!isExpanded && browsingPOISelection(for: place)?.media != nil)
-        case .journey:
+        case .journey, .road:
             return false
         }
     }
@@ -226,17 +226,13 @@ extension ExperienceDetailView {
     }
 
     @ViewBuilder
-    private func updatedPOIOverview<Content: View>(for mode: Mode,
+    func updatedPOIOverview<Content: View>(for mode: Mode,
                                                   @ViewBuilder content: () -> Content) -> some View {
-        if case let .poi(place) = mediaResolvedMode(mode) {
-            content()
-                .modifier(POIPlaceOverviewStyle(place: place, userProvider: userProvider,
-                    isExpanded: isExpanded,
-                    isEnabled: usesUpdatedPOIStyle && poiStorySelection == nil
-                        && browsingPOISelection(for: place) == nil,
-                    onUserSelected: openProfile,
-                    onContributorViewed: onPOIContributorViewed,
-                    isContributorUnseen: isPOIContributorUnseen))
+        if usesUpdatedPOIStyle, poiStorySelection == nil,
+           case let .poi(place) = mode, browsingPOISelection(for: place) == nil {
+            POIPlaceOverview(place: place, userProvider: userProvider, isExpanded: isExpanded,
+                expand: onCollapsedTap, onUserSelected: openProfile)
+                .id(place.id)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if personalPOIOverviewID == place.id {
                         Button {
@@ -311,7 +307,7 @@ extension ExperienceDetailView {
         .overlay(alignment: .bottom) {
             POIStoryPlaybackFooter(place: place, publishedAt: selection.checkIn.activityDate,
                 showsPrivateLock: selection.checkIn.isPrivate(to: privateCheckInViewerID),
-                trailingActions: AnyView(POIStoryMediaActions(visit: selection.checkIn,
+                trailingActions: AnyView(POIStoryMediaActions(memoryID: selection.checkIn.id, authorID: selection.checkIn.userId,
                     mediaID: selection.media?.id).id(selection.checkIn.id.uuidString
                         + (selection.media?.id.uuidString ?? ""))))
                 .overlay {
@@ -509,7 +505,7 @@ extension ExperienceDetailView {
     }
 }
 
-private extension View {
+extension View {
     @ViewBuilder
     func collapsedPreviewTap(_ action: (() -> Void)?) -> some View {
         if let action {

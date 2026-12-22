@@ -255,6 +255,18 @@ nonisolated struct BackendComment: Codable, Identifiable, Sendable {
     let text: String
     let createdAt: Date
     let author: BackendUser
+    var rootID: UUID? = nil
+    var replyingTo: UUID? = nil
+    var deleted: Bool? = nil
+}
+
+nonisolated struct BackendPlaceOverview: Decodable, Sendable {
+    struct Visitor: Decodable { let user: BackendUser; let visits: Int }
+    struct Feeling: Decodable { let emoji: String?; let endorsement: String?; let count: Int }
+    let canDiscuss: Bool
+    let friends: [Visitor]
+    let feelings: [Feeling]
+    let active: [BackendMemory]
 }
 
 nonisolated struct BackendPOIVisitCountKey: Codable, Hashable, Sendable {
@@ -516,7 +528,16 @@ final class BackendAPI {
     }
 
     func allMemories(path: String) async throws -> [BackendMemory] {
-        nonisolated struct Page: Decodable, Sendable { let items: [BackendMemory]; let nextCursor: String? }
+        try await memoryCollection(path: path).items
+    }
+
+    func memoryCollection(path: String) async throws -> (items: [BackendMemory], footprints: [BackendPlace]) {
+        nonisolated struct Page: Decodable, Sendable {
+            let items: [BackendMemory]
+            let footprints: [BackendPlace]?
+            let nextCursor: String?
+        }
+        var footprints: [BackendPlace] = []
         var cursor: String?
         var seen = Set<String>()
         var result: [BackendMemory] = []
@@ -527,13 +548,14 @@ final class BackendAPI {
             if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
             components.queryItems = query
             let page: Page = try await json(components.string!)
+            if let places = page.footprints { footprints = places }
             result.append(contentsOf: page.items)
             cursor = page.nextCursor
             if let cursor, !seen.insert(cursor).inserted {
                 throw BackendClientError.message("The server returned a repeated page. Please retry.")
             }
         } while cursor != nil
-        return result
+        return (result, footprints)
     }
 
     static let placeHistoryPageSize = 12
@@ -833,6 +855,14 @@ final class BackendAPI {
         return try await json("/v1/memories/\(id.uuidString)/feedback", method: "PUT", body: body)
     }
 
+    func placeOverview(_ id: UUID) async throws -> BackendPlaceOverview {
+        try await json("/v1/places/\(id.uuidString)/overview")
+    }
+
+    func deletePlaceComment(_ id: UUID, at placeID: UUID) async throws {
+        _ = try await request("\(BackendCommentTarget.place(placeID).path)/\(id.uuidString)", method: "DELETE", expectedStatus: 204)
+    }
+
     func comments(for target: BackendCommentTarget) async throws -> [BackendComment] {
         nonisolated struct Page: Decodable, Sendable {
             let items: [BackendComment]
@@ -842,10 +872,10 @@ final class BackendAPI {
         return page.items
     }
 
-    func addComment(to target: BackendCommentTarget, text: String, requestID: UUID) async throws -> BackendComment {
-        struct Input: Encodable { let id: UUID; let text: String }
+    func addComment(to target: BackendCommentTarget, text: String, requestID: UUID, replyTo: UUID? = nil) async throws -> BackendComment {
+        struct Input: Encodable { let id: UUID; let text: String; let replyTo: UUID? }
         return try await json(target.path, method: "POST",
-            body: JSONEncoder().encode(Input(id: requestID, text: text)))
+            body: JSONEncoder().encode(Input(id: requestID, text: text, replyTo: replyTo)))
     }
 
     func deleteMemory(id: UUID, cancelPending: Bool = false) async throws {

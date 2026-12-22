@@ -51,8 +51,9 @@ struct POIPlaceOwnerActions: View {
     }
 }
 
-private struct PersonalPOIPinButton: View {
+struct PersonalPOIPinButton: View {
     let placeID: UUID
+    var category: POICategory? = nil
     let pins: PersonalPOIPinStore
     @ObservedObject var archive: MyMapArchiveStore
     @State private var showsIcons = false
@@ -65,14 +66,13 @@ private struct PersonalPOIPinButton: View {
         // visit. Removing it never needs evidence of a new check-in.
         if current != nil || visited {
             Button {
-                if current == nil {
-                    guard let star = PersonalPOIPinStore.icons.first, set(star) else { return }
-                }
                 showsIcons = true
             } label: {
                 Group {
                     if let current {
-                        PersonalPOIPinGlyph(icon: current, size: 20)
+                        PersonalPOIPinGlyph(icon: current, size: category == nil ? 20 : 30)
+                    } else if let category {
+                        ExperienceDetailView.POIAvatar(category: category, accentColor: category.accentColor, size: 30)
                     } else {
                         Label("Pin", systemImage: "pin")
                             .font(.caption.weight(.semibold))
@@ -96,6 +96,8 @@ private struct PersonalPOIPinButton: View {
             .alert("Couldn't change map pin", isPresented: $showsError) {
                 Button("OK", role: .cancel) {}
             } message: { Text("Please try again.") }
+        } else if let category {
+            ExperienceDetailView.POIAvatar(category: category, accentColor: category.accentColor, size: 30)
         }
     }
 

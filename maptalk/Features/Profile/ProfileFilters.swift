@@ -44,11 +44,15 @@ struct ProfileFilterState: Equatable {
 
     static func calendarDay(_ entry: ProfileEntry) -> Date {
         guard let key = entry.checkIn?.visitDay else { return entry.date }
+        return visitDate(key) ?? entry.date
+    }
+
+    static func visitDate(_ key: String) -> Date? {
         let parts = key.split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3 else { return entry.date }
+        guard parts.count == 3 else { return nil }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
-        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12)) ?? entry.date
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12))
     }
 }
 

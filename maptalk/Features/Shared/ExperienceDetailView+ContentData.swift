@@ -152,6 +152,13 @@ extension ExperienceDetailView {
                 backgroundGradient: [Color.black, accent.opacity(0.25)],
                 recentSharers: recentSharers
             )
+        case let .road(road):
+            return .init(hero: nil, journey: nil, badges: [], story: nil,
+                highlights: .init(title: road.title, subtitle: nil, highlight: nil, secondary: nil),
+                engagement: .init(friendLikesIconName: "heart", friendLikesTitle: "", friendLikes: [],
+                    friendCommentsTitle: "", friendComments: [], friendRatingsTitle: "", friendRatings: [],
+                    storyContributors: []), poiInfo: nil, poiStats: nil, accentColor: .teal,
+                backgroundGradient: [.black], recentSharers: [])
         case let .journey(journey):
             let accent = Theme.neonPrimary
             let user = userProvider(journey.userId)

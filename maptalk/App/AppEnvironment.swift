@@ -20,6 +20,7 @@ final class AppEnvironment {
     let myMapArchive: MyMapArchiveStore
     var personalPOIPins: PersonalPOIPinStore { myMapArchive.personalPOIPins }
     let backend: BackendStore?
+    let storyReadStore = StoryReadStore()
     @ObservationIgnored private lazy var demoPostReactions = PostReactionStore(backend: nil)
     var postReactions: PostReactionStore { backend?.postReactions ?? demoPostReactions }
     @ObservationIgnored lazy var recordedRoads = RecordedRoadStore(ownerID: currentUser.id, backend: backend)
@@ -58,6 +59,8 @@ final class AppEnvironment {
         self.realRepo = realRepo
         self.myMapArchive = myMapArchive
         self.backend = backend
+        storyReadStore.configure(accountID: currentUser.id,
+            server: backend?.api.baseURL.absoluteString ?? "preview")
     }
 
     static func bootstrap() -> AppEnvironment {

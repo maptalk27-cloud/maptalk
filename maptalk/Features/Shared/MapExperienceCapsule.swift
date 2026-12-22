@@ -312,7 +312,8 @@ extension View {
     func mapExperienceSheetChrome(
         compactDetent: PresentationDetent,
         expandedDetent: PresentationDetent = .large,
-        selection: Binding<PresentationDetent>
+        selection: Binding<PresentationDetent>,
+        background: some ShapeStyle = Material.thin
     ) -> some View {
         presentationDetents([compactDetent, expandedDetent], selection: selection)
             .presentationContentInteraction(.resizes)
@@ -321,7 +322,7 @@ extension View {
             // the sheet has returned to compact. Single-detent readers may exit.
             .interactiveDismissDisabled(compactDetent != expandedDetent
                 && selection.wrappedValue == expandedDetent)
-            .presentationBackground(.thinMaterial)
+            .presentationBackground(background)
             .presentationCompactAdaptation(.none)
             .applyBackgroundInteractionIfAvailable()
     }

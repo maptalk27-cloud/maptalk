@@ -72,9 +72,55 @@ struct POIVisitCountPreviewMark: View {
     }
 }
 
+/// Feed the real place card only the people and visits from this local scenario.
+struct POIOverviewSample {
+    let friends: [User]
+    let overview: BackendPlaceOverview
+    let bookmark: AnyView
+
+    init(place: RatedPOI, user: (UUID) -> User?, bookmark: AnyView) {
+        self.bookmark = bookmark
+        let people = place.checkInPeople().filter { $0.userID != PreviewData.currentUser.id }
+        friends = people.compactMap { user($0.userID) }
+        overview = BackendPlaceOverview(canDiscuss: false, friends: people.map {
+            .init(user: .init(id: $0.userID, handle: user($0.userID)?.handle ?? ""), visits: $0.visitDayCount)
+        }, feelings: people.flatMap(\.checkIns).map {
+            .init(emoji: $0.customEmoji, endorsement: $0.endorsement?.rawValue, count: 1)
+        }, active: [])
+    }
+}
+
 /// Local fixture comparison only; shared card chrome, no account mutations.
 struct POICardDesignPreview: View {
     let onClose: () -> Void
+    @State private var presentation = MapTalkCardPresentation(
+        poiCompactFraction: 0.35, postCompactFraction: 0.48)
+    @State private var environment = AppEnvironment.bootstrap()
+    @State private var scenario: POICardPreviewCase = .repeated
+    @State private var mediaKind: POICardPreviewCase.MediaKind = .mixed
+    @State private var hasFeedback = true
+    @State private var referenceDate = Date()
+
+    var body: some View {
+        POIPreviewBoard(onClose: onClose, presentation: presentation, poi: presentation.poi,
+            environment: environment, scenario: $scenario, mediaKind: $mediaKind,
+            hasFeedback: $hasFeedback, referenceDate: referenceDate,
+            fixtures: scenario.makeFixtures(media: mediaKind, hasFeedback: hasFeedback, now: referenceDate))
+    }
+}
+
+// Only settled POI state affects the board. UIKit owns the interactive dismissal.
+private struct POIPreviewBoard: View {
+    let onClose: () -> Void
+    let presentation: MapTalkCardPresentation
+    @ObservedObject var poi: MapExperiencePresentation
+    let environment: AppEnvironment
+    @Binding var scenario: POICardPreviewCase
+    @Binding var mediaKind: POICardPreviewCase.MediaKind
+    @Binding var hasFeedback: Bool
+    let referenceDate: Date
+    let fixtures: [RatedPOI]
+
     private enum Design: String, CaseIterable {
         case original = "1 Original", inCard = "2 Updated"
     }
@@ -96,16 +142,9 @@ struct POICardDesignPreview: View {
         let accentColor: Color
         let sourceID: ExperienceDetailView.POIRecentSharersRow.TransitionID
     }
-    private struct FriendPlaceDetail {
-        let placeID: UUID
-        let returnExpanded: Bool
-    }
 
     @State private var design: Design = .inCard
     @State private var context: Context = .instant
-    @State private var scenario: POICardPreviewCase = .repeated
-    @State private var mediaKind: POICardPreviewCase.MediaKind = .mixed
-    @State private var hasFeedback = true
     @State private var showsMediaText = true
     @State private var visitCountStyle: POIVisitCountPreviewStyle = .softWhite
     // Show the latest repeat visit's feeling, note and photo in the author-bar preview.
@@ -123,23 +162,15 @@ struct POICardDesignPreview: View {
     @State private var mediaComments: [UUID: String] = [:]
     @State private var mediaReplies: [UUID: String] = [:]
     @State private var savedPlaces: [UUID: Bool] = [:]
-    @State private var friendPlaceDetail: FriendPlaceDetail?
-    @StateObject private var presentation = MapTalkCardPresentation(
-        poiCompactFraction: 0.35, postCompactFraction: 0.48)
-    @State private var environment = AppEnvironment.bootstrap()
-    @State private var referenceDate = Date()
     @State private var mapPosition: MapCameraPosition = .automatic
     @State private var hasInitializedPreview = false
     @Namespace private var revisitTransition
 
-    private var isExpanded: Bool { presentation.poi.isExpanded }
+    private var isExpanded: Bool { poi.isExpanded }
     private var focusesOnFriend: Bool { design != .original }
     private var usesOriginalPresentation: Bool { design == .original || context == .overview }
     private var usesRevisitPeople: Bool { design == .inCard && context == .overview }
     private var showsSlices: Bool { context == .instant || browsingHistory }
-    private var fixtures: [RatedPOI] {
-        scenario.makeFixtures(media: mediaKind, hasFeedback: hasFeedback, now: referenceDate)
-    }
     private var fixture: RatedPOI {
         let places = fixtures
         let fallback = places.first { $0.id == scopedPlaceID } ?? places[0]
@@ -170,8 +201,8 @@ struct POICardDesignPreview: View {
     }
     private var expandedSelection: Binding<Bool> {
         Binding(get: { isExpanded }, set: { expanded in
-            if !presentation.isPresented { presentation.poi.presentNewContent() }
-            presentation.poi.detent = expanded ? .large : presentation.poi.compactDetent
+            if !poi.isPresented { poi.presentNewContent() }
+            poi.detent = expanded ? .large : poi.compactDetent
         })
     }
 
@@ -200,7 +231,7 @@ struct POICardDesignPreview: View {
             guard !hasInitializedPreview else { return }
             hasInitializedPreview = true
             focusSelectedPlace()
-            presentation.poi.presentNewContent()
+            poi.presentNewContent()
         }
         .onChangeCompat(of: scenario) { _ in resetBrowsing() }
         .onChangeCompat(of: mediaKind) { _ in resetBrowsing() }
@@ -214,22 +245,17 @@ struct POICardDesignPreview: View {
         .onChangeCompat(of: historyPersonID) { _ in
             if !browsingHistory { sliceIndex = 0 }
         }
-        .onChangeCompat(of: isExpanded) { expanded in
-            // A downward gesture returns to the retained story at compact size.
-            // Do not expand again after UIKit has just finished collapsing.
-            if !expanded { friendPlaceDetail = nil }
-        }
         .background(HomeCardNativePresenter(
             presentation: presentation,
             compactFraction: 0.35,
             expandedTopInset: FriendStoryLayout.floatingHeight,
             selectedSource: nil,
             backgroundColor: .black,
-            content: AnyView(card
+            content: poi.isMounted ? AnyView(card
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .environment(\.poiVisitCountPreviewStyle, visitCountStyle)
                 .environment(\.profileCardSheetMotion, presentation.motion)
-                .appEnvironment(environment)),
+                .appEnvironment(environment)) : AnyView(EmptyView()),
             onDismiss: { _ = presentation.didDismiss(.personStory) }
         ))
     }
@@ -242,13 +268,10 @@ struct POICardDesignPreview: View {
                 if usesRevisitPeople, browsingHistory {
                     Button("返回地点", action: returnToPlaceOverview)
                         .font(.caption)
-                } else if friendPlaceDetail != nil {
-                    Button("返回动态", action: returnToFriendStory)
-                        .font(.caption)
-                } else if presentation.isPresented {
+                } else if poi.isPresented {
                     Text("仅示例").font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Button("显示卡片") { presentation.poi.presentNewContent() }
+                    Button("显示卡片") { poi.presentNewContent() }
                         .font(.caption)
                 }
                 Button(action: onClose) {
@@ -324,15 +347,26 @@ struct POICardDesignPreview: View {
 
     private var card: some View {
         let place = fixture
-        return ZStack {
-            // Keep the original pager and its exact media selection mounted.
-            originalCard(place)
-                .opacity(friendPlaceDetail == nil ? 1 : 0)
-                .allowsHitTesting(friendPlaceDetail == nil)
-                .accessibilityHidden(friendPlaceDetail != nil)
-
-            if let route = friendPlaceDetail,
-               let detail = fixtures.first(where: { $0.id == route.placeID }) {
+        let places = fixtures
+        let pages = originalPages(place)
+        return POIMediaStack(pageID: pages.isEmpty ? nil : pages[min(sliceIndex, pages.count - 1)].id,
+                             compactDetent: poi.compactDetent, detent: poi.nativeDetentSelection()) { detailID in
+            originalCard(place, places: places, pages: pages, detailID: detailID)
+                .environment(\.experiencePOIPlaceHeader, friendPlaceHeader(detailID, places: places, pages: pages))
+                .modifier(FriendStoryCardHeader(
+                    isEnabled: context == .instant,
+                    isVisible: poi.isPresented && selectedProfile == nil && !interactionPresentation.pausesPlayback,
+                    backgroundTint: focusesOnFriend ? Color(white: 0.08).opacity(0.65) : .clear
+                ) {
+                    previewPersonBar(place, pages: pages)
+                        .allowsHitTesting(detailID.wrappedValue == nil)
+                        .accessibilityHidden(detailID.wrappedValue != nil)
+                        .environment(\.poiVisitCountPreviewStyle, visitCountStyle)
+                        .environment(\.colorScheme, .dark)
+                        .appEnvironment(environment)
+                })
+        } detail: { id in
+            if let detail = places.first(where: { $0.id == id }) {
                 friendPlaceDetailCard(detail)
             }
         }
@@ -341,19 +375,9 @@ struct POICardDesignPreview: View {
         .environment(\.experiencePOIHistoryVisible, usesOriginalPresentation)
         .environment(\.experiencePOIVisitorSummary, revisitPeople(place))
         .environment(\.experiencePOIFootprintsVisible, !usesRevisitPeople)
-        .environment(\.experiencePOIPlaceHeader, friendPlaceHeader)
         .environment(\.experiencePOIPlaceTrailingAction, overviewPlaceAction)
         .modifier(POIPreviewInteractionSheet(presentation: interactionPresentation,
             localComments: $mediaComments, localReplies: $mediaReplies))
-        // A place overview represents everyone, not one active author.
-        .modifier(FriendStoryCardHeader(
-            isEnabled: context == .instant && originalPages(place).isEmpty,
-            isVisible: presentation.isPresented && selectedProfile == nil
-        ) {
-            previewPersonBar(place)
-                .environment(\.colorScheme, .dark)
-                .appEnvironment(environment)
-        })
         .fullScreenCover(item: $revisitPlayback, onDismiss: {
             revisitInteractions.context = nil
             if let user = revisitProfile {
@@ -394,39 +418,17 @@ struct POICardDesignPreview: View {
     }
 
     private func friendPlaceDetailCard(_ place: RatedPOI) -> some View {
-        VStack(spacing: 0) {
-            HStack {
-                Button(action: returnToFriendStory) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("返回刚才的动态")
-                .accessibilityIdentifier("poi.preview.place-detail.back")
-                Spacer()
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-
-            ExperienceDetailView(ratedPOI: place, isExpanded: true,
-                userProvider: originalUserProvider,
-                isPOIContributorUnseen: { _ in false })
-                .environment(\.experiencePOIHistoryVisible, true)
-                .environment(\.experiencePOIVisitorSummary, revisitPeople(place, isPlaceDetail: true))
-                .environment(\.experiencePOIFootprintsVisible, false)
-                .environment(\.experiencePOIPlaceHeader, updatedPlaceHeader(opensDetail: false))
-                .environment(\.experiencePOIPlaceTrailingAction, overviewPlaceAction)
-        }
-        .background(Color.black)
-        .accessibilityAction(.escape, returnToFriendStory)
+        let saved = savedPlaces[place.id] ?? place.isFavoritedByCurrentUser
+        return POIPlaceOverview(place: place, userProvider: originalUserProvider,
+            isExpanded: isExpanded, expand: { poi.expand() },
+            onUserSelected: { selectedProfile = .profileContext(for: $0) },
+            preview: POIOverviewSample(place: place, user: originalUserProvider,
+                bookmark: AnyView(POIPreviewPlaceSaveButton(
+                    place: place, isSaved: saved, onToggle: { savedPlaces[place.id] = !saved }))))
     }
 
     @ViewBuilder
-    private func previewPersonBar(_ place: RatedPOI) -> some View {
-        let pages = originalPages(place)
+    private func previewPersonBar(_ place: RatedPOI, pages: [FriendStoryPage]) -> some View {
         if !pages.isEmpty {
             let current = pages[min(sliceIndex, pages.count - 1)]
             let author = originalUserProvider(current.authorID)
@@ -434,7 +436,7 @@ struct POICardDesignPreview: View {
                 pages: pages.filter { $0.authorID == current.authorID })
             FriendStoryNavigationHeader(author: author, group: group, page: current,
                 pageIndex: group.pages.firstIndex { $0.id == current.id } ?? 0,
-                canNavigate: presentation.isPresented,
+                canNavigate: poi.isPresented,
                 onAuthor: {
                     if let author { selectedProfile = .profileContext(for: author) }
                 },
@@ -446,7 +448,10 @@ struct POICardDesignPreview: View {
                     sliceIndex = selected
                     if context == .overview { browsingHistory = true }
                 },
-                onClose: { presentation.dismiss() })
+                onClose: { presentation.dismiss() },
+                showsVisitExpression: focusesOnFriend,
+                showsPersonalVisitCount: focusesOnFriend,
+                showsTimestamp: !focusesOnFriend)
         } else {
             // Empty fixtures retain the same floating surface without claiming
             // that a person has visited or inventing a story progress bar.
@@ -463,18 +468,18 @@ struct POICardDesignPreview: View {
     /// The complete shipping story includes its floating author/progress bar,
     /// stable place chrome and the native media pager, not just card artwork.
     @ViewBuilder
-    private func originalCard(_ place: RatedPOI) -> some View {
+    private func originalCard(_ place: RatedPOI, places: [RatedPOI], pages: [FriendStoryPage],
+                              detailID: Binding<UUID?>) -> some View {
         if showsSlices {
-            let pages = originalPages(place)
             if pages.isEmpty {
                 emptyState(place, active: context == .instant)
             } else {
                 let current = pages[min(sliceIndex, pages.count - 1)]
-                originalStory(place, pages: pages, current: current)
+                originalStory(places: places, pages: pages, current: current, detailID: detailID)
             }
         } else {
             ExperienceDetailView(ratedPOI: place, isExpanded: isExpanded,
-                onCollapsedTap: { presentation.poi.expand() },
+                onCollapsedTap: { poi.expand() },
                 userProvider: originalUserProvider,
                 isPOIContributorUnseen: { _ in false })
         }
@@ -499,21 +504,20 @@ struct POICardDesignPreview: View {
         }
     }
 
-    private func originalStory(_ place: RatedPOI, pages: [FriendStoryPage],
-                               current: FriendStoryPage) -> some View {
+    private func originalStory(places: [RatedPOI], pages: [FriendStoryPage],
+                               current: FriendStoryPage, detailID: Binding<UUID?>) -> some View {
         let group = FriendStoryGroup(authorID: current.authorID,
             user: originalUserProvider(current.authorID),
             pages: pages.filter { $0.authorID == current.authorID })
         let selection = Binding<String>(get: { pages[min(sliceIndex, pages.count - 1)].id }, set: { id in
-            guard friendPlaceDetail == nil else { return }
+            guard detailID.wrappedValue == nil else { return }
             if let index = pages.firstIndex(where: { $0.id == id }) { sliceIndex = index }
         })
-        let places = fixtures
         return FriendStoryContentView(group: group, page: current,
             pageIndex: group.pages.firstIndex(where: { $0.id == current.id }) ?? 0,
             pagerPages: pages, pagerUserProvider: originalUserProvider,
-            selectedPageID: selection, viewedKeys: [], detent: presentation.poi.nativeDetentSelection(),
-            isPlaybackActive: presentation.isPresented && friendPlaceDetail == nil
+            selectedPageID: selection, viewedKeys: [], detent: poi.nativeDetentSelection(),
+            isPlaybackActive: poi.isPresented && detailID.wrappedValue == nil && selectedProfile == nil
                 && !interactionPresentation.pausesPlayback,
             onPreviousPage: { sliceIndex = max(0, sliceIndex - 1) },
             onNextPage: { sliceIndex = min(pages.count - 1, sliceIndex + 1) },
@@ -521,15 +525,12 @@ struct POICardDesignPreview: View {
                 guard group.pages.indices.contains(index) else { return }
                 selection.wrappedValue = group.pages[index].id
             },
-            onExpand: { presentation.poi.expand() },
+            onExpand: { poi.expand() },
             onClose: { presentation.dismiss() },
             onJourney: { _, _ in }, onReadReady: { _ in },
             journeyProvider: { _ in nil }, userProvider: originalUserProvider,
             placeProvider: { id in places.first { $0.id == id } },
-            showsFloatingHeader: context == .instant,
-            showsVisitExpression: focusesOnFriend && context == .instant,
-            showsPersonalVisitCount: focusesOnFriend && context == .instant,
-            showsHeaderTimestamp: !(focusesOnFriend && context == .instant),
+            showsFloatingHeader: false,
             allowsPOIMediaLightbox: !(focusesOnFriend && context == .instant),
             mediaDecoration: previewMediaDecoration)
             .environment(\.experienceLiveMediaHydrationEnabled, false)
@@ -555,43 +556,42 @@ struct POICardDesignPreview: View {
                     authorName: personName(page.authorID), placeName: place.poi.name,
                     likedMediaIDs: $likedMediaIDs, localComments: $mediaComments,
                     localReplies: $mediaReplies, usesPrivateReply: true,
-                    compact: true, showsShare: false,
+                    compact: true,
                     iconSize: 20, presentation: interactionPresentation)
             }
         }
             .frame(maxWidth: .infinity)
             .overlay(alignment: .leading) {
-                if let destination = MapDirectionsDestination(name: place.poi.name,
-                       coordinate: place.poi.coordinate) {
-                    PlaceDirectionsButton(destination: destination)
-                        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 1)
-                }
-            }
-            .overlay(alignment: .topLeading) {
                 Text(page.publishedAt.formatted(.relative(presentation: .named)))
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.white.opacity(0.7))
                     .lineLimit(1)
                     .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
-                    .offset(y: -14)
                     .allowsHitTesting(false)
                     .accessibilityIdentifier("poi.preview.visit.timestamp")
             })
     }
 
-    private var friendPlaceHeader: ((UUID) -> AnyView?)? {
-        updatedPlaceHeader(opensDetail: context == .instant)
-    }
-
-    private func updatedPlaceHeader(opensDetail: Bool) -> ((UUID) -> AnyView?)? {
+    private func friendPlaceHeader(_ detailID: Binding<UUID?>, places: [RatedPOI],
+                                   pages: [FriendStoryPage]) -> ((UUID) -> AnyView?)? {
         guard focusesOnFriend else { return nil }
-        let places = fixtures
         let saved = savedPlaces
+        let current = pages.isEmpty ? nil : pages[min(sliceIndex, pages.count - 1)]
         return { id in
             guard let place = places.first(where: { $0.id == id }) else { return nil }
+            if detailID.wrappedValue == id { return AnyView(EmptyView()) }
             let isSaved = saved[id] ?? place.isFavoritedByCurrentUser
+            var share: (() -> Void)?
+            if context == .instant, let current, case let .poi(source, _, media?) = current.content,
+               source.id == id {
+                share = {
+                    interactionPresentation.open(.share, media: media, authorID: current.authorID,
+                        authorName: personName(current.authorID), placeName: place.poi.name, existingComment: "")
+                }
+            }
             return AnyView(POIPreviewFriendPlaceHeading(place: place, isSaved: isSaved,
-                onOpen: opensDetail ? { openFriendPlace(id) } : nil,
+                onOpen: context == .instant ? { detailID.wrappedValue = id } : nil,
+                onShare: share,
                 onToggleSave: { savedPlaces[id] = !isSaved }))
         }
     }
@@ -607,14 +607,14 @@ struct POICardDesignPreview: View {
                     authorName: contributor.user?.handle ?? "Friend", placeName: place.poi.name,
                     likedMediaIDs: $likedMediaIDs, localComments: $mediaComments,
                     localReplies: $mediaReplies, usesPrivateReply: true,
-                    compact: true, showsShare: false, iconSize: 20,
+                    compact: true, iconSize: 20,
                     presentation: revisitInteractions)
             }
         })
     }
 
     private var overviewPlaceAction: ((UUID) -> AnyView?)? {
-        guard usesRevisitPeople || friendPlaceDetail != nil else { return nil }
+        guard usesRevisitPeople else { return nil }
         let places = fixtures
         let saved = savedPlaces
         return { id in
@@ -625,8 +625,8 @@ struct POICardDesignPreview: View {
         }
     }
 
-    private func revisitPeople(_ place: RatedPOI, isPlaceDetail: Bool = false) -> AnyView? {
-        guard isPlaceDetail || (usesRevisitPeople && !browsingHistory) else { return nil }
+    private func revisitPeople(_ place: RatedPOI) -> AnyView? {
+        guard usesRevisitPeople && !browsingHistory else { return nil }
         // Count visits (including no-media visits), not the story's media pages.
         // checkInPeople already keeps one person and orders by their latest visit.
         let people = place.checkInPeople()
@@ -644,7 +644,7 @@ struct POICardDesignPreview: View {
                     initialIndex: index, accentColor: place.poi.category.accentColor,
                     sourceID: .init(placeID: place.id, userID: sharers[index].userId))
             },
-            wraps: isPlaceDetail || isExpanded,
+            wraps: isExpanded,
             visitCounts: counts,
             transitionNamespace: revisitTransition,
             transitionPlaceID: place.id
@@ -661,25 +661,12 @@ struct POICardDesignPreview: View {
         browsingHistory = false
     }
 
-    private func openFriendPlace(_ id: UUID) {
-        guard friendPlaceDetail == nil, fixtures.contains(where: { $0.id == id }) else { return }
-        friendPlaceDetail = FriendPlaceDetail(placeID: id, returnExpanded: isExpanded)
-        presentation.poi.expand()
-    }
-
-    private func returnToFriendStory() {
-        guard let route = friendPlaceDetail else { return }
-        friendPlaceDetail = nil
-        presentation.poi.detent = route.returnExpanded ? .large : presentation.poi.compactDetent
-    }
-
     private func resetBrowsing() {
         sliceIndex = 0
         historyPersonID = nil
         scopedPlaceID = nil
         selectedMapPlaceID = nil
         browsingHistory = false
-        friendPlaceDetail = nil
     }
 
     private func openMapPlace(_ id: UUID) {
@@ -691,7 +678,7 @@ struct POICardDesignPreview: View {
             // many people visited recently. Person stories remain their own flow.
             context = .overview
             sliceIndex = 0
-            presentation.poi.presentNewContent()
+            poi.presentNewContent()
         }
     }
 

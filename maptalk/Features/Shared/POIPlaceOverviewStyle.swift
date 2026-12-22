@@ -1,24 +1,76 @@
 import Combine
 import SwiftUI
 
-/// The overview owns a place's permitted, already-loaded history, not the
-/// homepage's recent-story window. Opening a person never replaces that source.
-struct POIPlaceOverviewStyle: ViewModifier {
+private enum ExpandedPlaceDetent: CustomPresentationDetent {
+    static func height(in context: Context) -> CGFloat? {
+        max(1, context.maxDetentValue - FriendStoryLayout.floatingHeight)
+    }
+}
+
+/// Share the story's height so its floating person bar follows the visible sheet.
+struct POIMediaStack<Media: View, Detail: View>: View {
+    private struct Selection: Identifiable {
+        let id: UUID
+        let entryDetent: PresentationDetent
+    }
+
+    let pageID: String?
+    let compactDetent: PresentationDetent
+    @Binding var detent: PresentationDetent
+    @ViewBuilder let media: (Binding<UUID?>) -> Media
+    @ViewBuilder let detail: (UUID) -> Detail
+    @State private var selection: Selection?
+    @Environment(\.postCardPalette) private var palette
+
+    var body: some View {
+        let expanded = PresentationDetent.custom(ExpandedPlaceDetent.self)
+        let height = Binding<PresentationDetent>(
+            get: { detent == .large ? expanded : compactDetent },
+            set: { detent = $0 == expanded ? .large : compactDetent }
+        )
+        // The opening height is the lowest stop. Pulling below it returns to the story.
+        media(Binding(get: { selection?.id }, set: { id in
+            selection = id.map { Selection(id: $0, entryDetent: height.wrappedValue) }
+        }))
+            .onChangeCompat(of: pageID) { _ in selection = nil }
+            .allowsHitTesting(selection == nil)
+            .accessibilityHidden(selection != nil)
+            .sheet(item: $selection) { item in
+                detail(item.id)
+                    .mapExperienceSheetChrome(compactDetent: item.entryDetent, expandedDetent: expanded,
+                                              selection: height, background: palette.background)
+                    .presentationCornerRadius(30)
+                    .presentationDragIndicator(.visible)
+                    .accessibilityAction(.escape) {
+                        height.wrappedValue = item.entryDetent
+                        selection = nil
+                    }
+            }
+    }
+}
+
+struct POIPlaceOverview: View {
     let place: RatedPOI
     let userProvider: (UUID) -> User?
     var isExpanded = false
-    var isEnabled = true
+    var expand: (() -> Void)?
     var onUserSelected: (User) -> Void = { _ in }
-    var onContributorViewed: ([String]) -> Void = { _ in }
-    var isContributorUnseen: ([String]) -> Bool = { _ in true }
+#if DEBUG
+    var preview: POIOverviewSample?
+#endif
+    @Environment(\.postCardPalette) private var palette
 
     @Environment(\.appEnv) private var environment
-    @Environment(\.isOwnerPlaceHistory) private var isOwnerPlaceHistory
-    @Environment(\.privateCheckInViewerID) private var privateCheckInViewerID
+    @State private var overview: BackendPlaceOverview?
+    @State private var refresh = 0
+    @State private var archivePlace: RatedPOI?
+    @State private var friends: [User] = []
     @Environment(\.friendStoryChildPresentationChanged) private var childPresentationChanged
     @Environment(\.friendStoryPlaybackEnabled) private var parentPlaybackEnabled
     @Environment(\.scenePhase) private var scenePhase
     @State private var playback: Playback?
+    @State private var showsHistory = false
+    @State private var historyMedia: UUID?
     @State private var preparation: Preparation?
     @State private var isVisible = false
     @State private var deferredProfile: User?
@@ -29,156 +81,220 @@ struct POIPlaceOverviewStyle: ViewModifier {
     private struct Playback: Identifiable {
         let id = UUID()
         let contributors: [ExperienceDetailView.POIStoryContributor]
-        let index: Int
+        let initialItemIndex: Int
         let source: ExperienceDetailView.POIRecentSharersRow.TransitionID
         let accentColor: Color
-        let visitIDs: Set<UUID>
     }
 
     private struct Preparation: Identifiable {
         let id = UUID()
         let place: RatedPOI
         let personID: UUID
+        let startMediaID: UUID?
         let visitIDs: [UUID]
         let revision: Int
     }
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if isEnabled {
-            content
-                .environment(\.experiencePOIPlaceHeader, { id in
-                    guard id == place.id else { return nil }
-                    return AnyView(POIStoryPlaceHeading(place: place,
-                        trailingAction: AnyView(POIPlaceOwnerActions(place: place))))
-                })
-                .environment(\.experiencePOIVisitorSummary, visitorSummary)
-                .environment(\.experiencePOIFootprintsVisible, false)
-                .environment(\.experiencePOIHistoryVisible, true)
-                .environment(\.experiencePOIPlaybackActions, nil)
-                .environment(\.experiencePOIHeaderActions, nil)
-                .environment(\.colorScheme, .dark)
-                .environment(\.friendStoryPlaybackEnabled, parentPlaybackEnabled && playback == nil)
-                .fullScreenCover(item: $playback, onDismiss: finishPlayback) { session in
-                    ExperienceDetailView.POIStoryViewer(
-                        contributors: session.contributors,
-                        initialIndex: session.index,
-                        accentColor: session.accentColor,
-                        onUserSelected: { user in
-                            deferredProfile = user
-                            playback = nil
-                        },
-                        onPageViewed: { onContributorViewed([$0]) },
-                        usesQuietChrome: true,
-                        onClose: { playback = nil }
-                    )
-                    // Only the selected avatar participates in the transition.
-                    // Keep appearance local so the underlying map cannot flash.
-                    .environment(\.colorScheme, .dark)
-                    .environment(\.friendStoryExpectedMedia, [])
-                    .environment(\.friendStoryOnMediaReady, nil)
-                    .environment(\.friendStoryPlaybackEnabled, true)
-                    .environment(\.friendStoryChildPresentationChanged, nil)
-                    .environment(\.postPlaceChromeIDs, [])
-                    .environment(\.allowsPersonalPOIPinning, false)
-                    .navigationTransition(.zoom(sourceID: session.source, in: transition))
-                }
-                .onChangeCompat(of: playback != nil) { presented in
-                    childPresentationChanged?(childPresentationID, presented)
-                }
-                .onAppear { isVisible = true }
-                .task(id: preparation?.id) {
-                    guard let preparation else { return }
-                    await preparePlayback(preparation)
-                }
-                .onChangeCompat(of: place.id) { _ in
-                    preparation = nil
-                    playback = nil
-                }
-                .onChangeCompat(of: Set(place.checkIns.map(\.id))) { allowedIDs in
-                    if let preparation,
-                       !Set(preparation.place.checkIns.map(\.id)).isSubset(of: allowedIDs) {
-                        self.preparation = nil
+    private var me: User { environment.currentUser }
+
+    private var card: some View {
+        var mine = archivePlace ?? place
+        var visitors = friends
+        var summary = overview
+        var bookmark = AnyView(POIStorySaveButton(place: place, ink: palette.primary))
+        var shared = environment.backend?.cachedSnapshot(for: overview?.active.map(\.id) ?? [], publicOnly: true)
+            .pois.first { $0.id == place.id }?.checkIns ?? []
+#if DEBUG
+        if let preview, environment.backend == nil {
+            mine = place
+            visitors = preview.friends
+            summary = preview.overview
+            shared = place.checkIns.filter { $0.userId != me.id && $0.ownerOnly != true }
+            bookmark = preview.bookmark
+        }
+#endif
+        var scoped = mine
+        scoped.checkIns = mine.checkIns.filter { $0.userId == me.id }
+        let person = scoped.checkInPeople().first
+        let visits = scoped.checkIns + shared.filter { StoryReadKeys.isFresh($0.activityDate) }
+        let records = environment.backend?.cachedRecords(for: visits.map(\.id)) ?? []
+        var mediaIDs: [UUID: [UUID]] = [:]
+        for record in records where !record.media.isEmpty { mediaIDs[record.id] = record.media.map(\.id) }
+        let playable = visits.filter { !$0.media.isEmpty || mediaIDs[$0.id] != nil }
+        let active = Set(playable.map(\.userId))
+        let unread = environment.storyReadStore.unreadVisitors(at: place.id, visits: playable, mediaIDs: mediaIDs)
+        let nextExpiry = playable.map { StoryReadKeys.expiresAt(forActivityAt: $0.activityDate) }
+            .filter { $0 > .now }.min()
+        return ScrollView {
+            VStack(spacing: isExpanded ? 30 : 14) {
+                POIStoryPlaceHeading(place: place, trailingAction: AnyView(HStack(spacing: 0) {
+                    if let destination = MapDirectionsDestination(name: place.poi.name, coordinate: place.poi.coordinate) {
+                        PlaceDirectionsButton(destination: destination, ink: palette.primary)
                     }
-                    if let playback, !playback.visitIDs.isSubset(of: allowedIDs) {
-                        self.playback = nil
-                    }
-                }
-                .onChangeCompat(of: parentPlaybackEnabled) { enabled in
-                    if !enabled { preparation = nil }
-                }
-                .onChangeCompat(of: scenePhase) { phase in
-                    if phase != .active { preparation = nil }
-                }
-                .onReceive(environment.backend?.placeHistoryChanges.eraseToAnyPublisher()
-                    ?? Empty<Set<UUID>, Never>().eraseToAnyPublisher()) { _ in
-                    // The pending bytes and frozen viewer belong to one access
-                    // revision; never present a result from a revoked scope.
-                    preparation = nil
-                    playback = nil
-                }
-                .alert("Media isn't ready yet", isPresented: $showsMediaUnavailable) {
-                    Button("OK", role: .cancel) {}
-                } message: {
-                    Text("Couldn't finish loading this person's media. Tap their avatar to retry.")
-                }
-                .onDisappear {
-                    isVisible = false
-                    preparation = nil
-                    if playback == nil { childPresentationChanged?(childPresentationID, false) }
-                }
-        } else {
-            content
+                    bookmark
+                }), palette: palette)
+                PlaceVisitors(me: me, friends: visitors.filter { active.contains($0.id) } + visitors.filter { !active.contains($0.id) },
+                    metrics: PlaceMetrics(mine: person, overview: summary), myVisitCount: person?.visitDayCount ?? 0,
+                    unread: unread, active: active, expanded: isExpanded, expand: expand, showHistory: {
+                        guard preparation == nil, playback == nil else { return }
+                        showsHistory = true
+                    }, select: { user in
+                        guard playback == nil, preparation == nil, isVisible, parentPlaybackEnabled else { return }
+                        guard active.contains(user.id) else { onUserSelected(user); return }
+                        var queue = place
+                        queue.checkIns = playable.filter { ($0.userId == me.id) == (user.id == me.id) }
+                        openContributor(user.id, in: queue)
+                    }, store: overview?.canDiscuss == true ? environment.backend : nil, placeID: place.id, transition: transition)
+            }
+            .padding(.horizontal, 23).padding(.top, isExpanded ? 26 : 18).padding(.bottom, 16)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollDismissesKeyboard(.interactively)
+        .contentShape(Rectangle())
+        .collapsedPreviewTap(isExpanded ? nil : expand)
+        .background(palette.background.ignoresSafeArea())
+        .sheet(isPresented: $showsHistory) {
+            let mine = Array((person?.checkIns ?? []).reversed())
+            let current = historyMedia.flatMap { id in
+                mine.first { mediaIDs[$0.id]?.contains(id) == true || $0.media.contains { $0.id == id } }?.id
+            }
+            POIVisitHistory(place: place.poi, visits: mine, mediaIDs: mediaIDs,
+                            current: current, zoom: transition) { mediaID in
+                guard preparation == nil, playback == nil else { return }
+                historyMedia = mediaID
+                var queue = scoped
+                queue.checkIns = playable.filter { $0.userId == me.id }
+                openContributor(me.id, in: queue, startMediaID: mediaID)
+            }
+            .preferredColorScheme(palette.colorScheme)
+            .fullScreenCover(item: $playback, onDismiss: finishPlayback) { session in
+                player(session)
+                    .navigationTransition(.zoom(sourceID: current ?? place.id, in: transition))
+            }
+            .alert("Media isn't ready yet", isPresented: $showsMediaUnavailable) {
+                Button("OK", role: .cancel) {}
+            }
+        }
+        .task(id: nextExpiry) {
+            guard let nextExpiry else { return }
+            do { try await Task.sleep(for: .seconds(max(0, nextExpiry.timeIntervalSinceNow))) }
+            catch { return }
+            if playback?.contributors.first?.userId != me.id { playback = nil }
+            refresh &+= 1
         }
     }
 
-    private var visitorSummary: AnyView {
-        let people = place.checkInPeople()
-        if !isOwnerPlaceHistory, let backend = environment.backend {
-            return AnyView(POIPlaceVisitCountObserver(backend: backend, placeID: place.id,
-                ownerIDs: people.map(\.userID)) { counts in
-                visitorSummary(visitCounts: counts)
-            })
-        }
-        return visitorSummary(visitCounts: Dictionary(uniqueKeysWithValues:
-            people.map { ($0.userID, $0.visitDayCount) }))
-    }
-
-    private func visitorSummary(visitCounts: [UUID: Int]) -> AnyView {
-        let contributors = POIPlaceHistoryPresentation.contributors(
-            for: place, userProvider: userProvider)
-        let loadingUsers: Set<UUID> = preparation.map { [$0.personID] } ?? []
-        return AnyView(ExperienceDetailView.POIRecentSharersRow(
-            sharers: contributors,
-            accentColor: place.poi.category.accentColor,
-            isContributorUnseen: isContributorUnseen,
-            onSelect: { index in
-                guard contributors.indices.contains(index), preparation == nil,
-                      playback == nil, isVisible, parentPlaybackEnabled, scenePhase == .active else { return }
-                openContributor(contributors[index].userId)
+    private func player(_ session: Playback) -> some View {
+        ExperienceDetailView.POIStoryViewer(
+            contributors: session.contributors,
+            initialIndex: 0,
+            initialItemIndex: session.initialItemIndex,
+            accentColor: session.accentColor,
+            onUserSelected: { user in
+                if !showsHistory { deferredProfile = user }
+                playback = nil
             },
-            wraps: isExpanded,
-            visitCounts: visitCounts,
-            loadingUserIDs: loadingUsers,
-            transitionNamespace: transition,
-            transitionPlaceID: place.id
+            onPageViewed: { item in
+                if showsHistory { historyMedia = item.id }
+                environment.storyReadStore.markViewed(item.readKey)
+            },
+            usesQuietChrome: true,
+            onClose: { playback = nil }
         )
-        .padding(.horizontal,
-            ExperienceDetailView.ExperienceSheetLayout.engagementHorizontalInset
-                - ExperienceDetailView.POIHeroLayout.collapsedHorizontalPadding))
+        // Keep appearance local so the underlying map cannot flash.
+        .environment(\.colorScheme, .dark)
+        .environment(\.privateCheckInViewerID, session.contributors.first?.userId == me.id ? me.id : nil)
+        .environment(\.friendStoryExpectedMedia, [])
+        .environment(\.friendStoryOnMediaReady, nil)
+        .environment(\.friendStoryPlaybackEnabled, true)
+        .environment(\.friendStoryChildPresentationChanged, nil)
+        .environment(\.postPlaceChromeIDs, [])
+        .environment(\.allowsPersonalPOIPinning, false)
     }
 
-    private func openContributor(_ personID: UUID) {
-        let ids = place.checkIns.filter { $0.userId == personID }.map(\.id)
+    var body: some View {
+        card
+            .task(id: refresh) {
+                guard let backend = environment.backend else { return }
+                do {
+                    let result = try await backend.placeOverview(place.id)
+                    overview = result
+                    friends = backend.placeVisitors(result)
+                    for visitor in result.friends where visitor.user.avatar != nil {
+                        try Task.checkCancellation()
+                        try? await backend.prepareProfileAvatar(visitor.user)
+                    }
+                    try Task.checkCancellation()
+                    friends = backend.placeVisitors(result)
+                } catch {
+                    if !Task.isCancelled { overview = nil; friends = [] }
+                }
+            }
+            .fullScreenCover(item: showsHistory ? .constant(nil) : $playback, onDismiss: finishPlayback) { session in
+                player(session)
+                    .navigationTransition(.zoom(sourceID: session.source, in: transition))
+            }
+            .onChangeCompat(of: playback != nil || showsHistory) { presented in
+                childPresentationChanged?(childPresentationID, presented)
+            }
+            .onAppear { isVisible = true }
+            .task(id: preparation?.id) {
+                guard let preparation else { return }
+                await preparePlayback(preparation)
+            }
+            .onChangeCompat(of: showsHistory) { showing in
+                if !showing {
+                    preparation = nil
+                    historyMedia = nil
+                }
+            }
+            .onChangeCompat(of: parentPlaybackEnabled) { enabled in
+                if !enabled && !showsHistory { preparation = nil }
+            }
+            .onChangeCompat(of: scenePhase) { phase in
+                if phase != .active {
+                    preparation = nil
+                    if phase == .background {
+                        overview = nil
+                        friends = []
+                        if playback?.contributors.first?.userId != me.id { playback = nil }
+                    }
+                } else { refresh &+= 1 }
+            }
+            .onReceive(environment.myMapArchive.$privatePOIs) { places in
+                archivePlace = places.first { $0.id == place.id }
+            }
+            .onReceive(environment.backend?.placeHistoryChanges.eraseToAnyPublisher()
+                ?? Empty<Set<UUID>, Never>().eraseToAnyPublisher()) { _ in
+                overview = nil; friends = []; refresh &+= 1
+                // The pending bytes and frozen viewer belong to one access
+                // revision; never present a result from a revoked scope.
+                preparation = nil
+                playback = nil
+            }
+            .alert("Media isn't ready yet", isPresented: showsHistory ? .constant(false) : $showsMediaUnavailable) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("Couldn't finish loading this person's media. Tap their avatar to retry.")
+            }
+            .onDisappear {
+                isVisible = false
+                preparation = nil
+                if playback == nil { childPresentationChanged?(childPresentationID, false) }
+            }
+    }
+
+    private func openContributor(_ personID: UUID, in place: RatedPOI, startMediaID: UUID? = nil) {
+        let ids = place.checkIns.map(\.id)
         guard !ids.isEmpty else { return }
         guard let backend = environment.backend,
               ids.contains(where: { !backend.hasPreparedMedia(for: $0) }) else {
-            presentPlayback(for: personID, in: place)
+            presentPlayback(for: personID, in: place, startMediaID: startMediaID)
             return
         }
-        // Only an explicit avatar tap starts video preparation. Freeze the
+        // Only tapping an avatar or history thumbnail starts preparation. Freeze the
         // permitted loaded scope now; pagination cannot widen this request.
-        preparation = .init(place: place, personID: personID, visitIDs: ids,
+        preparation = .init(place: place, personID: personID, startMediaID: startMediaID, visitIDs: ids,
                             revision: backend.publicContentRevision)
     }
 
@@ -187,13 +303,14 @@ struct POIPlaceOverviewStyle: ViewModifier {
         do {
             _ = try await backend.ensureMedia(for: request.visitIDs)
             guard !Task.isCancelled, preparation?.id == request.id else { return }
-            guard isVisible, parentPlaybackEnabled, scenePhase == .active,
+            // Presenting History pauses the parent story, not the visible timeline.
+            guard isVisible, parentPlaybackEnabled || showsHistory, scenePhase == .active,
                   request.revision == backend.publicContentRevision else {
                 preparation = nil
                 return
             }
             preparation = nil
-            presentPlayback(for: request.personID, in: request.place)
+            presentPlayback(for: request.personID, in: request.place, startMediaID: request.startMediaID)
         } catch {
             guard !Task.isCancelled, preparation?.id == request.id else { return }
             preparation = nil
@@ -201,31 +318,27 @@ struct POIPlaceOverviewStyle: ViewModifier {
         }
     }
 
-    private func presentPlayback(for personID: UUID, in scopedPlace: RatedPOI) {
-        // Other already-ready contributors retain their existing place-viewer
-        // positions. Opening this person never downloads any of their media.
-        let readyUsers = Set(scopedPlace.checkInPeople().filter { person in
-            guard let backend = environment.backend else { return true }
-            return person.checkIns.allSatisfy { backend.hasPreparedMedia(for: $0.id) }
-        }.map(\.userID))
-        guard readyUsers.contains(personID) else {
+    private func presentPlayback(for personID: UUID, in scopedPlace: RatedPOI, startMediaID: UUID?) {
+        if personID != me.id && scopedPlace.checkIns.contains(where: { !StoryReadKeys.isFresh($0.activityDate) }) { return }
+        let snapshot = environment.backend?.cachedSnapshot(for: scopedPlace.checkIns.map(\.id))
+        var playbackPlace = ExperienceDetailView.mergingMedia(into: scopedPlace,
+            from: snapshot?.pois.first(where: { $0.id == scopedPlace.id }))
+        playbackPlace.checkIns.removeAll { $0.media.isEmpty }
+        let ready = POIPlaceHistoryPresentation.contributors(for: playbackPlace,
+            privateViewerID: me.id, userProvider: { $0 == me.id ? me : environment.backend?.user(for: $0) ?? userProvider($0) })
+        guard let index = ready.firstIndex(where: { $0.userId == personID }),
+              let start = POIPlaceHistoryPresentation.startIndex(in: ready[index], mediaID: startMediaID) else {
             showsMediaUnavailable = true
             return
         }
-        let snapshot = environment.backend?.cachedSnapshot(for: scopedPlace.checkIns.map(\.id))
-        let playbackPlace = ExperienceDetailView.mergingMedia(into: scopedPlace,
-            from: snapshot?.pois.first(where: { $0.id == scopedPlace.id }))
-        let ready = POIPlaceHistoryPresentation.contributors(for: playbackPlace,
-            privateViewerID: privateCheckInViewerID, userProvider: userProvider)
-            .filter { readyUsers.contains($0.userId) }
-        guard let index = ready.firstIndex(where: { $0.userId == personID }) else { return }
-        playback = Playback(contributors: ready, index: index,
+        playback = Playback(contributors: Array(ready[index...] + ready[..<index]),
+            initialItemIndex: start,
             source: .init(placeID: scopedPlace.id, userID: personID),
-            accentColor: scopedPlace.poi.category.accentColor,
-            visitIDs: Set(scopedPlace.checkIns.filter { readyUsers.contains($0.userId) }.map(\.id)))
+            accentColor: scopedPlace.poi.category.accentColor)
     }
 
     private func finishPlayback() {
+        guard !showsHistory else { return }
         childPresentationChanged?(childPresentationID, false)
         if let user = deferredProfile {
             deferredProfile = nil
@@ -234,49 +347,13 @@ struct POIPlaceOverviewStyle: ViewModifier {
     }
 }
 
-/// Observe authoritative totals separately from the place projection. A count
-/// response must update this row even when no visit/media payload has changed.
-private struct POIPlaceVisitCountObserver<Content: View>: View {
-    @ObservedObject var backend: BackendStore
-    let placeID: UUID
-    let ownerIDs: [UUID]
-    @ViewBuilder let content: ([UUID: Int]) -> Content
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.friendStoryPlaybackEnabled) private var playbackEnabled
-    @State private var isVisible = false
-    @State private var contentRevision = 0
-
-    private struct Request: Equatable {
-        let placeID: UUID
-        let ownerIDs: [UUID]
-        let revision: Int
-    }
-
-    private var request: Request? {
-        guard isVisible, playbackEnabled, scenePhase == .active else { return nil }
-        return Request(placeID: placeID, ownerIDs: ownerIDs,
-                       revision: contentRevision + backend.poiVisitCountRevision)
-    }
-
-    var body: some View {
-        let counts = Dictionary(ownerIDs.compactMap { ownerID -> (UUID, Int)? in
-            guard let count = backend.visiblePOIVisitDayCount(placeID: placeID, authorID: ownerID) else {
-                return nil
-            }
-            return (ownerID, count)
-        }, uniquingKeysWith: { first, _ in first })
-        content(counts)
-            .onAppear { isVisible = true }
-            .onDisappear { isVisible = false }
-            .onReceive(backend.placeHistoryChanges) { _ in contentRevision &+= 1 }
-            .task(id: request) {
-                guard let request else { return }
-                await backend.ensurePOIVisitDayCounts(placeID: request.placeID, ownerIDs: request.ownerIDs)
-            }
-    }
-}
-
 enum POIPlaceHistoryPresentation {
+    /// Only the avatar has no explicit target. A missing thumbnail must never play another visit.
+    static func startIndex(in contributor: ExperienceDetailView.POIStoryContributor, mediaID: UUID?) -> Int? {
+        guard let mediaID else { return contributor.items.indices.first }
+        return contributor.items.firstIndex { $0.id == mediaID }
+    }
+
     /// Only use the supplied visibility-scoped projection. No global/private
     /// lookup, age filter, or borrowed media is allowed here.
     static func contributors(for place: RatedPOI,

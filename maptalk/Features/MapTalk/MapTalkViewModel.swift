@@ -685,8 +685,12 @@ final class MapTalkViewModel: ObservableObject {
     }
 
     func region(for rated: RatedPOI) -> MKCoordinateRegion {
+        regionForVisit(at: rated.poi.coordinate)
+    }
+
+    func regionForVisit(at coordinate: CLLocationCoordinate2D) -> MKCoordinateRegion {
         regionAround(
-            coordinate: rated.poi.coordinate,
+            coordinate: coordinate,
             radiusMeters: 650,
             minimumRadius: 1_800
         )
@@ -1198,7 +1202,7 @@ final class MapTalkViewModel: ObservableObject {
         // A place is either active or quiet, never both. Keep full public visit
         // history in the card; only its presentation changes when it ages out.
         let historySources = mergePOIs(preferred: ratedPOIs, fallback: uneditedPublicSeeds(repositoryActivePOIs))
-        let publicHistory = BackendStore.removingMemories(unavailableMapMemoryIDs, from: historySources)
+        let publicHistory = historySources.compactMap { removingUnavailableMapVisits(from: $0) }
         let retainedIDs = Set(activeFeedPOIs.filter { hasRecentVisit($0, asOf: now) }.map(\.id))
         let canonicalFootprints = publicHistory.compactMap { place -> MapTalkFriendFootprint? in
             guard !retainedIDs.contains(place.id) else { return nil }

@@ -1,34 +1,11 @@
 import MapKit
 import SwiftUI
 
-/// MapKit caches annotation builders; pass snapshots from a View observation boundary.
-/// The route changes appearance on selection, never with the video's playback clock.
-struct RecordedRoadCanvas<Layers: MapContent>: View {
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
-    let position: Binding<MapCameraPosition>
-    let modes: MapInteractionModes
-    let store: RecordedRoadStore?
-    let permitsTap: Bool
-    let layers: Layers
-    var body: some View {
-        let records = store?.records ?? []
-        let selected = store?.activeRoadID
-        Map(position: position, interactionModes: modes) {
-            if let store {
-                RecordedRoadLayer(roads: records, selectedID: selected,
-                                  offersAccessiblePlayback: voiceOverEnabled && permitsTap,
-                                  play: store.play)
-            }
-            layers
-        }
-    }
-}
-
 struct RecordedRoadLayer: MapContent {
     let roads: [RecordedRoad]
     let selectedID: UUID?
-    let offersAccessiblePlayback: Bool
-    let play: (UUID) -> Void
+    var offersAccessiblePlayback = false
+    var play: (UUID) -> Void = { _ in }
 #if DEBUG && targetEnvironment(simulator)
     private static let exposesTestCoordinates = ProcessInfo.processInfo.arguments.contains("--road-memory-uitest")
 #endif
@@ -72,29 +49,6 @@ struct RecordedRoadLayer: MapContent {
                 }
 #endif
             }
-        }
-    }
-}
-
-struct RecordedRoadInteraction: ViewModifier {
-    let store: RecordedRoadStore
-    let visible: Bool
-    let permitsTap: Bool
-    let proxy: MapProxy
-    let focus: (RecordedRoad) -> Void
-
-    func body(content: Content) -> some View {
-        content.simultaneousGesture(SpatialTapGesture(coordinateSpace: .global).onEnded { tap in
-            guard let id = RecordedRoadGeometry.tapped(tap.location, in: store.records, project: {
-                proxy.convert($0, to: .global)
-            }), store.mapPlaybackID != id else { return }
-            store.play(id)
-        }, isEnabled: permitsTap && !store.records.isEmpty)
-        .task(id: visible ? store.focusRequest : 0) {
-            guard visible, store.focusRequest > 0 else { return }
-            await Task.yield()
-            guard !Task.isCancelled, let road = store.focusedRoad else { return }
-            focus(road)
         }
     }
 }

@@ -132,8 +132,7 @@ final class ProfileArchiveSource: ObservableObject {
                 replaceRoadRows(records.compactMap { record in
                     guard record.ownerId == owner, record.owner.id == owner,
                           let road = RecordedRoadStore.mapRecord(record) else { return nil }
-                    return Self.roadRow(road, owner: owner, date: record.createdAt,
-                        isPrivate: record.visibility != "public", pending: record.moderationStatus == "local_pending",
+                    return Self.roadRow(road, owner: owner, pending: record.moderationStatus == "local_pending",
                         poster: backend.cachedRoadPoster(for: record))
                 })
             }.store(in: &subscriptions)
@@ -186,15 +185,14 @@ final class ProfileArchiveSource: ObservableObject {
         }
     }
 
-    static func roadRow(_ road: RecordedRoad, owner: UUID, date: Date, isPrivate: Bool,
-                        pending: Bool = false, poster: URL? = nil) -> ProfileEntry? {
+    static func roadRow(_ road: RecordedRoad, owner: UUID, pending: Bool = false, poster: URL? = nil) -> ProfileEntry? {
         guard road.ownerID == owner, road.coordinates.count >= 2 else { return nil }
         let name = road.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = name.isEmpty || name == "Recorded stretch" ? "On the road" : name
         return .init(id: "road:" + road.id.uuidString, kind: .visit, title: title,
-            subtitle: pending ? "Road video · Not synced" : "Road video", date: date,
-            coordinate: road.coordinates[road.coordinates.count / 2], placeID: nil,
-            thumbnailURL: poster, isPrivate: isPrivate, recordedRoad: road, isPendingRoad: pending)
+            subtitle: pending ? "Road video · Not synced" : "Road video", date: road.createdAt,
+            coordinate: road.midpoint, placeID: nil,
+            thumbnailURL: poster, isPrivate: road.isPrivate, recordedRoad: road, isPendingRoad: pending)
     }
 
     private func replaceRoadRows(_ rows: [ProfileEntry]) {
@@ -217,7 +215,7 @@ final class ProfileArchiveSource: ObservableObject {
             Task { @MainActor in self?.observeMockRoads() }
         }
         let owner = environment.myMapArchive.currentUserID
-        replaceRoadRows(roads.compactMap { Self.roadRow($0, owner: owner, date: $0.createdAt, isPrivate: true) })
+        replaceRoadRows(roads.compactMap { Self.roadRow($0, owner: owner) })
     }
 #endif
 

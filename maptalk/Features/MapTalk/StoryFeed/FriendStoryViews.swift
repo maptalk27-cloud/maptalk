@@ -156,6 +156,7 @@ struct FriendStoryContentView: View {
     var postSheet: PostSheetContent? = nil
     var readDwellMilliseconds: Int = 400
     var showsFloatingHeader = true
+    var isShowingPlace = false
     var showsVisitExpression = false
     var showsPersonalVisitCount = false
     var personalVisitCountLabel: String? = nil
@@ -182,11 +183,11 @@ struct FriendStoryContentView: View {
 
     private var author: User? { userProvider(group.authorID) ?? group.user }
     private var playbackEnabled: Bool {
-        isPlaybackActive && scenePhase == .active
+        isPlaybackActive && !isShowingPlace && scenePhase == .active
             && selectedProfile == nil && !isKeyboardVisible && activeChildPresentations.isEmpty
     }
     private var canNavigate: Bool {
-        isPlaybackActive && selectedProfile == nil && postSheet?.editing != true
+        isPlaybackActive && !isShowingPlace && selectedProfile == nil && postSheet?.editing != true
             && !isKeyboardVisible && activeChildPresentations.isEmpty
     }
 
@@ -201,8 +202,7 @@ struct FriendStoryContentView: View {
     }
 
     private var showsFullBleedPOIPreview: Bool {
-        if case .poi = page.content { return true }
-        return false
+        page.kind != .reelCard
     }
 
     var body: some View {
@@ -248,6 +248,8 @@ struct FriendStoryContentView: View {
                 ? Color(white: 0.08).opacity(0.65) : .clear
         ) {
             navigationHeader
+                .allowsHitTesting(!isShowingPlace)
+                .accessibilityHidden(isShowingPlace)
                 .environment(\.colorScheme, .dark)
                 .environment(\.appEnv, environment)
         })
@@ -325,7 +327,7 @@ struct FriendStoryContentView: View {
     private var postPager: some View {
         if feedPresentation == .posts, let sheetMotion {
             stablePostPager(motion: sheetMotion)
-        } else if case .poi = page.content {
+        } else if showsFullBleedPOIPreview {
             // Expanding changes the viewport, not the content system. The
             // exact same media pager and fixed chrome own both detents.
             if isExpanded {
@@ -483,18 +485,13 @@ struct FriendStoryContentView: View {
     @ViewBuilder
     private func standardPage(_ candidate: FriendStoryPage, mediaOnly: Bool,
                               chromeRun: FriendStoryPOIChromeRun?) -> some View {
-        if mediaOnly || candidate.kind == .roadVideo { mediaPage(for: candidate, chromeRun: chromeRun) }
+        if mediaOnly { mediaPage(for: candidate, chromeRun: chromeRun) }
         else { content(for: candidate) }
     }
 
     @ViewBuilder
     private func mediaPage(for candidate: FriendStoryPage, chromeRun: FriendStoryPOIChromeRun?) -> some View {
-        if candidate.kind == .roadVideo, case let .poi(place, _, _) = candidate.content {
-            FriendStoryRoadMediaFace(place: place, road: environment.recordedRoads.road(id: candidate.memoryID),
-                isActive: playbackEnabled && candidate.id == page.id,
-                showsPlaceChrome: chromeRun?.contains(candidate.id) != true, chromePageID: candidate.id,
-                onMediaTap: isExpanded ? nil : onExpand)
-        } else if case let .poi(place, _, media) = candidate.content, let media {
+        if case let .poi(place, _, media) = candidate.content, let media {
             Group {
                 FriendStoryPOIPreview(place: place, media: media,
                     isPlaybackActive: playbackEnabled && candidate.id == page.id,
@@ -552,6 +549,9 @@ struct FriendStoryContentView: View {
     @ViewBuilder
     private func content(for candidate: FriendStoryPage) -> some View {
         switch candidate.content {
+        case let .road(road):
+            RoadMediaFace(road: road, isActive: playbackEnabled && candidate.id == page.id,
+                          onMediaTap: isExpanded ? nil : onExpand)
         case let .reel(real):
             let post = displayedReel(real)
             Group {
@@ -654,6 +654,7 @@ struct FriendStoryContentView: View {
 
     private var hasReadableText: Bool {
         switch page.content {
+        case .road: return false
         case let .reel(real):
             return !(real.message?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                 || real.attachments.contains { if case .emoji = $0.kind { return true }; return false }
@@ -899,7 +900,7 @@ struct FriendStoryNavigationHeader: View {
 
     @ViewBuilder
     private var personalVisitCount: some View {
-        if page.kind != .roadVideo, showsPersonalVisitCount,
+        if showsPersonalVisitCount,
            let label = personalVisitCountLabel ?? (allowsLoadedVisitCountFallback
                 ? personalVisitTotal.map({ $0 == 1 ? "1 visit" : "\($0) visits" }) : nil) {
             Group {
@@ -1104,29 +1105,32 @@ private struct FriendStoryPOIMediaFace<Content: View>: View {
     }
 }
 
-/// Use the same POI video face for a story and for a direct archive tap. The
-/// caller supplies its authorized road, including a still-local recording.
-struct FriendStoryRoadMediaFace: View {
-    let place: RatedPOI
-    let road: RecordedRoad?
+struct RoadMediaFace: View {
+    let road: RecordedRoad
     let isActive: Bool
-    var showsPlaceChrome = true
-    var chromePageID: String?
     var onMediaTap: (() -> Void)?
+    @Environment(\.locale) private var locale
 
     var body: some View {
-        FriendStoryPOIMediaFace(place: place, showsPlaceChrome: showsPlaceChrome, chromePageID: chromePageID) {
-            if let road {
-                RecordedRoadVideo(road: road, isActive: isActive, onMediaTap: onMediaTap)
-                    .clipped()
-                    .accessibilityIdentifier("friend-story.road-video." + road.id.uuidString)
-            } else {
-                Color.black.overlay { Text("Video unavailable").foregroundStyle(.white.opacity(0.65)) }
+        RecordedRoadVideo(road: road, isActive: isActive, onMediaTap: onMediaTap)
+            .clipped()
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 11) {
+                    Image(systemName: "point.topleft.down.to.point.bottomright.curvepath.fill")
+                        .font(.system(size: 23, weight: .medium)).frame(width: 46, height: 46)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(locale.language.languageCode?.identifier == "zh" ? "在路上" : "On the road")
+                            .font(.system(size: 16, weight: .semibold))
+                        if !road.title.isEmpty && road.title != "Recorded stretch" {
+                            Text(road.title).font(.caption).opacity(0.72).lineLimit(1)
+                        }
+                    }
+                }
+                .foregroundStyle(.white).shadow(radius: 3)
+                .padding(.leading, 16).padding(.top, 24).allowsHitTesting(false)
             }
-        }
-        .environment(\.experiencePOIPlaceHeader, { _ in
-            AnyView(POIStoryPlaceHeading(place: place, isRecordedRoad: true).allowsHitTesting(false))
-        })
+            .ignoresSafeArea(.container, edges: .bottom)
+            .accessibilityIdentifier("friend-story.road-video." + road.id.uuidString)
     }
 }
 

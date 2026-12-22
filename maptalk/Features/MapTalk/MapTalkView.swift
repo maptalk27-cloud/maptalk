@@ -59,7 +59,7 @@ struct MapTalkView: View {
     @State private var journeyStack: [JourneyPost] = []
     @State private var suppressJourneySelectionUpdate: Bool = false
     @State private var didApplyInitialStorySelection: Bool = false
-    @StateObject private var storyReadStore = StoryReadStore()
+    private var storyReadStore: StoryReadStore { environment.storyReadStore }
     @StateObject private var friendStoryNavigation = FriendStoryNavigation()
     @State private var pendingViewedStoryKey: String?
     @State private var publishDestination: MapTalkPublishDestination?
@@ -126,10 +126,11 @@ struct MapTalkView: View {
         return false
 #endif
     }
-    private var allowsRoadMemoryTap: Bool {
-        showsRecordedRoad && mapWorkEnabled && !cardPresentation.isMounted && !isEditingPostMap
-            && !draftSheet.isMounted && mapPostProbe == nil
-            && publishDestination == nil && !isActivityPresented
+
+    private var playingRoad: RecordedRoad? {
+        guard showsRecordedRoad, mapWorkEnabled, friendStoryNavigation.routes.isEmpty,
+              case let .road(road)? = friendStoryNavigation.session?.currentPage?.content else { return nil }
+        return road
     }
 
     init(viewModel: @autoclosure @escaping () -> MapTalkViewModel,
@@ -765,22 +766,13 @@ struct MapTalkView: View {
                     @MainActor func makePlaceCard(_ place: RatedPOI) -> AnyView {
                         AnyView(ExperienceDetailView(mode: .poi(place), isExpanded: isExpanded,
                             usesUpdatedPOIStyle: true,
-                            poiBrowsingUserID: viewModel.scopedUser?.id,
+                            poiBrowsingUserID: focusedJourneyHeader == nil ? nil : viewModel.scopedUser?.id,
                             onCollapsedTap: presentation.expand,
                             userProvider: viewModel.user(for:),
                             onPOIContributorViewed: markStoryReadKeysViewed,
                             isPOIContributorUnseen: isPOIContributorUnseen)
-                            .environment(\.allowsPersonalPOIPinning, personalPins.store != nil)
                             .environment(\.personalPOIHistoryChronological,
                                 viewModel.isUserScope && focusedJourneyHeader == nil))
-                    }
-                    @MainActor func placeCard(_ rated: RatedPOI) -> AnyView {
-                        if MapTalkMapPOIEntry.opensPlaceHistory(isUserScope: viewModel.isUserScope,
-                                                               isInsideBubble: focusedJourneyHeader != nil) {
-                            return AnyView(PublicPOIPlaceHistoryHost(place: rated, isExpanded: isExpanded,
-                                isActive: mapWorkEnabled && isCurrent(), content: makePlaceCard))
-                        }
-                        return makePlaceCard(rated)
                     }
                     if friendStoryNavigation.isActive {
                         return AnyView(FriendStoryFlow(
@@ -895,7 +887,7 @@ struct MapTalkView: View {
                                     poiBrowsingUserID: viewModel.scopedUser?.id,
                                     // Personal map pins open the same media slice
                                     // as list entries, not the visitor overview.
-                                    poiOverviewID: viewModel.isUserScope ? nil : poiOverviewID,
+                                    poiOverviewID: poiOverviewID,
                                     onCollapsedTap: presentation.expand,
                                     journeyProvider: viewModel.journey(for:),
                                     userProvider: viewModel.user(for:),
@@ -915,7 +907,7 @@ struct MapTalkView: View {
                         }
                     case let .poi(rated: rated, nonce: nonce):
                         return AnyView(
-                            placeCard(rated)
+                            makePlaceCard(rated)
                             .id("\(rated.id)-\(nonce)")
                         )
                     case let .personalPin(pin, publicPlace, ownerID, nonce):
@@ -931,9 +923,7 @@ struct MapTalkView: View {
                         // A pin persists after its public marker has left the feed.
                         // Fetch by place identity, never by an owner's private visits.
                         let preview = environment.backend == nil ? viewModel.publicPlaceDetails(id: placeID) : publicPlace
-                        return AnyView(PublicPOIPlaceHistoryHost(placeID: placeID, preview: preview,
-                            isExpanded: isExpanded, isActive: mapWorkEnabled && isCurrent(),
-                            localPinFallback: local, content: makePlaceCard).id(nonce))
+                        return AnyView((preview.map(makePlaceCard) ?? local()).id(nonce))
                     case let .real(real: real, nonce: nonce):
                         let pager = ExperienceDetailView.SequencePager(
                             items: [
@@ -960,7 +950,7 @@ struct MapTalkView: View {
                         )
                     case let .friendPlace(rated: rated, sourceID: sourceID, nonce: nonce):
                         return AnyView(
-                            placeCard(rated)
+                            makePlaceCard(rated)
                             .accessibilityIdentifier("maptalk.friend-place-preview")
                             .id("\(sourceID)-\(nonce)")
                         )
@@ -971,6 +961,7 @@ struct MapTalkView: View {
 
                 return AnyView(content
                     .id(contentIdentity)
+                    .environment(\.allowsPersonalPOIPinning, personalPins.store != nil)
                     .environment(\.canControlCardMotion, isCurrent)
                     .environment(\.friendStoryPlaybackEnabled, mapWorkEnabled)
                     .environment(\.snapshotPostAuthority, SharedPostAuthority(focusedJourneyHeader))
@@ -1266,19 +1257,14 @@ struct MapTalkView: View {
                             .annotationTitles(.hidden)
                         }
                     }
-                    let nativeMap = RecordedRoadCanvas(position: position, modes: postEditor.mapInteractionModes,
-                        store: showsRecordedRoad ? environment.recordedRoads : nil, permitsTap: allowsRoadMemoryTap,
-                        layers: layers)
-                    nativeMap.mapStyle(mapLayer.mapStyle)
-                    .gesture(postEditor.hold(proxy: mapProxy, frame: geometry.frame(in: .global), clusters: posts.layout))
-                    .modifier(RecordedRoadInteraction(store: environment.recordedRoads,
-                        visible: showsRecordedRoad, permitsTap: allowsRoadMemoryTap, proxy: mapProxy) { road in
-                        if environment.recordedRoads.mapPlaybackID == road.id {
-                            openMapRoad(road.id, geometry: geometry)
-                        } else if let place = FriendStoryFeed.roadStoryPlace(road) {
-                            focusFriendStoryContent(.poi(place), geometry: geometry)
+                    Map(position: position, interactionModes: postEditor.mapInteractionModes) {
+                        if let road = playingRoad {
+                            RecordedRoadLayer(roads: [road], selectedID: road.id)
                         }
-                    })
+                        layers
+                    }
+                    .mapStyle(mapLayer.mapStyle)
+                    .gesture(postEditor.hold(proxy: mapProxy, frame: geometry.frame(in: .global), clusters: posts.layout))
                     .overlay {
                         if usesHomePostMap {
                             let frame = geometry.frame(in: .global)
@@ -1711,7 +1697,11 @@ struct MapTalkView: View {
                     },
                     onSearchNearbyPlaces: searchNearbyPlaces,
                     onRetryNearbyPlaces: { viewModel.refreshNearbyPlaces() },
-                    onRoadSaved: { memory, _ in environment.recordedRoads.focusSaved(memory.id) }
+                    onRoadSaved: { memory, _ in
+                        if let road = RecordedRoadStore.mapRecord(memory) {
+                            focusFriendStoryContent(.road(road), geometry: geometry)
+                        }
+                    }
                 )
                 .presentationDetents([.fraction(0.84)])
                 .presentationDragIndicator(.hidden)
@@ -1737,10 +1727,6 @@ struct MapTalkView: View {
                     recommendationCamera.observe(currentCamera ?? MapCamera(
                         centerCoordinate: viewModel.region.center, distance: 20_000), force: true)
                 }
-                storyReadStore.configure(
-                    accountID: environment.currentUser.id,
-                    server: environment.backend?.api.baseURL.absoluteString ?? "preview"
-                )
                 if currentRegion == nil {
                     let initialRegion = viewModel.region
                     cameraPosition = .region(initialRegion)
@@ -1857,15 +1843,12 @@ struct MapTalkView: View {
                 guard mapWorkEnabled, !isBrowsingPostPreview else { return }
                 reconcileFriendStories(geometry: geometry)
             }
-            .onChange(of: environment.recordedRoads.mapPlaybackRevision) { _, _ in
-                if environment.recordedRoads.mapPlaybackID != nil { reconcileFriendStories(geometry: geometry) }
-            }
             .onChange(of: friendStoryRevision(postGroups)) { _, _ in
                 selectMapRecommendationIfNeeded(in: postGroups)
                 guard mapWorkEnabled, isBrowsingPostPreview else { return }
                 reconcileFriendStories(geometry: geometry)
             }
-            .onChange(of: environment.currentUser.id) { _, accountID in
+            .onChange(of: environment.currentUser.id) { _, _ in
                 if case .personalPin = activeExperience { dismissWithdrawnPreview() }
                 postEditor.finishEditing()
                 if usesHomePostMap { editablePostPreview.close() }
@@ -1883,8 +1866,6 @@ struct MapTalkView: View {
                 previewStoryResumePageIDs = [:]
                 selectMapRecommendationIfNeeded(in: postGroups)
                 if usesHomePostMap { recommendationIdleRevision &+= 1 }
-                storyReadStore.configure(accountID: accountID,
-                    server: environment.backend?.api.baseURL.absoluteString ?? "preview")
             }
             .onReceive(viewModel.$ratedPOIs) { places in
                 updateStandalonePlacePreview(from: places)
@@ -2468,7 +2449,7 @@ private extension MapTalkView {
     }
 
     func rememberPreviewCursor() {
-        guard showsSocialFeedPreview, environment.recordedRoads.mapPlaybackID == nil,
+        guard showsSocialFeedPreview,
               let session = friendStoryNavigation.session else { return }
         if isBrowsingPostPreview {
             postPreviewResumePageID = session.currentPage?.id ?? postPreviewResumePageID
@@ -2478,11 +2459,9 @@ private extension MapTalkView {
     }
 
     var friendStoryGroups: [FriendStoryGroup] {
-        let roadPlaces: [RatedPOI]
-        if showsRecordedRoad {
-            let recent = environment.recordedRoads.records.filter { StoryReadKeys.isFresh($0.createdAt, asOf: .now) }
-            roadPlaces = FriendStoryFeed.roadStoryPlaces(recent)
-        } else { roadPlaces = [] }
+        let roads = showsRecordedRoad ? environment.recordedRoads.records.filter {
+            StoryReadKeys.isFresh($0.createdAt, asOf: .now)
+        } : []
         let ownRoads: FriendStoryFeed.OwnRoads? = environment.backend.flatMap { store in
             guard showsRecordedRoad, store.isActive, store.user.id == environment.currentUser.id else { return nil }
             return .init(viewerID: store.user.id, records: store.roadRecords.value)
@@ -2490,7 +2469,7 @@ private extension MapTalkView {
         return FriendStoryFeed.groups(
             reals: viewModel.activityReels,
             ratedPOIs: viewModel.activityPOIs,
-            roadPlaces: roadPlaces,
+            roads: roads,
             backendRecords: viewModel.friendStoryRecords,
             ownRoads: ownRoads,
             viewedKeys: storyReadStore.viewedKeys,
@@ -2522,6 +2501,9 @@ private extension MapTalkView {
                 hash.combine(page.coordinate?.longitude)
                 hash.combine(page.expectedMedia)
                 switch page.content {
+                case let .road(road):
+                    hash.combine(road.title)
+                    hash.combine(road.isPrivate)
                 case let .reel(reel):
                     hash.combine(reel.message)
                     hash.combine(reel.attachments)
@@ -2669,32 +2651,6 @@ private extension MapTalkView {
         experiencePresentation.presentNewContent()
     }
 
-    private func mapRoadGroup(_ id: UUID) -> FriendStoryGroup? {
-        guard let road = environment.recordedRoads.road(id: id) else { return nil }
-        let backend = environment.backend
-        let owner = environment.currentUser.id
-        let record = backend?.roadRecords.value.first { $0.id == id }
-        guard backend == nil || (backend?.isActive == true && backend?.user.id == owner && record != nil) else { return nil }
-        return FriendStoryFeed.mapRoadGroup(for: road, record: record, viewerID: owner, user: viewModel.user(for: road.ownerID))
-    }
-
-    private func openMapRoad(_ id: UUID, geometry: GeometryProxy) {
-        guard allowsRoadMemoryTap else {
-            environment.recordedRoads.clearMapSelection()
-            return
-        }
-        cardPresentation.perform(in: .personStory) {
-            guard environment.recordedRoads.mapPlaybackID == id else { return }
-            guard allowsRoadMemoryTap, let group = mapRoadGroup(id) else {
-                environment.recordedRoads.clearMapSelection()
-                return
-            }
-            poiTransitionSourceID = nil // A line is not an avatar or a place annotation.
-            showFriendStory(authorID: group.authorID, groups: [group], geometry: geometry,
-                            postPreviewPageID: nil, fromMapRoad: true)
-        }
-    }
-
     func openFriendStory(authorID: UUID, groups: [FriendStoryGroup], geometry: GeometryProxy,
                          postPreviewPageID: String? = nil, postRecommendationOrder: [String]? = nil) {
         let flow: MapTalkFeedPresentation = showsSocialFeedPreview && postPreviewPageID != nil
@@ -2709,9 +2665,8 @@ private extension MapTalkView {
 
     /// A root selection replaces content inside the existing card surface.
     func showFriendStory(authorID: UUID, groups: [FriendStoryGroup], geometry: GeometryProxy,
-                         postPreviewPageID: String?, postRecommendationOrder: [String]? = nil, fromMapRoad: Bool = false) {
+                         postPreviewPageID: String?, postRecommendationOrder: [String]? = nil) {
         rememberPreviewCursor()
-        if !fromMapRoad { environment.recordedRoads.clearMapSelection() }
         if usesHomePostMap && postPreviewPageID == nil { postRecommendations.endBrowsing() }
         isBrowsingPostPreview = showsSocialFeedPreview && postPreviewPageID != nil
         viewModel.cancelPendingLocationFocus()
@@ -2730,7 +2685,7 @@ private extension MapTalkView {
             // Ranking may start with a different author than a revisited pin.
             _ = friendStoryNavigation.session?.selectAuthor(id: authorID)
         }
-        if showsSocialFeedPreview, !fromMapRoad,
+        if showsSocialFeedPreview,
            let pageID = postPreviewPageID ?? previewStoryResumePageIDs[authorID] {
             friendStoryNavigation.session?.selectPage(id: pageID)
         }
@@ -2748,10 +2703,8 @@ private extension MapTalkView {
     }
 
     func finishFriendStory(restoreMap: Bool) {
-        if showsRecordedRoad { environment.recordedRoads.setStoryRoad(nil) }
         guard friendStoryNavigation.isActive || friendStoryNavigation.origin != nil else { return }
         rememberPreviewCursor()
-        environment.recordedRoads.clearMapSelection()
         if usesHomePostMap { postRecommendations.endBrowsing() }
         isBrowsingPostPreview = false
         flightController.cancelActiveTransition()
@@ -2778,10 +2731,6 @@ private extension MapTalkView {
             chronologicalPosts: isBrowsingPostPreview)
         if isBrowsingPostPreview {
             friendStoryNavigation.session?.reconcilePosts(with: postFeedGroups)
-        } else if let id = environment.recordedRoads.mapPlaybackID {
-            // The source of a line tap is the authorized map snapshot, not the
-            // 24-hour avatar rail. A withdrawal/deletion still closes the card.
-            friendStoryNavigation.session?.reconcile(with: mapRoadGroup(id).map { [$0] } ?? [])
         } else {
             let refreshedGroups = showsSocialFeedPreview
                 ? previewGroups(friendStoryGroups, posts: false) : friendStoryGroups
@@ -2797,7 +2746,6 @@ private extension MapTalkView {
         if friendStoryNavigation.routes.contains(where: { route in
             switch route.content {
             case let .reel(reel): return withdrawn.contains(reel.id)
-            case let .place(place): return place.checkIns.contains { withdrawn.contains($0.id) }
             case let .bubble(scope):
                 return scope.journey.reels.contains { withdrawn.contains($0.id) }
                     || scope.journey.pois.contains { $0.checkIns.contains { withdrawn.contains($0.id) } }
@@ -2833,9 +2781,6 @@ private extension MapTalkView {
 
     func focusFriendStoryPage(_ page: FriendStoryPage, geometry: GeometryProxy) {
         guard mapWorkEnabled else { return }
-        let road = showsRecordedRoad && !isBrowsingPostPreview
-            ? environment.recordedRoads.records.first { $0.id == page.memoryID } : nil
-        if showsRecordedRoad { environment.recordedRoads.setStoryRoad(road?.id) }
         let previousStoryID = selectedStoryId
         if showsSocialFeedPreview && isBrowsingPostPreview && friendStoryNavigation.routes.isEmpty {
             postPreviewResumePageID = page.id
@@ -2844,6 +2789,9 @@ private extension MapTalkView {
             // camera: every selected Post should show where it happened.
         }
         switch page.content {
+        case let .road(road):
+            selectedStoryId = road.id
+            selectedRealId = nil
         case let .reel(reel):
             selectedStoryId = reel.id
             selectedRealId = reel.id
@@ -2875,6 +2823,8 @@ private extension MapTalkView {
         friendStoryNavigation.lastViewportSize = geometry.size
         friendStoryNavigation.lastFocusedAuthorID = page.authorID
         switch page.content {
+        case let .road(road):
+            focusFriendStoryContent(.road(road), geometry: geometry, browsingCoordinates: browsingCoordinates)
         case let .reel(reel):
             focusFriendStoryContent(.real(reel, viewModel.user(for: reel.userId)),
                 geometry: geometry, browsingCoordinates: browsingCoordinates)
@@ -2887,9 +2837,24 @@ private extension MapTalkView {
                                  browsingCoordinates: [CLLocationCoordinate2D]? = nil) {
         guard mapWorkEnabled else { return }
         viewModel.cancelPendingLocationFocus()
+        // The Map ignores safe areas, while this outer GeometryReader does
+        // not. Use the full canvas before subtracting chrome; otherwise the
+        // same safe areas shrink the useful map twice and inflate lift height.
+        let canvasSize = CGSize(
+            width: geometry.size.width + geometry.safeAreaInsets.leading + geometry.safeAreaInsets.trailing,
+            height: geometry.size.height + geometry.safeAreaInsets.top + geometry.safeAreaInsets.bottom)
+        let viewport = MapCameraViewport(size: canvasSize,
+            topInset: MapTalkTopChromeLayout.height(safeAreaTop: geometry.safeAreaInsets.top, showsStories: true),
+            bottomInset: geometry.size.height * activePreviewFraction
+                + geometry.safeAreaInsets.bottom
+                + (isBrowsingPostPreview && !friendStoryNavigation.isBrowsingBubble
+                    ? 0 : FriendStoryLayout.floatingHeight))
         let region: MKCoordinateRegion
         let cause: RegionChangeCause
         switch mode {
+        case let .road(road):
+            region = viewModel.regionForVisit(at: road.midpoint)
+            cause = .poi
         case let .real(reel, _):
             guard CLLocationCoordinate2DIsValid(reel.center) else { return }
             region = viewModel.region(for: reel)
@@ -2909,18 +2874,6 @@ private extension MapTalkView {
             currentRegion = target.region
             return
         }
-        // The Map ignores safe areas, while this outer GeometryReader does
-        // not. Use the full canvas before subtracting chrome; otherwise the
-        // same safe areas shrink the useful map twice and inflate lift height.
-        let canvasSize = CGSize(
-            width: geometry.size.width + geometry.safeAreaInsets.leading + geometry.safeAreaInsets.trailing,
-            height: geometry.size.height + geometry.safeAreaInsets.top + geometry.safeAreaInsets.bottom)
-        let viewport = MapCameraViewport(size: canvasSize,
-            topInset: MapTalkTopChromeLayout.height(safeAreaTop: geometry.safeAreaInsets.top, showsStories: true),
-            bottomInset: geometry.size.height * activePreviewFraction
-                + geometry.safeAreaInsets.bottom
-                + (isBrowsingPostPreview && !friendStoryNavigation.isBrowsingBubble
-                    ? 0 : FriendStoryLayout.floatingHeight))
         flightController.handleRegionChange(currentRegion: currentRegion, targetRegion: region,
             cause: cause, viewport: viewport, browsingCoordinates: browsingCoordinates,
             cameraPosition: cameraPositionStore.commandBinding) { currentRegion = $0 }
@@ -2979,11 +2932,9 @@ private extension MapTalkView {
     }
 
     var selectedStandalonePOI: RatedPOI? {
-        if case let .place(place)? = friendStoryNavigation.routes.last?.content { return place }
         if friendStoryNavigation.routes.isEmpty,
            case let .poi(place, _, _)? = friendStoryNavigation.session?.currentPage?.content {
             // Only the story pager uses a synthetic POI wrapper. Never retain its category pin on the map.
-            if showsRecordedRoad, environment.recordedRoads.road(id: place.id) != nil { return nil }
             return place
         }
         guard case let .poi(rated, _)? = activeExperience else { return nil }
@@ -3001,13 +2952,13 @@ private extension MapTalkView {
     var friendStoryMapSelection: UUID? {
         if let route = friendStoryNavigation.routes.last {
             switch route.content {
-            case let .place(place): return place.id
             case let .reel(reel): return reel.id
             case .bubble: return route.selectedID
             }
         }
         guard let page = friendStoryNavigation.session?.currentPage else { return nil }
         switch page.content {
+        case .road: return nil
         case let .reel(reel): return reel.id
         case let .poi(place, _, _): return place.id
         }

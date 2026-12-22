@@ -6,16 +6,27 @@ import Testing
 
 @MainActor
 struct HomePinHistoryTests {
-    @Test func pinRequestsTheCanonicalHistoryEvenWithoutAPublicPreview() {
-        let id = UUID()
-        let other = stub(UUID())
-        for preview in [nil, other] as [RatedPOI?] {
-            let host = PublicPOIPlaceHistoryHost(placeID: id, preview: preview, isExpanded: false,
-                localPinFallback: { AnyView(EmptyView()) }) { _ in EmptyView() }
-            #expect(host.placeID == id)
-            #expect(host.preview == nil)
-            #expect(host.localPinFallback != nil)
-        }
+    @Test func personalPinCountsDaysWithoutCountingMediaOrBorrowingFriends() throws {
+        let id = UUID(), owner = UUID()
+        let place = stub(id, [
+            .init(userId: owner, endorsement: .solid, visitDay: "2026-12-20"),
+            .init(userId: owner, endorsement: .solid, visitDay: "2026-12-20"),
+            .init(userId: owner, visitDay: "2026-12-21", ownerOnly: true),
+            .init(userId: UUID(), endorsement: .hype)
+        ])
+        let mine = try #require(place.checkInPeople().first { $0.userID == owner })
+        let personal = PlaceMetrics(mine: mine, overview: nil)
+        #expect(personal.totalVisits == 2)
+        #expect(personal.visitors == 0)
+        #expect(personal.returned == 1)
+        #expect(personal.feelings.map(\.count) == [2])
+        let shared = PlaceMetrics(mine: mine, overview: .init(canDiscuss: true,
+            friends: [.init(user: .init(id: UUID(), handle: "friend"), visits: 3)],
+            feelings: [.init(emoji: nil, endorsement: "solid", count: 2)], active: []))
+        #expect(shared.totalVisits == 5)
+        #expect(shared.returned == 2)
+        #expect(shared.visitors == 1)
+        #expect(shared.feelings.map(\.count) == [4])
     }
 
     @Test func offlineFallbackOnlyUsesThisOwnersVisitsAndDeduplicatesRenamedPlaceIDs() throws {
